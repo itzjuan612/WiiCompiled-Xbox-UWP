@@ -1,47 +1,85 @@
+if(AURORA_TARGET_RVL)
+	set(AURORA_GX_TRANSFORM_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../lib/revolution/gx/GXTransform.cpp")
+else()
+	set(AURORA_GX_TRANSFORM_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXTransform.cpp")
+endif()
+
 add_library(aurora_gx STATIC
-        lib/gfx/clear.cpp
-        lib/gfx/common.cpp
-        lib/gfx/depth_peek.cpp
-        lib/gfx/efb_ram_copy.cpp
-        lib/gfx/efb_ram_encoder.cpp
-        lib/gfx/pipeline_cache.cpp
-        lib/gfx/dds_io.cpp
-        lib/gfx/tex_copy_conv.cpp
-        lib/gfx/tex_palette_conv.cpp
-        lib/gfx/texture.cpp
-        lib/gfx/texture_convert.cpp
-        lib/gfx/texture_replacement.cpp
-        lib/gx/command_processor.cpp
-        lib/gx/fifo.cpp
-        lib/gx/frame_interpolation.cpp
-        lib/gx/gx.cpp
-        lib/gx/pipeline.cpp
-        lib/gx/shader.cpp
-        lib/gx/shader_info.cpp
-        lib/dolphin/gx/GXBump.cpp
-        lib/dolphin/gx/GXCull.cpp
-        lib/dolphin/gx/GXCpu2Efb.cpp
-        lib/dolphin/gx/GXDispList.cpp
-        lib/dolphin/gx/GXDraw.cpp
-        lib/dolphin/gx/GXExtra.cpp
-        lib/dolphin/gx/GXFifo.cpp
-        lib/dolphin/gx/GXFrameBuffer.cpp
-        lib/dolphin/gx/GXGeometry.cpp
-        lib/dolphin/gx/GXGet.cpp
-        lib/dolphin/gx/GXLighting.cpp
-        lib/dolphin/gx/GXManage.cpp
-        lib/dolphin/gx/GXPixel.cpp
-        lib/dolphin/gx/GXTev.cpp
-        lib/dolphin/gx/GXTexture.cpp
-        lib/dolphin/gx/GXTransform.cpp
-        lib/dolphin/gx/GXVert.cpp
-        lib/dolphin/gx/GXAurora.cpp
-        lib/gfx/png_io.cpp
-        lib/gfx/png_io.hpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/clear.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/depth_peek.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/color_peek.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/encoding.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/frame.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/pipeline_cache.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/readback/copy_pack.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/readback/efb_gather.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/readback/gpu.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/readback/readback.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/recording.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/render_worker.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/resource_cache.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/dds_io.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/tex_copy_conv.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/tex_palette_conv.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/picture_clock.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/texture.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/texture_format.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/texture_convert.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/texture_replacement.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/attr_fmt.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/blended_fields.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/command_processor.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/frame_interpolation.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/regs.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/dl.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/fifo.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/gx.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/texture.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/pipeline.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/readback.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/scene_motion.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/shader.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/shader_info.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXBump.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXCull.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXCpu2Efb.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXDispList.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXDraw.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXExtra.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXFifo.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXFrameBuffer.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXGeometry.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXGet.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXLighting.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXManage.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXPerf.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXPixel.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXTev.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXTexture.cpp
+        ${AURORA_GX_TRANSFORM_SOURCE}
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXVert.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/dolphin/gx/GXAurora.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/png_io.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/png_io.hpp
 )
 add_library(aurora::gx ALIAS aurora_gx)
 set_target_properties(aurora_gx PROPERTIES FOLDER "aurora")
 
-target_link_libraries(aurora_gx PUBLIC aurora::core xxhash)
-target_link_libraries(aurora_gx PRIVATE absl::btree absl::flat_hash_map dawn::webgpu_dawn sqlite3 TracyClient PNG::PNG)
+target_link_libraries(aurora_gx PUBLIC aurora::core dawn::webgpu_dawn xxHash::xxhash)
+target_link_libraries(aurora_gx PRIVATE absl::btree absl::flat_hash_map sqlite3 Tracy::TracyClient PNG::PNG)
 target_compile_definitions(aurora_gx PRIVATE WEBGPU_DAWN)
+
+if (AURORA_ENABLE_RMLUI)
+    target_sources(aurora_gx PRIVATE
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/rmlui/pipeline.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/rmlui/pipeline.hpp
+    )
+endif ()
+
+# Frame interpolation's NaN/Inf guards are load-bearing; never let finite-math assumptions fold them.
+if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/../lib/gx/blended_fields.cpp
+      ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/frame_interpolation.cpp
+      ${CMAKE_CURRENT_LIST_DIR}/../lib/gx/scene_motion.cpp
+      PROPERTIES COMPILE_OPTIONS "-fno-finite-math-only")
+endif ()

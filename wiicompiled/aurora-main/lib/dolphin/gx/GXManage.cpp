@@ -2,6 +2,7 @@
 #include "__gx.h"
 
 #include "../../gx/fifo.hpp"
+#include "dolphin/gd/GDGeometry.h"
 
 #include <cstring>
 
@@ -9,10 +10,9 @@
 static __GXData_struct sGXData;
 __GXData_struct* __gx = &sGXData;
 static GXFifoObj sFifoObj;
+constexpr u32 kDrawDoneCommand = static_cast<u32>(GX_BP_REG_DRAWDONE) << 24 | 2;
 
 extern "C" {
-static GXDrawDoneCallback DrawDoneCB = nullptr;
-
 GXFifoObj* GXInit(void* base, u32 size) {
   GXRenderModeObj* rmode;
   f32 identity_mtx[3][4];
@@ -29,7 +29,6 @@ GXFifoObj* GXInit(void* base, u32 size) {
   __gx->vNum = 0;
 
   // Initialize FIFO subsystem
-  aurora::gx::fifo::init();
   GXInitFifoBase(&sFifoObj, base, size);
   GXSetCPUFifo(&sFifoObj);
   GXSetGPFifo(&sFifoObj);
@@ -71,6 +70,7 @@ GXFifoObj* GXInit(void* base, u32 size) {
   SET_REG_FIELD(0, __gx->cmode1, 8, 24, 0x42);
   SET_REG_FIELD(0, __gx->zmode, 8, 24, 0x40);
   SET_REG_FIELD(0, __gx->peCtrl, 8, 24, 0x43);
+  SET_REG_FIELD(0, __gx->cpTex, 2, 7, 0);
   SET_REG_FIELD(0, __gx->IndTexScale0, 8, 24, 0x25);
   SET_REG_FIELD(0, __gx->IndTexScale1, 8, 24, 0x26);
 
@@ -163,7 +163,7 @@ GXFifoObj* GXInit(void* base, u32 size) {
   GXSetCullMode(GX_CULL_BACK);
   GXSetClipMode(GX_CLIP_ENABLE);
   GXSetScissor(0, 0, rmode->fbWidth, rmode->efbHeight);
-  // GXSetScissorBoxOffset(0, 0);
+  GXSetScissorBoxOffset(0, 0);
 
   GXSetNumChans(0);
   GXSetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_NONE, GX_AF_NONE);
@@ -254,7 +254,7 @@ GXFifoObj* GXInit(void* base, u32 size) {
   // GXPokeDither(GX_FALSE);
   // GXPokeBlendMode(GX_BM_NONE, GX_BL_ZERO, GX_BL_ONE, GX_LO_SET);
   // GXPokeAlphaMode(GX_ALWAYS, 0);
-  // GXPokeAlphaRead(GX_READ_FF);
+  GXPokeAlphaRead(GX_READ_FF);
   // GXPokeDstAlpha(GX_DISABLE, 0);
   // GXPokeZMode(GX_TRUE, GX_ALWAYS, GX_TRUE);
 
@@ -262,22 +262,52 @@ GXFifoObj* GXInit(void* base, u32 size) {
 }
 
 void GXDrawDone() {
+  GXFlush();
+  GX_WRITE_RAS_REG(kDrawDoneCommand);
   aurora::gx::fifo::drain();
-  if (DrawDoneCB != nullptr)
-    DrawDoneCB();
 }
 
 void GXSetDrawDone() {
-  aurora::gx::fifo::drain();
-  if (DrawDoneCB != nullptr)
-    DrawDoneCB();
+  GXFlush();
+  GX_WRITE_RAS_REG(kDrawDoneCommand);
+  aurora::gx::fifo::publish();
 }
 
-GXDrawDoneCallback GXSetDrawDoneCallback(GXDrawDoneCallback cb) {
-  GXDrawDoneCallback old = DrawDoneCB;
-  DrawDoneCB = cb;
-  return old;
+void GXSetMisc(GXMiscToken token, u32 value) {
+	switch (token) {
+	case GX_MT_XF_FLUSH:
+		__gx->vNum = static_cast<u16>(value);
+		__gx->bpSent = 1;
+
+		if (__gx->vNum != 0) {
+			__gx->dirtyState |= 8;
+		}
+
+		break;
+	case GX_MT_DL_SAVE_CONTEXT:
+		__gx->dlSaveContext = value != 0;
+		break;
+	default:
+		break;
+	}
 }
+
+GXDrawSyncCallback GXSetDrawSyncCallback(GXDrawSyncCallback callback) {
+	return aurora::gx::fifo::set_draw_sync_callback(callback);
+}
+
+void GXSetDrawSync(u16 token) {
+	GXFlush();
+	GX_WRITE_RAS_REG(0x48000000u | token);
+	GX_WRITE_RAS_REG(0x47000000u | token);
+	aurora::gx::fifo::publish();
+}
+
+u16 GXReadDrawSync() {
+	return aurora::gx::fifo::draw_sync_token();
+}
+
+GXDrawDoneCallback GXSetDrawDoneCallback(GXDrawDoneCallback cb) { return aurora::gx::fifo::set_draw_done_callback(cb); }
 
 void GXFlush() {
   if (__gx->dirtyState) {
@@ -322,8 +352,9 @@ void __GXSetGenMode() {
 }
 
 void __GXSendFlushPrim() {
-  // Originally a dummy triangle strip to push the GP through the FIFO and flush pending BP
-  // register changes. We can skip the FIFO writes and just clear the bpSent flag.
+  // Originally, this writes a dummy triangle strip draw to force the GP
+  // to process the FIFO up to this point, flushing pending BP register changes.
+  // We can skip the FIFO writes and just clear the bpSent flag.
 
   // GX_WRITE_U8(0x98);
   // GX_WRITE_U16(__gx->vNum);
@@ -356,6 +387,7 @@ void __GXSetVCD() {
   u32 reg = (nCols) | (nNrm << 2) | (nTex << 4);
   GX_WRITE_XF_REG(8, reg);
   __gx->bpSent = 0;
+  __GXRecordVtxDesc();
 
   // Calculate vertex data limit for flush prim
   if (__gx->vNum != 0) {
@@ -398,6 +430,7 @@ void __GXSetVAT() {
       GX_WRITE_SOME_REG4(8, i | 0x70, __gx->vatA[i], i - 12);
       GX_WRITE_SOME_REG4(8, i | 0x80, __gx->vatB[i], i - 12);
       GX_WRITE_SOME_REG4(8, i | 0x90, __gx->vatC[i], i - 12);
+      __GXRecordVtxAttrFmt(i);
     }
   }
   __gx->dirtyVAT = 0;
@@ -420,8 +453,9 @@ static void __SetSURegs(u32 tmap, u32 tcoord) {
 }
 
 void __GXSetSUTexRegs() {
-  // SU texture size/bias registers for each active TEV and indirect stage, skipping coords with
-  // manual scale (tcsManEnab). If all coords are manual (0xFF), skip entirely.
+  // Write SU texture size/bias registers for each active TEV stage and indirect stage.
+  // Skip coords that have manual scale enabled (tcsManEnab bit set).
+  // If all coords are manual (0xFF), skip entirely.
   if (__gx->tcsManEnab == 0xFF) {
     return;
   }
@@ -466,7 +500,9 @@ void __GXSetSUTexRegs() {
     } else {
       coord = GET_REG_FIELD(*ptref, 3, 3);
     }
-    if (tmap != 0xFF && !(__gx->tcsManEnab & (1 << coord)) && (__gx->texmapValid & (1u << i))) {
+    // GXSetTevOrder stores the map ID unclamped. Real hardware reads garbage past tImage0 for an
+    // out-of-range ID; here that read would leave the process, so such stages are skipped.
+    if (tmap < GX_MAX_TEXMAP && !(__gx->tcsManEnab & (1 << coord)) && (__gx->texmapValid & (1u << i))) {
       __SetSURegs(tmap, coord);
     }
   }

@@ -5,43 +5,58 @@
 # cannot carry (Ninja word-splits on whitespace, shredding the path into bogus
 # source-file tokens). UWPToolchainMSVC.cmake therefore references the MSVC
 # include/lib via *space-free junctions*:
-#     C:\msvcinc  ->  <MSVC>\include
-#     C:\msvclib  ->  <MSVC>\lib\x64
-# This script creates those junctions (idempotent: existing links are left alone).
-# Run it before configure-uwp-msvc.ps1 / any MSVC UWP build.
+#     C:\MKWii\msvc-junctions\inc  ->  <MSVC>\include
+#     C:\MKWii\msvc-junctions\lib  ->  <MSVC>\lib\x64
+# This script creates those junctions (idempotent) and can also be used to
+# repoint them when a newer MSVC toolset is installed.
 $ErrorActionPreference = 'Stop'
 
-$msvcRoot = 'E:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207'
-$inc = "$msvcRoot\include"
-$lib = "$msvcRoot\lib\x64"
+function Get-MsvcRoot {
+    if ($env:MKW_MSVC_ROOT) { return $env:MKW_MSVC_ROOT }
+    $candidates = @(Get-ChildItem 'E:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*' -Directory -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.FullName } |
+        Sort-Object { Split-Path $_ -Leaf } -Descending)
+    if ($candidates.Count -eq 0) { throw 'No MSVC toolset found under E:\Program Files\Microsoft Visual Studio' }
+    return $candidates[0]
+}
+
+$msvcRoot = Get-MsvcRoot
+$inc = Join-Path $msvcRoot 'include'
+$lib = Join-Path $msvcRoot 'lib\x64'
 
 if (-not (Test-Path $inc)) { throw "MSVC include dir missing: $inc" }
 if (-not (Test-Path $lib)) { throw "MSVC lib dir missing: $lib" }
 
 function ensure-junction([string]$link, [string]$target) {
     if (Test-Path $link) {
-        $item = Get-Item $link
+        $item = Get-Item $link -Force
         if ($item.LinkType -eq 'Junction' -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            Write-Host "Junction exists: $link -> $($item.Target)"
-            return
+            $current = @($item.Target)[0]
+            if ($current -eq $target) {
+                Write-Host "Junction exists: $link -> $current"
+                return
+            }
+            [IO.Directory]::Delete($link)
+        } else {
+            throw "$link exists but is not a junction; remove it first"
         }
-        throw "$link exists but is not a junction; remove it first"
     }
     New-Item -ItemType Junction -Path $link -Target $target | Out-Null
     Write-Host "Created junction: $link -> $target"
 }
 
-ensure-junction 'C:\msvcinc' $inc
-ensure-junction 'C:\msvclib' $lib
+New-Item -ItemType Directory -Force -Path 'C:\MKWii\msvc-junctions' | Out-Null
+ensure-junction 'C:\MKWii\msvc-junctions\inc' $inc
+ensure-junction 'C:\MKWii\msvc-junctions\lib' $lib
 
 # Sanity-check the key files the toolchain relies on through the junctions.
 $checks = @(
-    'C:\msvcinc\vcruntime.h',
-    'C:\msvcinc\optional',
-    'C:\msvcinc\excpt.h',
-    'C:\msvcinc\vccorlib.h',
-    'C:\msvclib\libvcruntime.lib',
-    'C:\msvclib\libcmt.lib'
+    'C:\MKWii\msvc-junctions\inc\vcruntime.h',
+    'C:\MKWii\msvc-junctions\inc\optional',
+    'C:\MKWii\msvc-junctions\inc\excpt.h',
+    'C:\MKWii\msvc-junctions\inc\vccorlib.h',
+    'C:\MKWii\msvc-junctions\lib\libvcruntime.lib',
+    'C:\MKWii\msvc-junctions\lib\libcmt.lib'
 )
 $fail = 0
 foreach ($c in $checks) {

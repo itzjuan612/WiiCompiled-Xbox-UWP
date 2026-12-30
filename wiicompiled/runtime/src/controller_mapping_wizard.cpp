@@ -1,10 +1,12 @@
 #include "controller_mapping_wizard.h"
+#include "controller_mapping_rules.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 
 #include <imgui.h>
 #include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_joystick.h>
+#include <SDL3/SDL_platform.h>
 
 #include <algorithm>
 #include <array>
@@ -75,6 +77,31 @@ struct WizardState {
 
 WizardState g_wizard;
 
+// Mappings SDL does not ship for this platform, from the community
+// SDL_GameControllerDB. SDL only knows the raphnet Wii Classic adapter on
+// Linux, so elsewhere it went through the wizard, which bound the analog L/R
+// axes as triggers that read half pulled at rest.
+constexpr const char* kBuiltinMappings[] = {
+#if defined(_WIN32)
+    "030000009b2800002b00000000000000,Raphnet Wii Classic Adapter,a:b1,b:b4,back:b2,dpdown:b13,dpleft:b14,dpright:b15,dpup:b12,guide:b10,leftshoulder:b6,lefttrigger:b8,leftx:a0,lefty:a1,rightshoulder:b7,righttrigger:b9,rightx:a3,righty:a4,start:b3,x:b0,y:b5,",
+    "030000009b2800002c00000000000000,Raphnet Wii Classic Adapter,a:b1,b:b4,back:b2,dpdown:b13,dpleft:b14,dpright:b15,dpup:b12,guide:b10,leftshoulder:b6,lefttrigger:b8,leftx:a0,lefty:a1,rightshoulder:b7,righttrigger:b9,rightx:a3,righty:a4,start:b3,x:b0,y:b5,",
+    "030000009b2800008000000000000000,Raphnet Wii Classic Adapter,a:b1,b:b4,back:b2,dpdown:b13,dpleft:b14,dpright:b15,dpup:b12,guide:b10,leftshoulder:b6,lefttrigger:b8,leftx:a0,lefty:a1,rightshoulder:b7,righttrigger:b9,rightx:a3,righty:a4,start:b3,x:b0,y:b5,",
+#elif defined(__APPLE__)
+    "030000009b2800008000000022020000,Raphnet Wii Classic Adapter,a:b1,b:b4,back:b2,dpdown:b13,dpleft:b14,dpright:b15,dpup:b12,guide:b10,leftshoulder:b6,lefttrigger:b8,leftx:a0,lefty:a1,rightshoulder:b7,righttrigger:b9,rightx:a3,righty:a4,start:b3,x:b0,y:b5,",
+#endif
+    nullptr,
+};
+
+bool HasBuiltinMapping(std::string_view guid) {
+    for (const char* mapping : kBuiltinMappings) {
+        if (mapping != nullptr &&
+            controller_mapping_rules::SameDeviceGuid(controller_mapping_rules::MappingGuid(mapping), guid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::filesystem::path MappingDbPath() {
     return RuntimeConfigFile::ApplicationDataDirectory() / "gamecontrollerdb.txt";
 }
@@ -88,6 +115,13 @@ std::string GuidString(SDL_JoystickID instance) {
 bool BindingUsed(const std::string& value) {
     return std::any_of(g_wizard.bindings.begin(), g_wizard.bindings.end(),
                        [&](const std::optional<std::string>& b) { return b && *b == value; });
+}
+
+// Any binding of the axis: full, inverted or either half.
+bool AxisUsed(int axis) {
+    const std::string name = "a" + std::to_string(axis);
+    return BindingUsed(name) || BindingUsed(name + "~") || BindingUsed("+" + name) ||
+           BindingUsed("-" + name);
 }
 
 void SnapshotAxes() {
@@ -146,7 +180,7 @@ std::string BuildMappingString() {
             mapping += std::string(kSteps[i].mappingKey) + ":" + *g_wizard.bindings[i] + ",";
         }
     }
-    mapping += "platform:Windows,";
+    mapping += std::string("platform:") + SDL_GetPlatform() + ",";
     return mapping;
 }
 
@@ -288,19 +322,23 @@ void HandleAxisMotion(const SDL_JoyAxisEvent& event) {
     if (std::abs(delta) < threshold) {
         return;
     }
-    // Stick prompts ask for LEFT/UP, which SDL expects to be negative; triggers
-    // are expected to increase when pulled. A wrong-way delta means the raw
-    // axis is inverted, which the mapping expresses with a '~' suffix.
-    const bool expectNegative = step.kind == StepKind::Stick;
-    const bool inverted = expectNegative ? delta > 0 : delta < 0;
-    std::string value = "a" + std::to_string(event.axis);
-    // Reject reusing an axis already bound (with or without inversion).
-    if (BindingUsed(value) || BindingUsed(value + "~")) {
+    // Reject reusing an axis already bound in any form.
+    if (AxisUsed(event.axis)) {
         g_wizard.status = "That axis is already bound";
         return;
     }
-    if (inverted) {
-        value += "~";
+    std::string value;
+    if (step.kind == StepKind::Trigger) {
+        value = controller_mapping_rules::TriggerAxisBinding(event.axis, g_wizard.axisBaseline[event.axis],
+                                                             delta);
+    } else {
+        // Stick prompts ask for LEFT/UP, which SDL expects to be negative. A
+        // wrong-way delta means the raw axis is inverted, which the mapping
+        // expresses with a '~' suffix.
+        value = "a" + std::to_string(event.axis);
+        if (delta > 0) {
+            value += "~";
+        }
     }
     g_wizard.status.clear();
     AdvanceStep(value);
@@ -309,6 +347,12 @@ void HandleAxisMotion(const SDL_JoyAxisEvent& event) {
 } // namespace
 
 void LoadPersistedMappings() {
+    for (const char* mapping : kBuiltinMappings) {
+        if (mapping != nullptr && SDL_AddGamepadMapping(mapping) < 0) {
+            RT_LOG(RT_TAG_CONFIG) << "controller: rejected built-in mapping: " << mapping << " ("
+                                  << SDL_GetError() << ")" << std::endl;
+        }
+    }
     std::ifstream in(MappingDbPath());
     if (!in) {
         return;
@@ -318,6 +362,13 @@ void LoadPersistedMappings() {
     while (std::getline(in, line)) {
         const std::string trimmed = RuntimeConfigFile::Trim(line);
         if (trimmed.empty() || trimmed[0] == '#') {
+            continue;
+        }
+        // Built-in devices are never offered the wizard, so a line for one is
+        // an older wizard mapping; keep the built-in one instead.
+        if (HasBuiltinMapping(controller_mapping_rules::MappingGuid(trimmed))) {
+            RT_LOG(RT_TAG_CONFIG) << "gamecontrollerdb.txt: using the built-in mapping instead of: "
+                                  << trimmed << std::endl;
             continue;
         }
         if (SDL_AddGamepadMapping(trimmed.c_str()) >= 0) {
@@ -375,7 +426,7 @@ void DrawSetupList() {
         return;
     }
     ImGui::SeparatorText("Unrecognized controllers");
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 380.0f);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 380.0f * ImGui::GetIO().FontGlobalScale);
     ImGui::TextDisabled(
         "These devices have no usable gamepad mapping. Set one up by pressing "
         "each control when asked.");
@@ -401,8 +452,8 @@ void Draw() {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f,
                                    viewport->Pos.y + viewport->Size.y * 0.5f),
-                            ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(420.0f, 0.0f), ImGuiCond_Appearing);
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(420.0f * ImGui::GetIO().FontGlobalScale, 0.0f), ImGuiCond_Always);
     bool open = true;
     if (ImGui::Begin("Controller setup", &open,
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
@@ -412,7 +463,7 @@ void Draw() {
             ImGui::Text("Step %d of %d", static_cast<int>(g_wizard.stepIndex + 1),
                         static_cast<int>(kSteps.size()));
             ImGui::Spacing();
-            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 400.0f);
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 400.0f * ImGui::GetIO().FontGlobalScale);
             ImGui::TextUnformatted(kSteps[g_wizard.stepIndex].prompt);
             ImGui::PopTextWrapPos();
             ImGui::Spacing();
@@ -440,7 +491,7 @@ void Draw() {
                               [](const std::optional<std::string>& b) { return b.has_value(); });
             ImGui::Text("Captured %d of %d controls.", static_cast<int>(boundCount),
                         static_cast<int>(kSteps.size()));
-            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 400.0f);
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 400.0f * ImGui::GetIO().FontGlobalScale);
             ImGui::TextDisabled("Save applies the mapping now and remembers it for future launches.");
             ImGui::PopTextWrapPos();
             ImGui::Spacing();

@@ -1,4 +1,5 @@
 /generated/
+/runtime/native-index.json
 /Assets/
 /assets/
 /PulsarPacks/
@@ -26,7 +27,7 @@ Code.pul
 /build/
 /build-*/
 /native-build/
-/native-build-macos/
+/native-build-macos*/
 /local-products/
 /dist/
 /out/
@@ -65,7 +66,8 @@ project.lock.json
 /.vs/
 /.vscode/
 /.idea/
-/tools/
+/tools/*
+__pycache__/
 /TEMP/
 /tmp/
 /test_output/
@@ -73,7 +75,7 @@ project.lock.json
 output.txt
 
 # UWP build output and probe scratch
-/native-build-uwp/
+/native-build-uwp*/
 /Launcher/uwp-dawn/build/
 /Launcher/uwp-smoke/
 
@@ -90,3 +92,5 @@ output.txt
 /Launcher/uwp-appx/package/initial_pipeline_cache.db
 /Launcher/uwp-appx/package/Config.toml
 
+# Operating System
+.DS_Store

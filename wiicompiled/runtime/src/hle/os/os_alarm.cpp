@@ -10,12 +10,11 @@
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
+#include "hle/bluetooth_hle.h"
 #include "hle/net/network.h"
-#include "generated/RuntimeConfig.h"
+#include "guest_small_data.h"
 #include "os_internal.h"
-
-extern "C" void func_801AADE0(CpuContext* ctx);
-extern "C" void func_801A0620(CpuContext* ctx);
+#include "guest_function_imports.h"
 
 // ============================================================================
 // Alarm queue helpers
@@ -41,7 +40,7 @@ struct AlarmProcessScope {
 // the other call sites have never logged.
 void EnsureSda1Base(CpuContext* cpu, bool logOnce = false)
 {
-    if (cpu->gpr[13] == RuntimeConfig::SDA1_BASE) {
+    if (cpu->gpr[13] == GuestSmallData::kSda1Base) {
         return;
     }
 
@@ -51,7 +50,7 @@ void EnsureSda1Base(CpuContext* cpu, bool logOnce = false)
             RT_LOG(RT_TAG_OS) << "OS_HLE_ProcessAlarms: fixing r13 to SDA1 base" << std::endl;
         });
     }
-    cpu->gpr[13] = RuntimeConfig::SDA1_BASE;
+    cpu->gpr[13] = GuestSmallData::kSda1Base;
 }
 
 void IncrementSchedulerDisableCount()
@@ -99,7 +98,7 @@ void SanitizeAlarmQueue(CpuContext* cpu)
         return;
     }
 
-    const uint32_t queueBase = cpu->gpr[13] - kAlarmQueueOffsetFromR13;
+    const uint32_t queueBase = kAlarmQueueAddr;
     try {
         const uint32_t head = ::Memory::Read32(queueBase);
         const uint32_t tail = ::Memory::Read32(queueBase + 4u);
@@ -168,7 +167,7 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
     {
         AlarmProcessScope alarmProcessScope;
         SanitizeAlarmQueue(cpu);
-        const uint32_t queueBase = cpu->gpr[13] - kAlarmQueueOffsetFromR13;
+        const uint32_t queueBase = kAlarmQueueAddr;
 
         try {
             for (int i = 0; i < maxToProcess; ++i) {
@@ -208,7 +207,7 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
                     cpu->gpr[5] = 0;
                     cpu->gpr[6] = 0;
                     cpu->gpr[7] = handler;
-                    func_801A0620(cpu);
+                    MKW_GUEST_FUNC(801A0620)(cpu);
                 }
 
                 if (handler != 0) {
@@ -222,7 +221,6 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
                         throw;
                     }
                     DecrementSchedulerDisableCount();
-                    RunDeferredReschedule(cpu);
                 }
             }
         } catch (const ::Memory::AccessViolation& e) {
@@ -233,8 +231,12 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
     // Host DNS workers never touch guest memory. Commit their output here on
     // the scheduler thread, waking synchronous IOS waiters or queuing async IOS
     // callbacks before the callback drain below.
-    bool completionNeedsReschedule = false;
+    bool completionNeedsReschedule = handledAny;
     if (Network_HLE_ProcessCompletions(cpu)) {
+        handledAny = true;
+        completionNeedsReschedule = true;
+    }
+    if (Bluetooth_HLE_ProcessCompletions(cpu)) {
         handledAny = true;
         completionNeedsReschedule = true;
     }
@@ -286,7 +288,13 @@ extern "C" void OSSetAlarm_HLE_801a0870(CpuContext* ctx)
     try {
         now = ReadSystemTime();
     } catch (const ::Memory::AccessViolation&) {
-        now = (static_cast<uint64_t>(PPC_Mftbu()) << 32) | PPC_Mftb();
+        now = PPC_ReadTimeBase();
+    }
+
+    // RFL splits its in-memory RFL_DB.dat CRC16 check into 5 KB chunks separated by 19 ms alarms.
+    if (handler == MKW_GADDR(800C7C40)) {
+        tickHi = 0;
+        tickLo = 0;
     }
 
     const uint64_t offset = (static_cast<uint64_t>(tickHi) << 32) | tickLo;
@@ -305,7 +313,7 @@ extern "C" void OSSetAlarm_HLE_801a0870(CpuContext* ctx)
         return;
     }
 
-    const uint32_t queueBase = cpu->gpr[13] - kAlarmQueueOffsetFromR13;
+    const uint32_t queueBase = kAlarmQueueAddr;
     try {
         const uint32_t head = ::Memory::Read32(queueBase);
         if (head == 0) {
@@ -423,7 +431,7 @@ extern "C" void OS__SetPeriodicAlarm_801a08e0(CpuContext* ctx)
 
     cpu->gpr[3] = startHi;
     cpu->gpr[4] = startLo;
-    func_801AADE0(cpu);
+    MKW_GUEST_FUNC(801AADE0)(cpu);
     Memory::Write32(alarm + 0x20u, cpu->gpr[3]);
     Memory::Write32(alarm + 0x24u, cpu->gpr[4]);
 
@@ -431,7 +439,7 @@ extern "C" void OS__SetPeriodicAlarm_801a08e0(CpuContext* ctx)
     cpu->gpr[5] = 0;
     cpu->gpr[6] = 0;
     cpu->gpr[7] = handler;
-    func_801A0620(cpu);
+    MKW_GUEST_FUNC(801A0620)(cpu);
 
     cpu->gpr[3] = static_cast<uint32_t>(OS__RestoreInterrupts_801a65d4(level));
 }
@@ -446,18 +454,21 @@ PPC_NATIVE_OVERRIDE_VOID(801A08E0, OS__SetPeriodicAlarm_801a08e0, (CpuContext* c
 // returning 0 when the manager pointer (0x80386298) is null.
 extern "C" uint32_t RFLiIsWorking_HLE_800bd860()
 {
-    // Pump alarms/callbacks on the current guest thread when available. Using a
-    // detached persistent context here can leave the busy loop waiting on work
-    // that completed on the wrong scheduling context.
-    CpuContext* cpu = TryGetCpuContext();
-    if (!cpu) {
-        cpu = &GetPersistentCpuContext();
-    }
+    // Alarm callbacks interrupt the caller; keep their register writes private.
+    GuestInterruptCallbackContext interrupt;
+    CpuContext* cpu = interrupt.get();
     EnsureSda1Base(cpu);
-    ProcessAlarmQueue(cpu, 32);
+    IncrementSchedulerDisableCount();
+    try {
+        ProcessAlarmQueue(cpu, 32);
+    } catch (...) {
+        DecrementSchedulerDisableCount();
+        throw;
+    }
+    DecrementSchedulerDisableCount();
 
     // Now return the actual "working" status
-    constexpr uint32_t kRflManagerPtrAddr = 0x80386298u;
+    const uint32_t kRflManagerPtrAddr = MKW_GADDR(80386298);
     constexpr uint32_t kWorkingFlagOffset = 0x1b34u;
 
     try {

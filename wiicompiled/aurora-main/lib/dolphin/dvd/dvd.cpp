@@ -1,61 +1,146 @@
 #include <aurora/dvd.h>
 #include <dolphin/dvd.h>
+
+#include <algorithm>
 #include <dolphin/os.h>
 #include <nod.h>
 #include <SDL3/SDL_iostream.h>
+#include <tracy/Tracy.hpp>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
+#include <unordered_map>
 #include <vector>
+
+#include "dvd.hpp"
 
 #include "../../internal.hpp"
 
+using namespace aurora::dvd::impl;
+
+namespace aurora::dvd::impl {
+  NodHandle* s_partition = nullptr;
+	std::vector<FSTEntry> s_virtualEntries;
+	AuroraOverlayCallbacks s_virtualCallbacks{};
+  std::vector<FSTEntry> s_fstEntries;
+  // Map from public FST entryNums (matching base disc, Aurora-assigned for new overlay entries)
+  // To the current FST indexes (that we use for navigating the tree).
+  // Unfilled spots are given the k_invalidFstEntry value.
+  std::vector<FstIndex> s_entryNumToFstIndex;
+  s32 s_baseEntryCount = 0;
+  FstIndex s_currentDir = 0;
+  std::string s_currentPath = "/";
+  BOOL s_autoInvalidation = FALSE;
+  BOOL s_autoFatalMessaging = FALSE;
+  DVDDiskID s_diskID = {};
+  DVDLowCallback s_resetCoverCallback = nullptr;
+  bool s_initialized = false;
+  bool s_overlayCallbacksSet = false;
+  AuroraOverlayCallbacks s_overlayCallbacks;
+  std::mutex s_fstLock;
+}
+
 namespace {
 
-struct FSTEntry {
-  std::string name;
-  bool isDir = false;
-  u32 parent = 0;
-  u32 nextOrLength = 0;
+class CommandDataBase {
+public:
+  virtual ~CommandDataBase() = default;
+  virtual int64_t read(uint8_t *buf, size_t len) = 0;
+  virtual int64_t seek(int64_t offset, int32_t whence) = 0;
 };
 
-struct IterateContext {
-  std::vector<FSTEntry>* entries = nullptr;
-  std::vector<std::pair<u32, u32>> dirStack;
+class CommandDataNod final : public CommandDataBase {
+public:
+  NodHandle* handle;
+  explicit CommandDataNod(NodHandle* nod_handle) : handle(nod_handle) { }
+  ~CommandDataNod() override {
+    nod_free(handle);
+  }
+
+  int64_t read(uint8_t* buf, size_t len) override {
+    return nod_read(handle, buf, len);
+  }
+
+  int64_t seek(int64_t offset, int32_t whence) override {
+    return nod_seek(handle, offset, whence);
+  }
 };
 
-NodHandle* s_disc = nullptr;
-NodHandle* s_partition = nullptr;
-std::vector<FSTEntry> s_fstEntries;
-s32 s_currentDir = 0;
-std::string s_currentPath = "/";
-BOOL s_autoInvalidation = FALSE;
-BOOL s_autoFatalMessaging = FALSE;
-DVDDiskID s_diskID = {};
-DVDLowCallback s_resetCoverCallback = nullptr;
-bool s_initialized = false;
+class CommandDataOverlay final : public CommandDataBase {
+public:
+  void* handle;
+  AuroraOverlayCallbacks callbacks;
+  explicit CommandDataOverlay(void* handle, const AuroraOverlayCallbacks& callbacks) : handle(handle), callbacks(callbacks) { }
+  ~CommandDataOverlay() override {
+    callbacks.close(handle);
+  }
+
+  int64_t read(uint8_t* buf, size_t len) override {
+    return callbacks.read(handle, buf, len);
+  }
+
+  int64_t seek(int64_t offset, int32_t whence) override {
+    return callbacks.seek(handle, offset, whence);
+  }
+};
+
+CommandDataNod* s_disc;
+std::mutex s_fileHandleMutex;
+std::unordered_map<const DVDCommandBlock*, std::unique_ptr<CommandDataBase>> s_fileHandles;
+
+CommandDataBase* getFileHandle(const DVDCommandBlock* block) {
+	std::lock_guard lock(s_fileHandleMutex);
+	const auto it = s_fileHandles.find(block);
+	if (it == s_fileHandles.end()) {
+		return nullptr;
+	}
+
+	return it->second.get();
+}
 
 void clearState() {
+	{
+		std::lock_guard lock(s_fileHandleMutex);
+		s_fileHandles.clear();
+	}
+
   if (s_partition != nullptr) {
     nod_free(s_partition);
     s_partition = nullptr;
   }
   if (s_disc != nullptr) {
-    nod_free(s_disc);
+    delete s_disc;
     s_disc = nullptr;
   }
+  s_virtualEntries.clear();
+  s_virtualCallbacks = {};
   s_fstEntries.clear();
+  s_entryNumToFstIndex.clear();
+  s_baseEntryCount = 0;
   s_currentDir = 0;
   s_currentPath = "/";
   s_diskID = {};
   s_initialized = false;
 }
 
-bool isValidEntryIndex(s32 entry) { return entry >= 0 && static_cast<size_t>(entry) < s_fstEntries.size(); }
+bool isValidEntryNum(s32 entry) {
+  return entry >= 0 && static_cast<size_t>(entry) < s_entryNumToFstIndex.size() &&
+         s_entryNumToFstIndex[entry] != k_invalidFstEntry;
+}
+
+bool isValidFstIndex(FstIndex entry) {
+  return entry >= 0 && static_cast<size_t>(entry) < s_fstEntries.size();
+}
 
 bool isAligned(const void* addr, uintptr_t align) {
   return (reinterpret_cast<uintptr_t>(addr) & (align - 1)) == 0;
@@ -102,80 +187,12 @@ void sdlStreamClose(void* userData) {
   SDL_CloseIO(io);
 }
 
-u32 fstCallback(u32 index, NodNodeKind kind, const char* name, u32 size, void* userData) {
-  auto* ctx = static_cast<IterateContext*>(userData);
-
-  while (!ctx->dirStack.empty() && index >= ctx->dirStack.back().second) {
-    ctx->dirStack.pop_back();
-  }
-
-  if (ctx->entries->size() <= index) {
-    ctx->entries->resize(index + 1);
-  }
-
-  FSTEntry& entry = (*ctx->entries)[index];
-  entry.name = (name != nullptr) ? name : "";
-  entry.isDir = (kind == NOD_NODE_KIND_DIRECTORY);
-  entry.parent = ctx->dirStack.empty() ? 0 : ctx->dirStack.back().first;
-  entry.nextOrLength = size;
-
-  if (entry.isDir) {
-    ctx->dirStack.emplace_back(index, size);
-  }
-
-  return index + 1;
-}
-
-bool rebuildFST() {
-  if (s_partition == nullptr) {
-    return false;
-  }
-
-  s_fstEntries.clear();
-  IterateContext ctx{};
-  ctx.entries = &s_fstEntries;
-  nod_partition_iterate_fst(s_partition, fstCallback, &ctx);
-
-  if (s_fstEntries.empty()) {
-    FSTEntry root;
-    root.name = "";
-    root.isDir = true;
-    root.parent = 0;
-    root.nextOrLength = 1;
-    s_fstEntries.push_back(std::move(root));
-  }
-
-  s_fstEntries[0].name.clear();
-  s_fstEntries[0].isDir = true;
-  s_fstEntries[0].parent = 0;
-  if (s_fstEntries[0].nextOrLength < 1 || s_fstEntries[0].nextOrLength > s_fstEntries.size()) {
-    s_fstEntries[0].nextOrLength = static_cast<u32>(s_fstEntries.size());
-  }
-  return true;
-}
-
 bool nameEqualsIgnoreCase(const std::string& lhs, const char* rhs, size_t rhsLen) {
-  if (lhs.size() != rhsLen) {
-    return false;
-  }
-  for (size_t i = 0; i < rhsLen; ++i) {
-    char lc = lhs[i];
-    char rc = rhs[i];
-    if (lc >= 'a' && lc <= 'z') {
-      lc = static_cast<char>(lc - 'a' + 'A');
-    }
-    if (rc >= 'a' && rc <= 'z') {
-      rc = static_cast<char>(rc - 'a' + 'A');
-    }
-    if (lc != rc) {
-      return false;
-    }
-  }
-  return true;
+  return aurora::dvd::impl::nameEqualsIgnoreCase(lhs, std::string_view(rhs, rhsLen));
 }
 
-s32 findInDir(s32 dirEntry, const char* name, size_t nameLen) {
-  if (!isValidEntryIndex(dirEntry) || !s_fstEntries[dirEntry].isDir) {
+FstIndex findInDir(FstIndex dirEntry, const char* name, size_t nameLen) {
+  if (!isValidFstIndex(dirEntry) || !s_fstEntries[dirEntry].isDir) {
     return -1;
   }
 
@@ -183,7 +200,7 @@ s32 findInDir(s32 dirEntry, const char* name, size_t nameLen) {
   u32 i = static_cast<u32>(dirEntry) + 1;
   while (i < childEnd && i < s_fstEntries.size()) {
     if (nameEqualsIgnoreCase(s_fstEntries[i].name, name, nameLen)) {
-      return static_cast<s32>(i);
+      return static_cast<FstIndex>(i);
     }
 
     if (s_fstEntries[i].isDir) {
@@ -196,16 +213,17 @@ s32 findInDir(s32 dirEntry, const char* name, size_t nameLen) {
   return -1;
 }
 
-std::string buildDirPath(s32 entryNum) {
-  if (entryNum <= 0 || !isValidEntryIndex(entryNum)) {
+std::string build_path(FstIndex fstIndex) {
+  if (fstIndex <= 0 || !isValidFstIndex(fstIndex)) {
     return "/";
   }
 
+  const bool isDir = s_fstEntries[fstIndex].isDir;
   std::vector<std::string> parts;
-  s32 cur = entryNum;
-  while (cur > 0 && isValidEntryIndex(cur)) {
+  FstIndex cur = fstIndex;
+  while (cur > 0 && isValidFstIndex(cur)) {
     parts.push_back(s_fstEntries[cur].name);
-    s32 parent = static_cast<s32>(s_fstEntries[cur].parent);
+    auto parent = s_fstEntries[cur].parent;
     if (parent == cur) {
       break;
     }
@@ -214,13 +232,18 @@ std::string buildDirPath(s32 entryNum) {
 
   std::string out = "/";
   for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
+    if (it != parts.rbegin()) {
+      out += '/';
+    }
     out += *it;
+  }
+  if (isDir) {
     out += '/';
   }
   return out;
 }
 
-s32 readFromHandle(NodHandle* handle, void* out, s32 length, s32 offset, u32* transferredOut) {
+s32 readFromHandle(CommandDataBase* handle, void* out, s32 length, s32 offset, u32* transferredOut) {
   if (transferredOut != nullptr) {
     *transferredOut = 0;
   }
@@ -230,7 +253,7 @@ s32 readFromHandle(NodHandle* handle, void* out, s32 length, s32 offset, u32* tr
   if (length == 0) {
     return 0;
   }
-  if (nod_seek(handle, offset, 0) < 0) {
+  if (handle->seek(offset, 0) < 0) {
     return DVD_RESULT_FATAL_ERROR;
   }
 
@@ -238,7 +261,7 @@ s32 readFromHandle(NodHandle* handle, void* out, s32 length, s32 offset, u32* tr
   s32 totalRead = 0;
   s32 remaining = length;
   while (remaining > 0) {
-    const int64_t read = nod_read(handle, writePtr + totalRead, static_cast<size_t>(remaining));
+    const int64_t read = handle->read(writePtr + totalRead, static_cast<size_t>(remaining));
     if (read < 0) {
       return DVD_RESULT_FATAL_ERROR;
     }
@@ -255,12 +278,48 @@ s32 readFromHandle(NodHandle* handle, void* out, s32 length, s32 offset, u32* tr
   return totalRead;
 }
 
+template <typename T>
+void atomic_store_relaxed(T& ref, T val) {
+#if defined(__cpp_lib_atomic_ref)
+  std::atomic_ref<T>{ref}.store(val, std::memory_order_relaxed);
+#else
+  __atomic_store_n(&ref, val, __ATOMIC_RELAXED);
+#endif
+}
+
+template <typename T>
+void atomic_store_release(T& ref, T val) {
+#if defined(__cpp_lib_atomic_ref)
+  std::atomic_ref<T>{ref}.store(val, std::memory_order_release);
+#else
+  __atomic_store_n(&ref, val, __ATOMIC_RELEASE);
+#endif
+}
+
+template <typename T>
+T atomic_load_relaxed(const T& ref) {
+#if defined(__cpp_lib_atomic_ref)
+  return std::atomic_ref<T>{const_cast<T&>(ref)}.load(std::memory_order_relaxed);
+#else
+  return __atomic_load_n(const_cast<T*>(&ref), __ATOMIC_RELAXED);
+#endif
+}
+
+template <typename T>
+T atomic_load_acquire(const T& ref) {
+#if defined(__cpp_lib_atomic_ref)
+  return std::atomic_ref<T>{const_cast<T&>(ref)}.load(std::memory_order_acquire);
+#else
+  return __atomic_load_n(const_cast<T*>(&ref), __ATOMIC_ACQUIRE);
+#endif
+}
+
 void setCommandResult(DVDCommandBlock* block, s32 state, u32 transferred) {
   if (block == nullptr) {
     return;
   }
-  block->state = state;
-  block->transferredSize = transferred;
+  atomic_store_relaxed(block->transferredSize, transferred);
+  atomic_store_release(block->state, state);
 }
 
 s32 stateForResult(s32 result) {
@@ -274,14 +333,19 @@ s32 stateForResult(s32 result) {
 }
 
 bool isCommandBlockIdle(const DVDCommandBlock* block) {
-  return block != nullptr && block->state != DVD_STATE_BUSY && block->state != DVD_STATE_WAITING;
+  if (block == nullptr) {
+    return false;
+  }
+  const s32 state = atomic_load_acquire(block->state);
+  return state != DVD_STATE_BUSY && state != DVD_STATE_WAITING;
 }
 
-NodHandle* getCommandHandle(DVDCommandBlock* block) {
-  if (block != nullptr && block->userData != nullptr) {
-    return static_cast<NodHandle*>(block->userData);
-  }
-  return s_disc;
+CommandDataBase* getCommandHandle(DVDCommandBlock* block) {
+	if (auto* handle = getFileHandle(block)) {
+		return handle;
+	}
+
+	return s_disc;
 }
 
 void beginCommand(DVDCommandBlock* block, u32 command, void* addr, u32 length, u32 offset, DVDCBCallback callback) {
@@ -292,14 +356,286 @@ void beginCommand(DVDCommandBlock* block, u32 command, void* addr, u32 length, u
   block->addr = addr;
   block->length = length;
   block->offset = offset;
-  block->transferredSize = 0;
+  atomic_store_relaxed(block->transferredSize, 0u);
   block->callback = callback;
-  block->state = DVD_STATE_BUSY;
+  atomic_store_release(block->state, DVD_STATE_BUSY);
 }
 
 void finishCommand(DVDCommandBlock* block, s32 result, u32 transferred) {
   setCommandResult(block, stateForResult(result), transferred);
 }
+
+class DvdWorker {
+public:
+  ~DvdWorker() { stop(); }
+
+  void start() {
+    std::lock_guard lk{m_mutex};
+    if (m_running) {
+      return;
+    }
+    m_shutdown = false;
+    m_thread = std::thread([this] { run(); });
+    m_running = true;
+  }
+
+  void stop() {
+    std::vector<DVDCommandBlock*> canceledBlocks;
+    bool stoppedFromWorker = false;
+    {
+      std::lock_guard lk{m_mutex};
+      if (!m_running) {
+        return;
+      }
+      m_shutdown = true;
+      canceledBlocks = discard_pending_commands_locked();
+      if (std::this_thread::get_id() == m_thread.get_id()) {
+        m_running = false;
+        m_thread.detach();
+        stoppedFromWorker = true;
+      } else if (m_activeBlock != nullptr) {
+        m_cancelActiveBlock = m_activeBlock;
+      }
+    }
+    complete_canceled_commands(canceledBlocks);
+    m_doneCv.notify_all();
+    if (stoppedFromWorker) {
+      return;
+    }
+    m_cv.notify_all();
+    m_thread.join();
+    {
+      std::lock_guard lk{m_mutex};
+      m_running = false;
+    }
+    m_doneCv.notify_all();
+  }
+
+  void enqueue(DVDCommandBlock* block, CommandDataBase* handle) {
+    bool executeNow = false;
+    {
+      std::lock_guard lk(m_mutex);
+      if (!m_running || m_shutdown) {
+        executeNow = true;
+      } else {
+        atomic_store_release(block->state, DVD_STATE_WAITING);
+        m_queue.push_back({block, handle});
+      }
+    }
+    if (executeNow) {
+      execute(block, handle);
+      return;
+    }
+    m_cv.notify_one();
+  }
+
+  void retire_command(DVDCommandBlock* block) {
+    if (block == nullptr) {
+      return;
+    }
+
+    DVDCommandBlock* canceledBlock = nullptr;
+    std::unique_lock lk{m_mutex};
+    for (auto it = m_queue.begin(); it != m_queue.end(); ++it) {
+      if (it->block == block) {
+        m_queue.erase(it);
+        canceledBlock = block;
+        lk.unlock();
+        complete_canceled_command(canceledBlock);
+        m_doneCv.notify_all();
+        return;
+      }
+    }
+
+    if (m_activeBlock == block && std::this_thread::get_id() != m_thread.get_id()) {
+      m_cancelActiveBlock = block;
+      m_doneCv.wait(lk, [&] { return !m_running || m_activeBlock != block; });
+    } else {
+      atomic_store_release(block->state, DVD_STATE_CANCELED);
+      lk.unlock();
+      m_doneCv.notify_all();
+      return;
+    }
+  }
+
+  void cancel_all() {
+    std::vector<DVDCommandBlock*> canceledBlocks;
+    bool waitForActive = false;
+    {
+      std::lock_guard lk{m_mutex};
+      canceledBlocks = discard_pending_commands_locked();
+      if (m_activeBlock != nullptr && std::this_thread::get_id() != m_thread.get_id()) {
+        m_cancelActiveBlock = m_activeBlock;
+        waitForActive = true;
+      }
+    }
+
+    complete_canceled_commands(canceledBlocks);
+    m_doneCv.notify_all();
+
+    if (waitForActive) {
+      std::unique_lock lk{m_mutex};
+      m_doneCv.wait(lk, [&] { return !m_running || m_activeBlock == nullptr; });
+    }
+  }
+
+  void drain_command(DVDCommandBlock* block) {
+    if (block == nullptr) {
+      return;
+    }
+
+    DVDCommandBlock* canceledBlock = nullptr;
+    std::unique_lock lk{m_mutex};
+    for (auto it = m_queue.begin(); it != m_queue.end(); ++it) {
+      if (it->block == block) {
+        m_queue.erase(it);
+        canceledBlock = block;
+        lk.unlock();
+        complete_canceled_command(canceledBlock);
+        m_doneCv.notify_all();
+        return;
+      }
+    }
+
+    if (m_activeBlock == block && std::this_thread::get_id() != m_thread.get_id()) {
+      m_cancelActiveBlock = block;
+      m_doneCv.wait(lk, [&] { return !m_running || m_activeBlock != block; });
+    }
+  }
+
+  void wait(const DVDCommandBlock* block) {
+    if (block == nullptr) {
+      return;
+    }
+    std::unique_lock lk{m_mutex};
+    m_doneCv.wait(lk, [&] {
+      const s32 state = atomic_load_acquire(block->state);
+      return !m_running || (m_activeBlock != block && state != DVD_STATE_BUSY && state != DVD_STATE_WAITING);
+    });
+  }
+
+private:
+  void run() {
+#ifdef TRACY_ENABLE
+    tracy::SetThreadName("Aurora DVD worker");
+#endif
+
+    std::unique_lock lk{m_mutex};
+    while (true) {
+      m_cv.wait(lk, [&] { return m_shutdown || !m_queue.empty(); });
+      if (m_shutdown) {
+        return;
+      }
+      const auto [block, handle] = m_queue.front();
+      m_queue.pop_front();
+      m_activeBlock = block;
+      atomic_store_release(block->state, DVD_STATE_BUSY);
+      lk.unlock();
+      process_command(block, handle);
+      lk.lock();
+      m_activeBlock = nullptr;
+      if (m_cancelActiveBlock == block) {
+        m_cancelActiveBlock = nullptr;
+      }
+      lk.unlock();
+      m_doneCv.notify_all();
+      lk.lock();
+    }
+  }
+
+  static std::pair<s32, u32> perform_command(DVDCommandBlock* block, CommandDataBase* handle) {
+    s32 result;
+    u32 transferred = 0;
+    if (block->command == DVD_COMMAND_SEEK) {
+      const int64_t seek = handle != nullptr ? handle->seek(block->offset, 0) : -1;
+      result = seek < 0 ? DVD_RESULT_FATAL_ERROR : DVD_RESULT_GOOD;
+    } else {
+      result = readFromHandle(handle, block->addr, static_cast<s32>(block->length), static_cast<s32>(block->offset),
+                              &transferred);
+    }
+    return {result, transferred};
+  }
+
+  void process_command(DVDCommandBlock* block, CommandDataBase* handle) {
+    auto [result, transferred] = perform_command(block, handle);
+    if (consume_active_cancel(block)) {
+      result = DVD_RESULT_CANCELED;
+      transferred = 0;
+    }
+    finishCommand(block, result, transferred);
+    if (block->callback != nullptr) {
+      block->callback(result, block);
+    }
+  }
+
+  void execute(DVDCommandBlock* block, CommandDataBase* handle) {
+    {
+      std::lock_guard lk{m_mutex};
+      m_activeBlock = block;
+      atomic_store_release(block->state, DVD_STATE_BUSY);
+    }
+    process_command(block, handle);
+    {
+      std::lock_guard lk{m_mutex};
+      m_activeBlock = nullptr;
+      if (m_cancelActiveBlock == block) {
+        m_cancelActiveBlock = nullptr;
+      }
+    }
+    m_doneCv.notify_all();
+  }
+
+  bool consume_active_cancel(DVDCommandBlock* block) {
+    std::lock_guard lk{m_mutex};
+    if (m_cancelActiveBlock != block) {
+      return false;
+    }
+    m_cancelActiveBlock = nullptr;
+    return true;
+  }
+
+  static void complete_canceled_command(DVDCommandBlock* block) {
+    if (block == nullptr) {
+      return;
+    }
+    finishCommand(block, DVD_RESULT_CANCELED, 0);
+    if (block->callback != nullptr) {
+      block->callback(DVD_RESULT_CANCELED, block);
+    }
+  }
+
+  static void complete_canceled_commands(const std::vector<DVDCommandBlock*>& blocks) {
+    for (auto* block : blocks) {
+      complete_canceled_command(block);
+    }
+  }
+
+  std::vector<DVDCommandBlock*> discard_pending_commands_locked() {
+    std::vector<DVDCommandBlock*> blocks;
+    blocks.reserve(m_queue.size());
+    for (const auto& command : m_queue) {
+      blocks.push_back(command.block);
+    }
+    m_queue.clear();
+    return blocks;
+  }
+
+  std::thread m_thread;
+  std::mutex m_mutex;
+  std::condition_variable m_cv;
+  std::condition_variable m_doneCv;
+  struct Command {
+    DVDCommandBlock* block;
+    CommandDataBase* handle;
+  };
+  std::deque<Command> m_queue;
+  DVDCommandBlock* m_activeBlock = nullptr;
+  DVDCommandBlock* m_cancelActiveBlock = nullptr;
+  bool m_running = false;
+  bool m_shutdown = false;
+};
+
+DvdWorker s_worker;
 
 int completeImmediateCommand(DVDCommandBlock* block, u32 command, s32 result, u32 transferred, DVDCBCallback callback) {
   beginCommand(block, command, nullptr, 0, 0, callback);
@@ -343,6 +679,7 @@ bool aurora_dvd_open(const char* disc_path) {
     return false;
   }
 
+  s_worker.stop();
   clearState();
 
   SDL_IOStream* io = SDL_IOFromFile(disc_path, "rb");
@@ -360,20 +697,23 @@ bool aurora_dvd_open(const char* disc_path) {
       .preloader_threads = 1,
   };
 
-  NodResult result = nod_disc_open_stream(&stream, &options, &s_disc);
-  if (result != NOD_RESULT_OK || s_disc == nullptr) {
+  NodHandle* discHandle;
+  NodResult result = nod_disc_open_stream(&stream, &options, &discHandle);
+  if (result != NOD_RESULT_OK || discHandle == nullptr) {
     clearState();
     return false;
   }
 
-  result = nod_disc_open_partition_kind(s_disc, NOD_PARTITION_KIND_DATA, nullptr, &s_partition);
+  s_disc = new CommandDataNod(discHandle);
+
+  result = nod_disc_open_partition_kind(s_disc->handle, NOD_PARTITION_KIND_DATA, nullptr, &s_partition);
   if (result != NOD_RESULT_OK || s_partition == nullptr) {
     clearState();
     return false;
   }
 
   NodDiscHeader header{};
-  if (nod_disc_header(s_disc, &header) == NOD_RESULT_OK) {
+  if (nod_disc_header(s_disc->handle, &header) == NOD_RESULT_OK) {
     std::memcpy(s_diskID.gameName, header.game_id, sizeof(s_diskID.gameName));
     std::memcpy(s_diskID.company, header.game_id + sizeof(s_diskID.gameName), sizeof(s_diskID.company));
     s_diskID.diskNumber = header.disc_num;
@@ -392,10 +732,34 @@ bool aurora_dvd_open(const char* disc_path) {
   s_currentDir = 0;
   s_currentPath = "/";
   s_initialized = true;
+  s_worker.start();
   return true;
 }
 
-void aurora_dvd_close(void) { clearState(); }
+bool aurora_dvd_open_virtual(const AuroraDVDEntry* entries, size_t count, const AuroraOverlayCallbacks* callbacks) {
+	if (callbacks == nullptr || callbacks->open == nullptr || callbacks->close == nullptr ||
+		callbacks->read == nullptr || callbacks->seek == nullptr) {
+		return false;
+	}
+
+	s_worker.stop();
+	clearState();
+
+	if (!setVirtualEntries(entries, count) || !rebuildFST()) {
+		clearState();
+		return false;
+	}
+
+	s_virtualCallbacks = *callbacks;
+	s_initialized = true;
+	s_worker.start();
+	return true;
+}
+
+void aurora_dvd_close(void) {
+  s_worker.stop();
+  clearState();
+}
 
 void DVDInit(void) {}
 
@@ -416,51 +780,43 @@ const u8* DVDGetDOLLocation(s32* out_size) {
   return meta.raw_dol.data;
 }
 
-int DVDReadAbsAsyncPrio(DVDCommandBlock* block, void* addr, s32 length, s32 offset, DVDCBCallback callback, s32 prio) {
+static int DVDReadAbsAsyncPrioInternal(DVDCommandBlock* block, u32 command, void* addr, s32 length, s32 offset,
+                                       DVDCBCallback callback, s32 prio, CommandDataBase* handle) {
   (void)prio;
   ASSERTMSGLINE(0x780, block, "DVDReadAbsAsync(): null pointer is specified to command block address.");
   ASSERTMSGLINE(0x781, addr, "DVDReadAbsAsync(): null pointer is specified to addr.");
-  ASSERTMSGLINE(0x783, isAligned(addr, 32), "DVDReadAbsAsync(): address must be aligned with 32 byte boundary.");
-  ASSERTMSGLINE(0x785, !(length & (32 - 1)), "DVDReadAbsAsync(): length must be a multiple of 32.");
-  ASSERTMSGLINE(0x787, !(offset & (4 - 1)), "DVDReadAbsAsync(): offset must be a multiple of 4.");
   ASSERTMSGLINE(0x789, length >= 0, "DVD read: negative value was specified to length of the read\n");
+  ASSERTMSGLINE(0x793, isCommandBlockIdle(block),
+                "DVDReadAbsAsync(): command block is used for processing previous request.");
 
-  beginCommand(block, DVD_COMMAND_READ, addr, static_cast<u32>(length), static_cast<u32>(offset), callback);
-  u32 transferred = 0;
-  s32 result = readFromHandle(getCommandHandle(block), addr, length, offset, &transferred);
-  finishCommand(block, result, transferred);
-  if (callback != nullptr) {
-    callback(result, block);
-  }
-  const bool idle = isCommandBlockIdle(block);
-  ASSERTMSGLINE(0x793, idle, "DVDReadAbsAsync(): command block is used for processing previous request.");
+  beginCommand(block, command, addr, static_cast<u32>(length), static_cast<u32>(offset), callback);
+  s_worker.enqueue(block, handle);
+  return TRUE;
+}
+
+int DVDReadAbsAsyncPrio(DVDCommandBlock* block, void* addr, s32 length, s32 offset, DVDCBCallback callback, s32 prio) {
+  return DVDReadAbsAsyncPrioInternal(block, DVD_COMMAND_READ, addr, length, offset, callback, prio, s_disc);
+}
+
+static int DVDSeekAbsAsyncPrioInternal(DVDCommandBlock* block, s32 offset, DVDCBCallback callback, s32 prio,
+                                     CommandDataBase* handle) {
+  (void)prio;
+  ASSERTMSGLINE(0x7AA, block, "DVDSeekAbs(): null pointer is specified to command block address.");
+  ASSERTMSGLINE(0x7AC, !(offset & (4 - 1)), "DVDSeekAbs(): offset must be a multiple of 4.");
+  ASSERTMSGLINE(0x7B3, isCommandBlockIdle(block),
+                "DVDSeekAbs(): command block is used for processing previous request.");
+
+  beginCommand(block, DVD_COMMAND_SEEK, nullptr, 0, static_cast<u32>(offset), callback);
+  s_worker.enqueue(block, handle);
   return TRUE;
 }
 
 int DVDSeekAbsAsyncPrio(DVDCommandBlock* block, s32 offset, DVDCBCallback callback, s32 prio) {
-  (void)prio;
-  ASSERTMSGLINE(0x7AA, block, "DVDSeekAbs(): null pointer is specified to command block address.");
-  ASSERTMSGLINE(0x7AC, !(offset & (4 - 1)), "DVDSeekAbs(): offset must be a multiple of 4.");
-
-  beginCommand(block, DVD_COMMAND_SEEK, nullptr, 0, static_cast<u32>(offset), callback);
-  NodHandle* handle = getCommandHandle(block);
-  const int64_t seek = handle != nullptr ? nod_seek(handle, static_cast<int64_t>(offset), 0) : -1;
-  const s32 result = (seek < 0) ? DVD_RESULT_FATAL_ERROR : DVD_RESULT_GOOD;
-  finishCommand(block, result, 0);
-  if (callback != nullptr) {
-    callback(result, block);
-  }
-  const bool idle = isCommandBlockIdle(block);
-  ASSERTMSGLINE(0x7B3, idle, "DVDSeekAbs(): command block is used for processing previous request.");
-  return TRUE;
+  return DVDSeekAbsAsyncPrioInternal(block, offset, callback, prio, s_disc);
 }
 
 int DVDReadAbsAsyncForBS(DVDCommandBlock* block, void* addr, s32 length, s32 offset, DVDCBCallback callback) {
-  const int result = DVDReadAbsAsyncPrio(block, addr, length, offset, callback, 2);
-  if (result != FALSE && block != nullptr) {
-    block->command = DVD_COMMAND_BSREAD;
-  }
-  return result;
+  return DVDReadAbsAsyncPrioInternal(block, DVD_COMMAND_BSREAD, addr, length, offset, callback, 2, s_disc);
 }
 
 int DVDReadDiskID(DVDCommandBlock* block, DVDDiskID* diskID, DVDCBCallback callback) {
@@ -491,7 +847,7 @@ int DVDPrepareStreamAbsAsync(DVDCommandBlock* block, u32 length, u32 offset, DVD
 
 int DVDCancelStreamAsync(DVDCommandBlock* block, DVDCBCallback callback) {
   if (block != nullptr) {
-    block->state = DVD_STATE_CANCELED;
+    atomic_store_release(block->state, DVD_STATE_CANCELED);
   }
   if (callback != nullptr) {
     callback(DVD_RESULT_CANCELED, block);
@@ -501,7 +857,7 @@ int DVDCancelStreamAsync(DVDCommandBlock* block, DVDCBCallback callback) {
 
 s32 DVDCancelStream(DVDCommandBlock* block) {
   if (block != nullptr) {
-    block->state = DVD_STATE_CANCELED;
+    atomic_store_release(block->state, DVD_STATE_CANCELED);
   }
   return DVD_RESULT_GOOD;
 }
@@ -633,7 +989,7 @@ s32 DVDGetCommandBlockStatus(const DVDCommandBlock* block) {
   if (block == nullptr) {
     return DVD_STATE_END;
   }
-  return block->state;
+  return atomic_load_acquire(block->state);
 }
 
 s32 DVDGetDriveStatus(void) { return s_initialized ? DVD_STATE_END : DVD_STATE_NO_DISK; }
@@ -649,9 +1005,7 @@ void DVDPause(void) {}
 void DVDResume(void) {}
 
 int DVDCancelAsync(DVDCommandBlock* block, DVDCBCallback callback) {
-  if (block != nullptr) {
-    block->state = DVD_STATE_CANCELED;
-  }
+  s_worker.retire_command(block);
   if (callback != nullptr) {
     callback(DVD_RESULT_GOOD, block);
   }
@@ -659,20 +1013,23 @@ int DVDCancelAsync(DVDCommandBlock* block, DVDCBCallback callback) {
 }
 
 s32 DVDCancel(volatile DVDCommandBlock* block) {
-  if (block != nullptr) {
-    block->state = DVD_STATE_CANCELED;
-  }
+  auto* mutableBlock = const_cast<DVDCommandBlock*>(block);
+  s_worker.retire_command(mutableBlock);
   return DVD_RESULT_GOOD;
 }
 
 int DVDCancelAllAsync(DVDCBCallback callback) {
+  s_worker.cancel_all();
   if (callback != nullptr) {
     callback(DVD_RESULT_CANCELED, nullptr);
   }
   return TRUE;
 }
 
-s32 DVDCancelAll(void) { return DVD_RESULT_GOOD; }
+s32 DVDCancelAll(void) {
+  s_worker.cancel_all();
+  return DVD_RESULT_GOOD;
+}
 
 DVDDiskID* DVDGetCurrentDiskID(void) { return &s_diskID; }
 
@@ -685,11 +1042,13 @@ int DVDSetAutoFatalMessaging(BOOL enable) {
 }
 
 s32 DVDConvertPathToEntrynum(const char* pathPtr) {
+  std::lock_guard lock(s_fstLock);
+
   if (!s_initialized || pathPtr == nullptr || s_fstEntries.empty()) {
     return -1;
   }
 
-  s32 current = 0;
+  FstIndex current = 0;
   const char* p = pathPtr;
   if (*p == '/') {
     ++p;
@@ -705,7 +1064,7 @@ s32 DVDConvertPathToEntrynum(const char* pathPtr) {
       break;
     }
 
-    if (!isValidEntryIndex(current) || !s_fstEntries[current].isDir) {
+    if (!isValidFstIndex(current) || !s_fstEntries[current].isDir) {
       return -1;
     }
 
@@ -720,7 +1079,7 @@ s32 DVDConvertPathToEntrynum(const char* pathPtr) {
     } else if (compLen == 2 && p[0] == '.' && p[1] == '.') {
       current = static_cast<s32>(s_fstEntries[current].parent);
     } else {
-      const s32 found = findInDir(current, p, compLen);
+      const FstIndex found = findInDir(current, p, compLen);
       if (found < 0) {
         return -1;
       }
@@ -729,29 +1088,82 @@ s32 DVDConvertPathToEntrynum(const char* pathPtr) {
     p = compEnd;
   }
 
-  return current;
+  assert(isValidFstIndex(current));
+  return s_fstEntries[current].origEntryNum;
+}
+
+BOOL DVDConvertEntrynumToPath(s32 entrynum, char* path, u32 maxlen) {
+  std::lock_guard lock(s_fstLock);
+
+  if (path == nullptr || maxlen == 0) {
+    return FALSE;
+  }
+  path[0] = '\0';
+
+  if (!s_initialized || !isValidEntryNum(entrynum)) {
+    return FALSE;
+  }
+
+  const std::string entryPath = build_path(s_entryNumToFstIndex[entrynum]);
+  const size_t copyLen = std::min(entryPath.size(), static_cast<size_t>(maxlen - 1));
+  std::memcpy(path, entryPath.data(), copyLen);
+  path[copyLen] = '\0';
+  return entryPath.size() < maxlen ? TRUE : FALSE;
 }
 
 BOOL DVDFastOpen(s32 entrynum, DVDFileInfo* fileInfo) {
-  if (!s_initialized || fileInfo == nullptr || !isValidEntryIndex(entrynum) || s_partition == nullptr) {
-    return FALSE;
-  }
-  if (s_fstEntries[entrynum].isDir) {
+  std::lock_guard lock(s_fstLock);
+
+  if (!s_initialized || fileInfo == nullptr || !isValidEntryNum(entrynum)) {
     return FALSE;
   }
 
-  std::memset(fileInfo, 0, sizeof(*fileInfo));
+  const auto fstIndex = s_entryNumToFstIndex[entrynum];
+  assert(fstIndex >= 0);
+
+  const auto& entry = s_fstEntries[fstIndex];
+  if (entry.isDir) {
+    return FALSE;
+  }
+
   fileInfo->startAddr = 0;
-  fileInfo->length = s_fstEntries[entrynum].nextOrLength;
+  fileInfo->length = entry.nextOrLength;
+  fileInfo->callback = nullptr;
+  fileInfo->auroraHandle = nullptr;
+  setCommandResult(&fileInfo->cb, DVD_STATE_END, 0);
 
-  NodHandle* handle = nullptr;
-  NodResult result = nod_partition_open_file(s_partition, static_cast<u32>(entrynum), &handle);
-  if (result != NOD_RESULT_OK || handle == nullptr) {
-    return FALSE;
+  std::unique_ptr<CommandDataBase> fileHandle;
+  if (entry.isOverlay) {
+    const auto handle = s_overlayCallbacks.open(entry.overlayData);
+    if (!handle) {
+      return FALSE;
+    }
+
+    fileHandle = std::make_unique<CommandDataOverlay>(handle, s_overlayCallbacks);
+	} else if (!s_virtualEntries.empty()) {
+		void* handle = s_virtualCallbacks.open(entry.overlayData);
+
+		if (handle == nullptr) {
+			return FALSE;
+		}
+
+		fileHandle = std::make_unique<CommandDataOverlay>(handle, s_virtualCallbacks);
+  } else {
+    NodHandle* handle = nullptr;
+    NodResult result = nod_partition_open_file(s_partition, entry.origEntryNum, &handle);
+    if (result != NOD_RESULT_OK || handle == nullptr) {
+      return FALSE;
+    }
+
+    fileHandle = std::make_unique<CommandDataNod>(handle);
   }
 
-  fileInfo->cb.userData = handle;
-  fileInfo->cb.state = DVD_STATE_END;
+	{
+		std::lock_guard lock(s_fileHandleMutex);
+		s_fileHandles[&fileInfo->cb] = std::move(fileHandle);
+	}
+
+  atomic_store_release(fileInfo->cb.state, DVD_STATE_END);
   return TRUE;
 }
 
@@ -767,11 +1179,17 @@ BOOL DVDClose(DVDFileInfo* fileInfo) {
   if (fileInfo == nullptr) {
     return FALSE;
   }
-  if (fileInfo->cb.userData != nullptr) {
-    nod_free(static_cast<NodHandle*>(fileInfo->cb.userData));
-    fileInfo->cb.userData = nullptr;
-  }
-  fileInfo->cb.state = DVD_STATE_END;
+  s_worker.drain_command(&fileInfo->cb);
+	std::unique_ptr<CommandDataBase> fileHandle;
+	{
+		std::lock_guard lock(s_fileHandleMutex);
+		const auto it = s_fileHandles.find(&fileInfo->cb);
+		if (it != s_fileHandles.end()) {
+			fileHandle = std::move(it->second);
+			s_fileHandles.erase(it);
+		}
+	}
+  atomic_store_release(fileInfo->cb.state, DVD_STATE_END);
   return TRUE;
 }
 
@@ -788,15 +1206,28 @@ BOOL DVDGetCurrentDir(char* path, u32 maxlen) {
 
 BOOL DVDChangeDir(const char* dirName) {
   s32 entry = DVDConvertPathToEntrynum(dirName);
-  if (!isValidEntryIndex(entry) || !s_fstEntries[entry].isDir) {
+
+  std::lock_guard lock(s_fstLock);
+
+  if (!isValidEntryNum(entry)) {
     return FALSE;
   }
-  s_currentDir = entry;
-  s_currentPath = buildDirPath(entry);
+
+  const auto fstIndex = s_entryNumToFstIndex[entry];
+  if (!s_fstEntries[fstIndex].isDir) {
+    return FALSE;
+  }
+
+  s_currentDir = fstIndex;
+  s_currentPath = build_path(fstIndex);
   return TRUE;
 }
 
 BOOL DVDReadAsyncPrio(DVDFileInfo* fileInfo, void* addr, s32 length, s32 offset, DVDCallback callback, s32 prio) {
+	if (fileInfo == nullptr || getFileHandle(&fileInfo->cb) == nullptr) {
+		return FALSE;
+	}
+
   ASSERTMSGLINE(0x2C7, fileInfo, "DVDReadAsync(): null pointer is specified to file info address  ");
   ASSERTMSGLINE(0x2C8, addr, "DVDReadAsync(): null pointer is specified to addr  ");
 
@@ -806,24 +1237,29 @@ BOOL DVDReadAsyncPrio(DVDFileInfo* fileInfo, void* addr, s32 length, s32 offset,
                 "DVDReadAsync(): specified area is out of the file  ");
 
   fileInfo->callback = callback;
-  DVDReadAbsAsyncPrio(&fileInfo->cb, addr, length, offset, cbForReadAsync, prio);
-  return TRUE;
+	return DVDReadAbsAsyncPrioInternal(&fileInfo->cb, DVD_COMMAND_READ, addr, length, offset, cbForReadAsync, prio, getFileHandle(&fileInfo->cb));
 }
 
 s32 DVDReadPrio(DVDFileInfo* fileInfo, void* addr, s32 length, s32 offset, s32 prio) {
   if (!DVDReadAsyncPrio(fileInfo, addr, length, offset, nullptr, prio)) {
     return DVD_RESULT_FATAL_ERROR;
   }
-  if (fileInfo->cb.state == DVD_STATE_END) {
-    return static_cast<s32>(fileInfo->cb.transferredSize);
+  s_worker.wait(&fileInfo->cb);
+  const s32 state = atomic_load_acquire(fileInfo->cb.state);
+  if (state == DVD_STATE_END) {
+    return static_cast<s32>(atomic_load_relaxed(fileInfo->cb.transferredSize));
   }
-  if (fileInfo->cb.state == DVD_STATE_CANCELED) {
+  if (state == DVD_STATE_CANCELED) {
     return DVD_RESULT_CANCELED;
   }
   return DVD_RESULT_FATAL_ERROR;
 }
 
 int DVDSeekAsyncPrio(DVDFileInfo* fileInfo, s32 offset, void (*callback)(s32, DVDFileInfo*), s32 prio) {
+	if (fileInfo == nullptr || getFileHandle(&fileInfo->cb) == nullptr) {
+		return FALSE;
+	}
+
   ASSERTMSGLINE(0x368, fileInfo, "DVDSeek(): null pointer is specified to file info address  ");
   ASSERTMSGLINE(0x36C, !(offset & 3), "DVDSeek(): offset must be multiple of 4 byte  ");
 
@@ -831,18 +1267,19 @@ int DVDSeekAsyncPrio(DVDFileInfo* fileInfo, s32 offset, void (*callback)(s32, DV
                 "DVDSeek(): offset is out of the file  ");
 
   fileInfo->callback = callback;
-  DVDSeekAbsAsyncPrio(&fileInfo->cb, offset, cbForSeekAsync, prio);
-  return 1;
+	return DVDSeekAbsAsyncPrioInternal(&fileInfo->cb, offset, cbForSeekAsync, prio, getFileHandle(&fileInfo->cb));
 }
 
 s32 DVDSeekPrio(DVDFileInfo* fileInfo, s32 offset, s32 prio) {
   if (!DVDSeekAsyncPrio(fileInfo, offset, nullptr, prio)) {
     return DVD_RESULT_FATAL_ERROR;
   }
-  if (fileInfo->cb.state == DVD_STATE_END) {
+  s_worker.wait(&fileInfo->cb);
+  const s32 state = atomic_load_acquire(fileInfo->cb.state);
+  if (state == DVD_STATE_END) {
     return DVD_RESULT_GOOD;
   }
-  if (fileInfo->cb.state == DVD_STATE_CANCELED) {
+  if (state == DVD_STATE_CANCELED) {
     return DVD_RESULT_CANCELED;
   }
   return DVD_RESULT_FATAL_ERROR;
@@ -852,16 +1289,24 @@ s32 DVDGetFileInfoStatus(const DVDFileInfo* fileInfo) {
   if (fileInfo == nullptr) {
     return DVD_STATE_END;
   }
-  return fileInfo->cb.state;
+  return atomic_load_acquire(fileInfo->cb.state);
 }
 
 BOOL DVDFastOpenDir(s32 entrynum, DVDDir* dir) {
-  if (!isValidEntryIndex(entrynum) || dir == nullptr || !s_fstEntries[entrynum].isDir) {
+  std::lock_guard lock(s_fstLock);
+
+  if (!isValidEntryNum(entrynum) || dir == nullptr) {
     return FALSE;
   }
+
+  const auto fstIndex = s_entryNumToFstIndex[entrynum];
+  if (!s_fstEntries[fstIndex].isDir) {
+    return FALSE;
+  }
+
   dir->entryNum = static_cast<u32>(entrynum);
-  dir->location = static_cast<u32>(entrynum) + 1;
-  dir->next = s_fstEntries[entrynum].nextOrLength;
+  dir->location = static_cast<u32>(fstIndex) + 1;
+  dir->next = s_fstEntries[fstIndex].nextOrLength;
   return TRUE;
 }
 
@@ -877,13 +1322,16 @@ int DVDReadDir(DVDDir* dir, DVDDirEntry* dirent) {
   if (dir == nullptr || dirent == nullptr) {
     return FALSE;
   }
+
+  std::lock_guard lock(s_fstLock);
+
   if (dir->location >= dir->next || dir->location >= s_fstEntries.size()) {
     return FALSE;
   }
 
   const u32 index = dir->location;
   FSTEntry& entry = s_fstEntries[index];
-  dirent->entryNum = index;
+  dirent->entryNum = static_cast<u32>(entry.origEntryNum);
   dirent->isDir = entry.isDir ? TRUE : FALSE;
   dirent->name = entry.name.empty() ? nullptr : entry.name.data();
 
@@ -905,7 +1353,15 @@ void DVDRewindDir(DVDDir* dir) {
   if (dir == nullptr) {
     return;
   }
-  dir->location = dir->entryNum + 1;
+
+  std::lock_guard lock(s_fstLock);
+  const s32 entryNum = static_cast<s32>(dir->entryNum);
+  if (!isValidEntryNum(entryNum)) {
+    return;
+  }
+
+  const auto fstIndex = s_entryNumToFstIndex[entryNum];
+  dir->location = static_cast<u32>(fstIndex) + 1;
 }
 
 void* DVDGetFSTLocation(void) {
@@ -917,7 +1373,7 @@ void* DVDGetFSTLocation(void) {
 
 BOOL DVDPrepareStreamAsync(DVDFileInfo* fileInfo, u32 length, u32 offset, DVDCallback callback) {
   ASSERTMSGLINE(0x46C, fileInfo, "DVDPrepareStreamAsync(): NULL file info was specified");
-  if (fileInfo == nullptr || fileInfo->cb.userData == nullptr) {
+  if (fileInfo == nullptr || getFileHandle(&fileInfo->cb) == nullptr) {
     return FALSE;
   }
   if (length == 0) {
@@ -925,10 +1381,8 @@ BOOL DVDPrepareStreamAsync(DVDFileInfo* fileInfo, u32 length, u32 offset, DVDCal
   }
   const uint64_t end = static_cast<uint64_t>(offset) + static_cast<uint64_t>(length);
   if (!(offset < fileInfo->length && end <= fileInfo->length)) {
-    OSPanic(__FILE__, 0x484,
-            "DVDPrepareStreamAsync(): The area specified (offset(0x%x), length(0x%x)) is out of the file", offset,
-            length);
-    return FALSE;
+    Log.fatal("DVDPrepareStreamAsync(): The area specified (offset(0x{:x}), length(0x{:x})) is out of the file", offset,
+              length);
   }
   fileInfo->callback = callback;
   return DVDPrepareStreamAbsAsync(&fileInfo->cb, length, offset, cbForPrepareStreamAsync);
@@ -945,7 +1399,7 @@ s32 DVDGetTransferredSize(DVDFileInfo* fileinfo) {
   if (fileinfo == nullptr) {
     return 0;
   }
-  return static_cast<s32>(fileinfo->cb.transferredSize);
+  return static_cast<s32>(atomic_load_relaxed(fileinfo->cb.transferredSize));
 }
 
 int DVDCompareDiskID(const DVDDiskID* id1, const DVDDiskID* id2) {
@@ -998,7 +1452,7 @@ BOOL DVDLowRead(void* addr, u32 length, u32 offset, DVDLowCallback callback) {
 }
 
 BOOL DVDLowSeek(u32 offset, DVDLowCallback callback) {
-  const int64_t seek = s_disc != nullptr ? nod_seek(s_disc, static_cast<int64_t>(offset), 0) : -1;
+  const int64_t seek = s_disc != nullptr ? s_disc->seek(static_cast<int64_t>(offset), 0) : -1;
   if (callback != nullptr) {
     callback(static_cast<u32>((seek >= 0) ? DVD_RESULT_GOOD : DVD_RESULT_FATAL_ERROR));
   }

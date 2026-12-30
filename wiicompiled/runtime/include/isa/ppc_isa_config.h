@@ -69,6 +69,15 @@ inline constexpr bool MkwStateFreeAbiEnabled(uint32_t) noexcept
 // Left empty so it composes cleanly with the __declspec(noinline) it is always paired with in
 // ppc_isa_quantized.h (MKW_PPC_NO_INLINE MKW_PPC_COLD inline ...).
 #define MKW_PPC_COLD
+// MSVC has no System V ABI attribute: translated bodies and state-free calls keep the platform
+// Win64 convention, which is what every MSVC-compiled caller uses.
+#define MKW_STATE_FREE_CALL
+#define MKW_TRANSLATED_BODY_CALL
+#define MKW_TRANSLATED_BODY(symbol) symbol
+#define MKW_TRANSLATED_BODY_IS_DISTINCT 0
+// Only leaf helpers can preserve vectors; MSVC has no preserve_most/preserve_all attributes.
+#define MKW_PPC_COLD_PRESERVE MKW_PPC_NO_INLINE MKW_PPC_COLD
+#define MKW_PPC_COLD_LEAF MKW_PPC_NO_INLINE MKW_PPC_COLD
 // The 2-lane statefree result: on Clang this is a 16-byte GCC extended vector (two uint64 lanes).
 // MSVC's __m128i is an *opaque* type - it cannot be brace-initialized from {u64, u64} (the
 // generated `return { cached_r0, cached_r3 };`) nor indexed with [0]/[1] (1260 generated uses) -
@@ -81,6 +90,39 @@ struct MkwStateFreeResult2 {
 };
 #else
 #define MKW_PPC_ALWAYS_INLINE_BODY __attribute__((always_inline))
+// Translated state-free bodies are only called directly from other translated code, never through
+// the registry or a host caller, so on Windows x64 they use System V: six integer argument
+// registers, a 16-byte register result, and no callee-saved XMM6-XMM15, RSI or RDI. A Win64 caller
+// saves those once where it enters the region, and every frame still has unwind info.
+#if defined(_WIN32) && defined(__x86_64__)
+#define MKW_STATE_FREE_CALL __attribute__((sysv_abi))
+#else
+#define MKW_STATE_FREE_CALL
+#endif
+// Every translated function body is System V on Windows x64 as well, under its own symbol, so a
+// direct call between two translated functions saves no XMM6-XMM15, RSI or RDI. The public symbol
+// keeps the Win64 convention for the registry, host code and any other declaration of it, and
+// enters the body through MkwEnterTranslatedBody. Elsewhere the body is the public symbol.
+#if defined(_WIN32) && defined(__x86_64__)
+#define MKW_TRANSLATED_BODY_CALL __attribute__((sysv_abi))
+#define MKW_TRANSLATED_BODY(symbol) symbol##_sysv
+#define MKW_TRANSLATED_BODY_IS_DISTINCT 1
+#else
+#define MKW_TRANSLATED_BODY_CALL
+#define MKW_TRANSLATED_BODY(symbol) symbol
+#define MKW_TRANSLATED_BODY_IS_DISTINCT 0
+#endif
 #define MKW_PPC_COLD __attribute__((cold))
+
+// Only leaf helpers can preserve vectors. Calls may clear the upper YMM lanes.
+#if defined(__x86_64__) && defined(__clang__)
+#define MKW_PPC_COLD_PRESERVE MKW_PPC_NO_INLINE MKW_PPC_COLD __attribute__((preserve_most))
+#define MKW_PPC_COLD_LEAF MKW_PPC_NO_INLINE MKW_PPC_COLD __attribute__((preserve_all))
+#else
+#define MKW_PPC_COLD_PRESERVE MKW_PPC_NO_INLINE MKW_PPC_COLD
+#define MKW_PPC_COLD_LEAF MKW_PPC_NO_INLINE MKW_PPC_COLD
+#endif
+
+
 using MkwStateFreeResult2 = uint64_t __attribute__((ext_vector_type(2)));
 #endif

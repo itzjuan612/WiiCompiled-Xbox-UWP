@@ -14,22 +14,44 @@ param(
 function to-slash([string]$p) { return $p.Replace('\', '/') }
 
 # --- MSVC + SDK roots (from UWPToolchainMSVC.cmake) -------------------------
-$vs2022   = 'E:\Program Files\Microsoft Visual Studio\2022\Community'
-$msvcRoot = "$vs2022\VC\Tools\MSVC\14.44.35207"
-$msvcBin  = "$msvcRoot\bin\Hostx64\x64"
-$msvcInc  = "$msvcRoot\include"
-$msvcLib  = "$msvcRoot\lib\x64"
-$sdkRoot  = 'C:\WindowsSDK'
-$sdkVer   = '10.0.28000.0'
-$sdkInc   = "$sdkRoot\Include\$sdkVer"
-$sdkLib   = "$sdkRoot\Lib\$sdkVer"
-$sdkBin   = "$sdkRoot\bin\$sdkVer\x64"
-$unimeta  = "$sdkRoot\UnionMetadata\$sdkVer"
+function Get-MsvcRoot {
+    if ($env:MKW_MSVC_ROOT) { return (to-slash ([IO.Path]::GetFullPath($env:MKW_MSVC_ROOT))) }
+    $candidates = @(Get-ChildItem 'E:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*', 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*' -Directory -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.FullName } |
+        Sort-Object { Split-Path $_ -Leaf } -Descending)
+    if ($candidates.Count -eq 0) { throw 'No MSVC toolset found' }
+    return (to-slash $candidates[0])
+}
+function Get-SdkRoot {
+    if ($env:MKW_SDK_ROOT) { return (to-slash $env:MKW_SDK_ROOT) }
+    foreach ($candidate in @('D:\WindowsSDK', 'C:\WindowsSDK')) {
+        if (Test-Path (Join-Path $candidate 'Include')) { return (to-slash $candidate) }
+    }
+    throw 'Windows SDK root not found; set MKW_SDK_ROOT'
+}
+$msvcRoot = Get-MsvcRoot
+$msvcWin  = $msvcRoot.Replace('/', '\')
+$msvcBin  = "$msvcWin\bin\Hostx64\x64"
+$msvcInc  = "$msvcWin\include"
+$msvcLib  = "$msvcWin\lib\x64"
+$sdkRoot  = Get-SdkRoot
+$sdkWin   = $sdkRoot.Replace('/', '\')
+$sdkVer   = if ($env:MKW_SDK_VER) { $env:MKW_SDK_VER } else { (Get-ChildItem (Join-Path $sdkWin 'Include') -Directory | Sort-Object Name -Descending | Select-Object -First 1).Name }
+if (-not $sdkVer) { throw 'Windows SDK version not found; set MKW_SDK_VER' }
+$sdkInc   = "$sdkWin\Include\$sdkVer"
+$sdkLib   = "$sdkWin\Lib\$sdkVer"
+$sdkBin   = "$sdkWin\bin\$sdkVer\x64"
+$unimeta  = "$sdkWin\UnionMetadata\$sdkVer"
 
+$env:MKW_MSVC_ROOT = $msvcRoot
+$env:MKW_SDK_ROOT  = $sdkRoot
+$env:MKW_SDK_VER   = $sdkVer
+$env:MKW_MSCVINC   = 'C:/MKWii/msvc-junctions/inc'
+$env:MKW_MSCVLIB   = 'C:/MKWii/msvc-junctions/lib'
 $env:INCLUDE = @($msvcInc, "$sdkInc\ucrt", "$sdkInc\um", "$sdkInc\winrt", "$sdkInc\shared") -join ';'
 $env:LIB     = @($msvcLib, "$sdkLib\ucrt\x64", "$sdkLib\um\x64") -join ';'
 $env:LIBPATH = "$unimeta;$msvcLib;$sdkLib\ucrt\x64;$sdkLib\um\x64"
-$env:WindowsSDKDir     = "$sdkRoot\"
+$env:WindowsSDKDir     = "$sdkWin\"
 $env:WindowsSdkVersion = $sdkVer
 $env:PATH  = "$msvcBin;$sdkBin;$env:PATH"
 

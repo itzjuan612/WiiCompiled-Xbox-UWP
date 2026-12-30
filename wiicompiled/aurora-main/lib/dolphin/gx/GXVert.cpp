@@ -1,9 +1,11 @@
 #include "gx.hpp"
 #include "__gx.h"
 #include "../../gx/fifo.hpp"
+#include "../../gfx/resources.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -14,6 +16,9 @@ static u32 sBeginFifoSize = 0;
 static GXPrimitive sBeginPrimitive = GX_TRIANGLES;
 static GXVtxFmt sBeginVtxFmt = GX_VTXFMT0;
 static bool sInBegin = false;
+// GX_AUTO: offset of the u32 byte-length placeholder to patch in GXEnd
+static u32 sBeginSizeOffset = 0;
+static bool sBeginAuto = false;
 static GXAttr sWriteAttr = GX_VA_NULL;
 static u32 sWriteAttrComps = 0;
 
@@ -54,7 +59,7 @@ struct Scalar {
 };
 
 static Scalar scalar_f32(float value) {
-  return Scalar{.kind = ScalarKind::Float, .f = value, .s = static_cast<int32_t>(value), .u = static_cast<uint32_t>(value)};
+  return Scalar{.kind = ScalarKind::Float, .f = value};
 }
 
 static Scalar scalar_u32(uint32_t value) {
@@ -516,11 +521,8 @@ static void write_index_attr(GXAttr attr, u16 index, bool index16) {
   advance_attr(attr, 1);
 }
 
-} // namespace
 
-extern "C" {
-
-void GXBegin(GXPrimitive primitive, GXVtxFmt vtxFmt, u16 nVerts) {
+void pre_begin() {
   CHECK(!sInBegin, "GXBegin: called without matching GXEnd");
 
   // Flush dirty state before starting a draw
@@ -532,11 +534,67 @@ void GXBegin(GXPrimitive primitive, GXVtxFmt vtxFmt, u16 nVerts) {
   if (*reinterpret_cast<u32*>(&__gx->vNum) != 0) {
     __GXSendFlushPrim();
   }
+}
 
-  GX_WRITE_U8(vtxFmt | primitive);
-  GX_WRITE_U16(nVerts);
+u32 component_size(GXCompType type) {
+  switch (type) {
+  case GX_U8:
+  case GX_S8:
+    return 1;
+  case GX_U16:
+  case GX_S16:
+    return 2;
+  default:
+    return 4;
+  }
+}
 
-  // Record state for vertex count validation in GXEnd
+u32 color_size(GXCompType type) {
+  switch (type) {
+  case GX_RGB565:
+  case GX_RGBA4:
+    return 2;
+  case GX_RGB8:
+  case GX_RGBA6:
+    return 3;
+  default:
+    return 4;
+  }
+}
+
+// Size of one vertex for the VCD/VAT state that the next draw will be decoded with.
+u32 vertex_size(GXVtxFmt vtxFmt) {
+  ensure_vtx_cache(vtxFmt);
+  u32 size = 0;
+  for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
+    const auto attr = static_cast<GXAttr>(i);
+    const AttrCacheEntry& entry = attr_cache(attr);
+    const bool nbt3 = attr == GX_VA_NRM && entry.fmt.cnt == GX_NRM_NBT3;
+    switch (entry.type) {
+    case GX_NONE:
+      break;
+    case GX_INDEX8:
+      size += nbt3 ? 3 : 1;
+      break;
+    case GX_INDEX16:
+      size += nbt3 ? 6 : 2;
+      break;
+    case GX_DIRECT:
+    default:
+      if (is_matrix_index_attr(attr)) {
+        size += 1;
+      } else if (is_color_attr(attr)) {
+        size += color_size(entry.fmt.type);
+      } else {
+        size += entry.expected * component_size(entry.fmt.type);
+      }
+      break;
+    }
+  }
+  return size;
+}
+
+void post_begin(GXPrimitive primitive, GXVtxFmt vtxFmt, u16 nVerts) {
   sBeginNVerts = nVerts;
   sBeginFifoSize = aurora::gx::fifo::get_buffer_size();
   sBeginPrimitive = primitive;
@@ -546,31 +604,65 @@ void GXBegin(GXPrimitive primitive, GXVtxFmt vtxFmt, u16 nVerts) {
   reset_attr_writer();
 }
 
+} // namespace
+
+extern "C" {
+
+void GXBegin(GXPrimitive primitive, GXVtxFmt vtxFmt, u16 nVerts) {
+  pre_begin();
+
+  const u8 drawCmd = static_cast<u8>(vtxFmt) | static_cast<u8>(primitive);
+  sBeginAuto = nVerts == GX_AUTO;
+  if (sBeginAuto) {
+    AURORA_ASSERT(!aurora::gx::fifo::in_display_list(), "GXBegin: GX_AUTO not supported in display lists");
+    GX_WRITE_AURORA(GX_AURORA_DRAW_SIZED);
+    GX_WRITE_U8(drawCmd);
+    sBeginSizeOffset = aurora::gx::fifo::get_buffer_size();
+    GX_WRITE_U32(0);
+  } else {
+    GX_WRITE_U8(drawCmd);
+    GX_WRITE_U16(nVerts);
+  }
+
+  post_begin(primitive, vtxFmt, nVerts);
+}
+
+void GXBeginIndexed(GXVtxFmt vtxFmt, u16 nVerts, const u16* indices, u32 nIndices) {
+  pre_begin();
+  AURORA_ASSERT(nVerts != 0, "GXBeginIndexed: vertex count must be nonzero");
+  AURORA_ASSERT(indices != nullptr, "GXBeginIndexed: indices must not be null");
+  AURORA_ASSERT(nIndices != 0, "GXBeginIndexed: index count must be nonzero");
+  AURORA_ASSERT(nIndices % 3 == 0, "GXBeginIndexed: index count must describe whole triangles");
+  AURORA_ASSERT(nIndices <= UINT32_MAX / sizeof(u16), "GXBeginIndexed: index data size overflow");
+
+  sBeginAuto = false;
+  GX_WRITE_AURORA(GX_AURORA_DRAW_INDEXED);
+  GX_WRITE_U8(static_cast<u8>(vtxFmt) | static_cast<u8>(GX_TRIANGLES));
+  GX_WRITE_U16(nVerts);
+  GX_WRITE_U32(nIndices);
+
+  // Indices are host-endian even in a big-endian FIFO
+  aurora::gx::fifo::write_data(indices, nIndices * sizeof(u16));
+
+  post_begin(GX_TRIANGLES, vtxFmt, nVerts);
+}
+
 void GXEnd() {
   if (sInBegin) {
-    u32 bytesWritten = aurora::gx::fifo::get_buffer_size() - sBeginFifoSize;
-    if (sBeginNVerts > 0 && bytesWritten > 0) {
-      u32 vtxSize = bytesWritten / sBeginNVerts;
-      u32 remainder = bytesWritten % sBeginNVerts;
-      if (remainder != 0) {
-        Log.warn("GXEnd: vertex data not evenly divisible: {} bytes for {} vertices prim={} fmt={} "
-                 "vcdLo=0x{:08x} vcdHi=0x{:08x} vatA=0x{:08x} vatB=0x{:08x} vatC=0x{:08x}",
-                 bytesWritten, sBeginNVerts, underlying(sBeginPrimitive), underlying(sBeginVtxFmt),
-                 __gx->vcdLo, __gx->vcdHi, __gx->vatA[sBeginVtxFmt], __gx->vatB[sBeginVtxFmt],
-                 __gx->vatC[sBeginVtxFmt]);
-      }
-      u32 actualVerts = (vtxSize > 0) ? bytesWritten / vtxSize : 0;
-      CHECK(actualVerts == sBeginNVerts,
-            "GXEnd: vertex count mismatch: GXBegin declared {} vertices ({}B each, {}B total) "
-            "but {} bytes were written ({} vertices)",
-            sBeginNVerts, vtxSize, sBeginNVerts * vtxSize, bytesWritten, actualVerts);
+    const u32 bytesWritten = aurora::gx::fifo::get_buffer_size() - sBeginFifoSize;
+    if (sBeginAuto) {
+      aurora::gx::fifo::patch_u32(sBeginSizeOffset, bytesWritten);
+      sBeginAuto = false;
+    } else if (sBeginNVerts > 0 && bytesWritten > 0 && bytesWritten % sBeginNVerts != 0) {
+      Log.warn("GXEnd: vertex data not evenly divisible: {} bytes for {} vertices prim={} fmt={} "
+               "vcdLo=0x{:08x} vcdHi=0x{:08x} vatA=0x{:08x} vatB=0x{:08x} vatC=0x{:08x}",
+               bytesWritten, sBeginNVerts, underlying(sBeginPrimitive), underlying(sBeginVtxFmt), __gx->vcdLo,
+               __gx->vcdHi, __gx->vatA[sBeginVtxFmt], __gx->vatB[sBeginVtxFmt], __gx->vatC[sBeginVtxFmt]);
     }
     sInBegin = false;
     sWriteAttr = GX_VA_NULL;
     sWriteAttrComps = 0;
-  }
-  if (!aurora::gx::fifo::in_display_list()) {
-    aurora::gx::fifo::drain();
+    aurora::gx::fifo::finish_draw();
   }
 }
 
@@ -731,3 +823,33 @@ void GXParam4f32(const f32 x, const f32 y, const f32 z, const f32 w) {
 }
 
 } // extern "C"
+
+namespace aurora::gx::fifo {
+bool submit_raw_draw(GXPrimitive primitive, GXVtxFmt vtxFmt, const uint8_t* vertices, uint16_t vtxCount,
+                     uint32_t vertexBytes) {
+  const auto submitStart = std::chrono::steady_clock::now();
+  if (vertices == nullptr || vtxCount == 0 || vertexBytes == 0) {
+    return false;
+  }
+  pre_begin();
+  const u32 stride = vertex_size(vtxFmt);
+  if (stride == 0 || static_cast<uint64_t>(stride) * vtxCount != vertexBytes) {
+    static int sLogged = 0;
+    if (sLogged < 64) {
+      ++sLogged;
+      Log.warn("submit_raw_draw: {} bytes for {} vertices does not match the {}-byte vertex format {}",
+               vertexBytes, vtxCount, stride, underlying(vtxFmt));
+    }
+    return false;
+  }
+  auto& stats = gfx::detail::resources().stats;
+  ++stats.totalRawDraws;
+  GX_WRITE_U8(static_cast<u8>(vtxFmt) | static_cast<u8>(primitive));
+  GX_WRITE_U16(vtxCount);
+  GX_WRITE_DATA(vertices, vertexBytes);
+  finish_draw();
+  stats.totalRawDrawUs += static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - submitStart).count());
+  return true;
+}
+} // namespace aurora::gx::fifo

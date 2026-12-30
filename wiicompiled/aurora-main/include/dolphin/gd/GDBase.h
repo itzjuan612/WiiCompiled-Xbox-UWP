@@ -142,12 +142,16 @@ inline static void GDWriteBPCmd(u32 regval) {
 }
 
 inline static void GDWriteAuroraCmd(u16 subCommand) {
-  GDWrite_u8(GX_LOAD_AURORA);
+  GDWrite_u8(GX_AURORA);
   GDWrite_u16(subCommand);
 }
 
 inline static void GDSetCurrent(GDLObj* dl) {
     __GDCurrentDL = dl;
+}
+
+inline static GDLObj* GDGetCurrent(void) {
+    return __GDCurrentDL;
 }
 
 static inline u32 GDGetCurrOffset(void) {

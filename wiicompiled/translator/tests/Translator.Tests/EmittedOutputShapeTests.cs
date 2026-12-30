@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using Translator.Core.Analysis.Representation;
 using Translator.Core.Analysis.Ssa;
 using Translator.Core.CodeGen;
@@ -35,7 +35,7 @@ public class EmittedOutputShapeTests
         {
             new IrBasicBlock("entry", new IrInstruction[]
             {
-                new IrSetCrField(0, IrValue.Register("r3"), IrValue.Imm(0), false),
+                // Branch on the incoming CR so neither edge needs to publish a comparison.
                 new IrBranch("beq", "taken", "next", "cr0")
             }),
             new IrBasicBlock("next", new IrInstruction[]
@@ -118,8 +118,8 @@ public class EmittedOutputShapeTests
         var code = Emit(function, UInt32Registers("r3", "r4"));
 
         Assert.Contains("MemoryInline::FlatWrite8(r4, static_cast<uint8_t>(r3));", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWrite16((r4 + 4), static_cast<uint16_t>(r3));", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWrite32((r4 + 8), r3);", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWrite16D<4>(r4, static_cast<uint16_t>(r3));", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWrite32D<8>(r4, r3);", code, StringComparison.Ordinal);
         Assert.DoesNotContain("static_cast<uint32_t>(r3)", code, StringComparison.Ordinal);
     }
 
@@ -149,8 +149,38 @@ public class EmittedOutputShapeTests
         var code = Emit(function, types);
 
         Assert.Contains("MemoryInline::FlatWriteFloat32(r4, f1.d);", code, StringComparison.Ordinal);
-        Assert.Contains("MemoryInline::FlatWriteFloat64((r4 + 8), f2.d);", code, StringComparison.Ordinal);
-        Assert.Contains("f3.d = MemoryInline::FlatReadFloat32((r4 + 16));", code, StringComparison.Ordinal);
-        Assert.Contains("f4.d = MemoryInline::FlatReadFloat64((r4 + 24));", code, StringComparison.Ordinal);
+        Assert.Contains("MemoryInline::FlatWriteFloat64D<8>(r4, f2.d);", code, StringComparison.Ordinal);
+        Assert.Contains("f3.d = MemoryInline::FlatReadFloat32D<16>(r4);", code, StringComparison.Ordinal);
+        Assert.Contains("f4.d = MemoryInline::FlatReadFloat64D<24>(r4);", code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ContinuationLabelAtBlockEndEmitsValidCxx17Statement()
+    {
+        var function = new IrFunction("continuation_at_block_end", "0x800E7798", new[]
+        {
+            new IrBasicBlock("0x800E7798", new IrInstruction[]
+            {
+                new IrCall(string.Empty, "0x8179B000", System.Array.Empty<IrValue>()),
+                new IrTracePpc(0x800E77A0u, "nop", "0x60000000"),
+                new IrJump("0x800E77A4")
+            }),
+            new IrBasicBlock("0x800E77A4", new IrInstruction[]
+            {
+                new IrReturn(null)
+            })
+        });
+
+        var types = new RepresentationEnvironment(new Dictionary<string, ValueRepresentation>());
+        var code = new CxxLinearCodeGenerator().Emit(
+            0x800E7798,
+            new SsaTransformer().Convert(function),
+            new FunctionAbiClassification(function.Name, ValueRepresentation.Void),
+            types,
+            lrContinuationCallTargets: new HashSet<uint> { 0x8179B000u });
+
+        // In C++17, a label before a closing brace is invalid without an intervening statement.
+        Assert.Contains("loc_800E77A0: ;", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("loc_800E77A0:\n}", code.Replace("\r\n", "\n"), StringComparison.Ordinal);
     }
 }

@@ -1,10 +1,11 @@
 #include "clear.hpp"
 
+#include "encoding.hpp"
 #include "../webgpu/gpu.hpp"
 #include "tracy/Tracy.hpp"
 
-#include <algorithm>
-#include <array>
+namespace aurora::gfx::clear {
+using webgpu::g_device;
 
 namespace {
 wgpu::ColorWriteMask clear_write_mask(bool clearColor, bool clearAlpha) {
@@ -17,31 +18,12 @@ wgpu::ColorWriteMask clear_write_mask(bool clearColor, bool clearAlpha) {
   }
   return writeMask;
 }
-} // namespace
 
-namespace aurora::gfx::clear {
-
-using webgpu::g_device;
-using webgpu::g_graphicsConfig;
-
-wgpu::RenderPipeline create_pipeline(const PipelineConfig& config) {
-  ZoneScoped;
-  wgpu::ShaderSourceWGSL sourceDescriptor{};
-  sourceDescriptor.code = R"""(
+std::string shader_source(const PipelineConfig& config, const RenderTargetLayout& layout) {
+  std::string source{R"""(
 struct VertexOutput {
     @builtin(position) pos: vec4<f32>,
 };
-
-struct ClearUniform {
-    depth: f32,
-};
-
-struct FragmentOutput {
-    @location(0) color: vec4<f32>,
-    @builtin(frag_depth) depth: f32,
-};
-
-@group(1) @binding(0) var<uniform> clear: ClearUniform;
 
 var<private> pos: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
     vec2(-1.0, 1.0),
@@ -55,28 +37,55 @@ fn vs_main(@builtin(vertex_index) vtxIdx: u32) -> VertexOutput {
     out.pos = vec4<f32>(pos[vtxIdx], 0.0, 1.0);
     return out;
 }
+)"""};
 
+  std::string outputs;
+  std::string values;
+  if (config.clearColor || config.clearAlpha) {
+    outputs += fmt::format("    @location({}) color: vec4f,\n", SceneColorAttachmentIndex);
+    values += "    out.color = vec4f(1.0);\n";
+  }
+  for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
+    if (config.clearDepth && layout.colorAttachments[i].semantic == ColorAttachmentSemantic::Normal) {
+      outputs += fmt::format("    @location({0}) normal{0}: vec4f,\n", i);
+      values += fmt::format("    out.normal{} = vec4f(0.0);\n", i);
+    }
+  }
+  if (!outputs.empty()) {
+    source += fmt::format(R"""(
+struct FragmentOutput {{
+{0}}};
 @fragment
-fn fs_main() -> FragmentOutput {
+fn fs_main() -> FragmentOutput {{
     var out: FragmentOutput;
-    out.color = vec4<f32>(1.0);
-    out.depth = clear.depth;
-    return out;
+{1}    return out;
+}}
+)""",
+                          outputs, values);
+  } else {
+    source += R"""(
+@fragment
+fn fs_main() {
 }
 )""";
+  }
+  return source;
+}
+} // namespace
+
+wgpu::RenderPipeline create_pipeline(const PipelineConfig& config, const RenderTargetLayout& layout) {
+  ZoneScoped;
+  const auto source = shader_source(config, layout);
+  wgpu::ShaderSourceWGSL sourceDescriptor{};
+  sourceDescriptor.code = source.c_str();
   const wgpu::ShaderModuleDescriptor moduleDescriptor{
       .nextInChain = &sourceDescriptor,
       .label = "EFB Clear Module",
   };
   auto module = g_device.CreateShaderModule(&moduleDescriptor);
-  const std::array layouts{
-      g_staticBindGroupLayout,
-      g_uniformBindGroupLayout,
-  };
-  const wgpu::PipelineLayoutDescriptor layoutDescriptor{
-      .label = "EFB Clear Pipeline Layout",
-      .bindGroupLayoutCount = layouts.size(),
-      .bindGroupLayouts = layouts.data(),
+  constexpr wgpu::PipelineLayoutDescriptor layoutDescriptor{
+      .bindGroupLayoutCount = 0,
+      .bindGroupLayouts = nullptr,
   };
   auto pipelineLayout = g_device.CreatePipelineLayout(&layoutDescriptor);
   constexpr wgpu::BlendState blendState{
@@ -93,19 +102,25 @@ fn fs_main() -> FragmentOutput {
               .dstFactor = wgpu::BlendFactor::Zero,
           },
   };
-  const wgpu::ColorTargetState colorTarget{
-      .format = g_graphicsConfig.surfaceConfiguration.format,
-      .blend = &blendState,
-      .writeMask = clear_write_mask(config.clearColor, config.clearAlpha),
-  };
+  std::array<wgpu::ColorTargetState, MaxColorAttachments> colorTargets{};
+  for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
+    colorTargets[i] = {
+        .format = layout.colorAttachments[i].format,
+        .writeMask = config.clearDepth && layout.colorAttachments[i].semantic == ColorAttachmentSemantic::Normal
+                         ? wgpu::ColorWriteMask::All
+                         : wgpu::ColorWriteMask::None,
+    };
+  }
+  colorTargets[SceneColorAttachmentIndex].blend = &blendState;
+  colorTargets[SceneColorAttachmentIndex].writeMask = clear_write_mask(config.clearColor, config.clearAlpha);
   const wgpu::FragmentState fragmentState{
       .module = module,
       .entryPoint = "fs_main",
-      .targetCount = 1,
-      .targets = &colorTarget,
+      .targetCount = layout.colorAttachmentCount,
+      .targets = colorTargets.data(),
   };
   const wgpu::DepthStencilState depthStencil{
-      .format = g_graphicsConfig.depthFormat,
+      .format = layout.depthStencilFormat,
       .depthWriteEnabled = config.clearDepth,
       .depthCompare = wgpu::CompareFunction::Always,
   };
@@ -114,49 +129,24 @@ fn fs_main() -> FragmentOutput {
   const wgpu::RenderPipelineDescriptor pipelineDescriptor{
       .label = label.c_str(),
       .layout = pipelineLayout,
-      .vertex =
-          wgpu::VertexState{
-              .module = module,
-              .entryPoint = "vs_main",
-          },
-      .primitive =
-          wgpu::PrimitiveState{
-              .topology = wgpu::PrimitiveTopology::TriangleList,
-          },
-      .depthStencil = &depthStencil,
-      .multisample =
-          wgpu::MultisampleState{
-              .count = config.msaaSamples,
-          },
+      .vertex = wgpu::VertexState{.module = module, .entryPoint = "vs_main"},
+      .primitive = wgpu::PrimitiveState{.topology = wgpu::PrimitiveTopology::TriangleList},
+      .depthStencil = layout.depthStencilFormat != wgpu::TextureFormat::Undefined ? &depthStencil : nullptr,
+      .multisample = wgpu::MultisampleState{.count = layout.sampleCount},
       .fragment = &fragmentState,
   };
   return g_device.CreateRenderPipeline(&pipelineDescriptor);
 }
 
-void render(const DrawData& data, const wgpu::RenderPassEncoder& pass, const wgpu::Extent3D& targetSize,
-            PipelineRef& currentPipeline) {
-  if (!bind_pipeline(data.pipeline, pass, currentPipeline)) {
+void render(const DrawData& data, const wgpu::RenderPassEncoder& pass, const wgpu::Extent3D& targetSize) {
+  if (!bind_pipeline(data.pipeline, pass)) {
     return;
   }
 
-  const std::array offsets{data.uniformRange.offset};
-  pass.SetBindGroup(1, g_uniformBindGroup, offsets.size(), offsets.data());
   pass.SetBlendConstant(&data.color);
-  pass.SetViewport(0.f, 0.f, static_cast<float>(targetSize.width), static_cast<float>(targetSize.height), 0.f, 1.f);
-  if (data.useScissor) {
-    const auto x = static_cast<uint32_t>(std::clamp<int32_t>(data.scissor.x, 0, static_cast<int32_t>(targetSize.width)));
-    const auto y = static_cast<uint32_t>(std::clamp<int32_t>(data.scissor.y, 0, static_cast<int32_t>(targetSize.height)));
-    const auto right = static_cast<uint32_t>(std::clamp<int32_t>(
-        data.scissor.x + data.scissor.width, 0, static_cast<int32_t>(targetSize.width)));
-    const auto bottom = static_cast<uint32_t>(std::clamp<int32_t>(
-        data.scissor.y + data.scissor.height, 0, static_cast<int32_t>(targetSize.height)));
-    if (right <= x || bottom <= y) {
-      return;
-    }
-    pass.SetScissorRect(x, y, right - x, bottom - y);
-  } else {
-    pass.SetScissorRect(0, 0, targetSize.width, targetSize.height);
-  }
+  pass.SetViewport(0.f, 0.f, static_cast<float>(targetSize.width), static_cast<float>(targetSize.height), data.depth,
+                   data.depth);
+  pass.SetScissorRect(data.rect.x, data.rect.y, data.rect.width, data.rect.height);
   pass.Draw(3);
 }
 } // namespace aurora::gfx::clear

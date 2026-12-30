@@ -1,18 +1,30 @@
-#include "../../fs_helper.hpp"
-#include "../../input.hpp"
+#include "adapter.hpp"
+#include "../../gamepad.hpp"
+#include "../../device.hpp"
 #include "../../internal.hpp"
+#include "../../io.hpp"
+#include <aurora/input.hpp>
 #include <dolphin/pad.h>
 #include <dolphin/si.h>
-#include <SDL3/SDL_mouse.h>
-#include <SDL3/SDL_joystick.h>
 
+#include <algorithm>
 #include <array>
-#include <atomic>
-#include <sys/stat.h>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <map>
 #include <ranges>
+#include <sys/stat.h>
+#include <tuple>
+#include <vector>
 
 namespace {
-constexpr int32_t k_mappingsFileVersion = 3;
+constexpr aurora::Module Log{"aurora::pad"};
+
+constexpr int32_t k_mappingsFileVersion = 4;
+constexpr int32_t k_minMappingsFileVersion = 3;
+constexpr Sint64 k_adapterSlotSize = sizeof(PADDeadZones) + sizeof(PADButtonMapping) * PAD_BUTTON_COUNT +
+                                    sizeof(PADAxisMapping) * PAD_AXIS_COUNT;
 
 std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsStandard{{
     {SDL_GAMEPAD_BUTTON_SOUTH, PAD_BUTTON_A},
@@ -31,8 +43,8 @@ std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsStandard{{
 
 std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsXBox360{{
     {SDL_GAMEPAD_BUTTON_SOUTH, PAD_BUTTON_A},
-    {SDL_GAMEPAD_BUTTON_EAST, PAD_BUTTON_B},
-    {SDL_GAMEPAD_BUTTON_WEST, PAD_BUTTON_X},
+    {SDL_GAMEPAD_BUTTON_EAST, PAD_BUTTON_X},
+    {SDL_GAMEPAD_BUTTON_WEST, PAD_BUTTON_B},
     {SDL_GAMEPAD_BUTTON_NORTH, PAD_BUTTON_Y},
     {SDL_GAMEPAD_BUTTON_START, PAD_BUTTON_START},
     {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PAD_TRIGGER_Z},
@@ -46,8 +58,8 @@ std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsXBox360{{
 
 std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsXBoxOne{{
     {SDL_GAMEPAD_BUTTON_SOUTH, PAD_BUTTON_A},
-    {SDL_GAMEPAD_BUTTON_EAST, PAD_BUTTON_B},
-    {SDL_GAMEPAD_BUTTON_WEST, PAD_BUTTON_X},
+    {SDL_GAMEPAD_BUTTON_EAST, PAD_BUTTON_X},
+    {SDL_GAMEPAD_BUTTON_WEST, PAD_BUTTON_B},
     {SDL_GAMEPAD_BUTTON_NORTH, PAD_BUTTON_Y},
     {SDL_GAMEPAD_BUTTON_START, PAD_BUTTON_START},
     {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PAD_TRIGGER_Z},
@@ -194,33 +206,7 @@ std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsJoyPair{{
     {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, PAD_BUTTON_RIGHT},
 }};
 
-// Wii U Pro Controllers through SDL's HIDAPI Wii driver. No SDL_GamepadType
-// singles them out, so they are picked by the name the driver gives them (see
-// __PADSetDefaultMapping). Wii Remotes, with or without a Nunchuk or Classic
-// Controller, are read by the game through KPAD instead and never get a
-// GameCube mapping (the runtime hides those ports from PADRead).
-
-// Nintendo's labelled layout: A on the right accelerates, B at the bottom
-// brakes. SDL's Wii driver reports ZL/ZR as the LEFT_TRIGGER/RIGHT_TRIGGER
-// axes, never as shoulder buttons, so they are left unbound here and picked up
-// by aurora's default axis mapping (g_defaultAxes) the same way every
-// analog-trigger pad's L/R is.
-std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsWiiUPro{{
-    {SDL_GAMEPAD_BUTTON_EAST, PAD_BUTTON_A},
-    {SDL_GAMEPAD_BUTTON_SOUTH, PAD_BUTTON_B},
-    {SDL_GAMEPAD_BUTTON_NORTH, PAD_BUTTON_X},
-    {SDL_GAMEPAD_BUTTON_WEST, PAD_BUTTON_Y},
-    {SDL_GAMEPAD_BUTTON_START, PAD_BUTTON_START},
-    {SDL_GAMEPAD_BUTTON_BACK, PAD_TRIGGER_Z},
-    {PAD_NATIVE_BUTTON_INVALID, PAD_TRIGGER_L},
-    {PAD_NATIVE_BUTTON_INVALID, PAD_TRIGGER_R},
-    {SDL_GAMEPAD_BUTTON_DPAD_UP, PAD_BUTTON_UP},
-    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, PAD_BUTTON_DOWN},
-    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, PAD_BUTTON_LEFT},
-    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, PAD_BUTTON_RIGHT},
-}};
-
-std::array<PADKeyButtonBinding, PAD_BUTTON_COUNT> g_defaultKeys{{
+constexpr std::array<PADKeyButtonBinding, PAD_BUTTON_COUNT> kUnboundKeys{{
     {PAD_KEY_INVALID, PAD_BUTTON_A},
     {PAD_KEY_INVALID, PAD_BUTTON_B},
     {PAD_KEY_INVALID, PAD_BUTTON_X},
@@ -235,7 +221,7 @@ std::array<PADKeyButtonBinding, PAD_BUTTON_COUNT> g_defaultKeys{{
     {PAD_KEY_INVALID, PAD_BUTTON_RIGHT},
 }};
 
-std::array<PADKeyAxisBinding, PAD_AXIS_COUNT> g_defaultKeyAxis{{
+constexpr std::array<PADKeyAxisBinding, PAD_AXIS_COUNT> kUnboundKeyAxes{{
     {PAD_KEY_INVALID, PAD_AXIS_LEFT_X_POS, 0},
     {PAD_KEY_INVALID, PAD_AXIS_LEFT_X_NEG, 0},
     {PAD_KEY_INVALID, PAD_AXIS_LEFT_Y_POS, 0},
@@ -269,12 +255,14 @@ constexpr const std::array<T, N>& toStdArray(const T (&array)[N]) {
   return reinterpret_cast<const std::array<T, N>&>(array);
 }
 
-struct PADKeyboardState {
-  std::array<PADKeyButtonBinding, PAD_BUTTON_COUNT> m_buttonMapping{};
-  std::array<PADKeyAxisBinding, PAD_AXIS_COUNT> m_axisMapping{};
-  bool m_mappingsSet = false;
-};
-
+std::array<PADKeyboardState, PAD_MAX_CONTROLLERS> g_defaultKeyboardBindings = [] {
+  std::array<PADKeyboardState, PAD_MAX_CONTROLLERS> defaults;
+  for (auto& state : defaults) {
+    state.m_buttonMapping = kUnboundKeys;
+    state.m_axisMapping = kUnboundKeyAxes;
+  }
+  return defaults;
+}();
 std::array<PADKeyboardState, PAD_MAX_CONTROLLERS> g_keyboardBindings;
 
 struct PADCLampRegion {
@@ -312,28 +300,70 @@ constexpr PADCLampRegion ClampRegion{
 
 bool g_initialized;
 bool g_keyboardBindingsLoaded = false;
-std::atomic_bool g_blockPAD{false};
-bool g_suppressHeldOnRead = false;
-std::array<PADButton, PAD_CHANMAX> g_suppressedButtons{};
-std::array<bool, PAD_CHANMAX> g_suppressLeftTrigger{};
-std::array<bool, PAD_CHANMAX> g_suppressRightTrigger{};
-
-bool is_mouse_scancode(const s32 scancode) { return scancode < PAD_KEY_INVALID; }
-bool is_mouse_button_pressed(const s32 scancode) {
-  const int32_t buttonNum = -(scancode + 1);
-  if (buttonNum < 1 || buttonNum > 5) {
-    return false;
-  }
-  float x, y;
-  const auto buttons = SDL_GetMouseState(&x, &y);
-  return (buttons & 1u << (buttonNum - 1)) != 0u;
-}
 } // namespace
 
 void PADSetSpec(u32 spec [[maybe_unused]]) {}
 
 static void load_keyboard_bindings();
 static void save_keyboard_bindings();
+
+static bool seek_aligned(SDL_IOStream* file, Sint64& dataStart) {
+  const Sint64 position = SDL_TellIO(file);
+  if (position < 0 || position > std::numeric_limits<Sint64>::max() - 31) {
+    return false;
+  }
+  dataStart = (position + 31) & ~Sint64{31};
+  return SDL_SeekIO(file, dataStart, SDL_IO_SEEK_SET) == dataStart;
+}
+
+static bool device_rumble_available_for_port(const u32 port) {
+  return port == PAD_CHAN0 && aurora::device::rumble_available();
+}
+
+static bool should_use_device_rumble(const u32 port, const aurora::gamepad::GameController* controller) {
+  return device_rumble_available_for_port(port) &&
+         (controller == nullptr ||
+          (!controller->m_isGameCube && (!controller->m_hasRumble || controller->m_forceDeviceRumble)));
+}
+
+static bool device_gyro_available_for_port(const u32 port) {
+  return port == PAD_CHAN0 && aurora::device::gyro_available();
+}
+
+static bool device_accel_available_for_port(const u32 port) {
+  return port == PAD_CHAN0 && aurora::device::accel_available();
+}
+
+static bool device_sensor_available_for_port(const u32 port, const PADSensorType sensor) {
+  switch (sensor) {
+  case PAD_SENSOR_ACCEL:
+    return device_accel_available_for_port(port);
+  case PAD_SENSOR_GYRO:
+    return device_gyro_available_for_port(port);
+  default:
+    return false;
+  }
+}
+
+static bool get_device_sensor_data(const PADSensorType sensor, f32* data, const int nValues) {
+  switch (sensor) {
+  case PAD_SENSOR_ACCEL:
+    return aurora::device::accel(data, nValues);
+  case PAD_SENSOR_GYRO:
+    return aurora::device::gyro(data, nValues);
+  default:
+    return false;
+  }
+}
+
+static bool controller_has_sensor(const aurora::gamepad::GameController* controller, const PADSensorType sensor) {
+  return controller != nullptr && SDL_GamepadHasSensor(controller->m_controller, static_cast<SDL_SensorType>(sensor));
+}
+
+static bool should_use_device_sensor(const u32 port, const aurora::gamepad::GameController* controller,
+                                     const PADSensorType sensor) {
+  return device_sensor_available_for_port(port, sensor) && !controller_has_sensor(controller, sensor);
+}
 
 // ReSharper disable once CppDFAConstantFunctionResult
 BOOL PADInit() {
@@ -342,11 +372,19 @@ BOOL PADInit() {
   }
   g_initialized = true;
 
-  std::ranges::for_each(g_keyboardBindings, [](auto& state) {
-    state.m_buttonMapping = g_defaultKeys;
-    state.m_axisMapping = g_defaultKeyAxis;
-  });
+  for (u32 port = 0; port < g_keyboardBindings.size(); ++port) {
+    auto& state = g_keyboardBindings[port];
+    const auto& defaults = g_defaultKeyboardBindings[port];
+    state.m_buttonMapping = defaults.m_buttonMapping;
+    state.m_axisMapping = defaults.m_axisMapping;
+  }
 
+  if (!g_keyboardBindingsLoaded) {
+    g_keyboardBindingsLoaded = true;
+    load_keyboard_bindings();
+  }
+
+  aurora::pad::detail::initialize();
   return true;
 }
 
@@ -356,26 +394,26 @@ BOOL PADReset(u32 mask [[maybe_unused]]) { return true; }
 
 void PADSetAnalogMode(u32 mode [[maybe_unused]]) {}
 
-aurora::input::GameController* __PADGetControllerForIndex(const u32 idx) /*  NOLINT(*-reserved-identifier) */
+aurora::gamepad::GameController* __PADGetControllerForIndex(const u32 idx) /*  NOLINT(*-reserved-identifier) */
 {
-  if (idx >= aurora::input::g_GameControllers.size()) {
+  if (idx >= aurora::gamepad::g_GameControllers.size()) {
     return nullptr;
   }
 
   uint32_t tmp = 0;
-  auto iter = aurora::input::g_GameControllers.begin();
+  auto iter = aurora::gamepad::g_GameControllers.begin();
   while (tmp < idx) {
     ++iter;
     ++tmp;
   }
-  if (iter == aurora::input::g_GameControllers.end()) {
+  if (iter == aurora::gamepad::g_GameControllers.end()) {
     return nullptr;
   }
 
   return &iter->second;
 }
 
-u32 PADCount() { return aurora::input::g_GameControllers.size(); }
+u32 PADCount() { return aurora::gamepad::g_GameControllers.size(); }
 
 const char* PADGetNameForControllerIndex(const u32 idx) {
   const auto* ctrl = __PADGetControllerForIndex(idx);
@@ -392,24 +430,29 @@ void PADSetPortForIndex(const u32 idx, const u32 port) {
     return;
   }
 
-  const int32_t oldPort = SDL_GetGamepadPlayerIndex(ctrl->m_controller);
-  if (const auto* dest = aurora::input::get_controller_for_player(port); dest != nullptr && dest != ctrl) {
-    SDL_SetGamepadPlayerIndex(dest->m_controller, -1);
+  if (port >= PAD_MAX_CONTROLLERS) {
+    return;
+  }
+
+  const auto instance = SDL_GetGamepadID(ctrl->m_controller);
+  const int32_t oldPort = aurora::gamepad::player_index(instance);
+  if (const auto* dest = aurora::gamepad::get_controller_for_player(port); dest != nullptr && dest != ctrl) {
+    aurora::gamepad::set_player_index(SDL_GetGamepadID(dest->m_controller), -1);
   }
   if (oldPort >= 0 && oldPort != port) {
-    aurora::input::persist_controller_for_player(oldPort, nullptr);
+    aurora::gamepad::persist_controller_for_player(oldPort, nullptr);
   }
-  SDL_SetGamepadPlayerIndex(ctrl->m_controller, static_cast<Sint32>(port));
-  aurora::input::persist_controller_for_player(port, ctrl);
+  aurora::gamepad::set_player_index(instance, static_cast<Sint32>(port));
+  aurora::gamepad::persist_controller_for_player(port, ctrl);
 }
 
 int32_t PADGetIndexForPort(const u32 port) {
-  const auto* ctrl = aurora::input::get_controller_for_player(port);
+  const auto* ctrl = aurora::gamepad::get_controller_for_player(port);
   if (ctrl == nullptr) {
     return -1;
   }
   int32_t index = 0;
-  for (auto iter = aurora::input::g_GameControllers.begin(); iter != aurora::input::g_GameControllers.end();
+  for (auto iter = aurora::gamepad::g_GameControllers.begin(); iter != aurora::gamepad::g_GameControllers.end();
        ++iter, ++index) {
     if (&iter->second == ctrl) {
       break;
@@ -420,81 +463,89 @@ int32_t PADGetIndexForPort(const u32 port) {
 }
 
 void PADClearPort(const u32 port) {
-  aurora::input::persist_controller_for_player(port, nullptr);
-  const auto* ctrl = aurora::input::get_controller_for_player(port);
+  aurora::gamepad::persist_controller_for_player(port, nullptr);
+  const auto* ctrl = aurora::gamepad::get_controller_for_player(port);
   if (ctrl == nullptr) {
     return;
   }
-  SDL_SetGamepadPlayerIndex(ctrl->m_controller, -1);
+  aurora::gamepad::set_player_index(SDL_GetGamepadID(ctrl->m_controller), -1);
 }
 
-// Secondary bindings live only in memory; the runtime re-applies them from its
-// config after every (re)load, so any mapping reset also clears them.
-static void reset_alt_button_mapping(aurora::input::GameController* controller) {
+// SDL's hidapi Wii driver posts ZL/ZR as trigger axes, never as shoulder buttons, so L/R are
+// left unbound and picked up by the default axis mapping like every analog-trigger pad.
+constexpr std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsWiiUPro{{
+    {SDL_GAMEPAD_BUTTON_EAST, PAD_BUTTON_A},
+    {SDL_GAMEPAD_BUTTON_SOUTH, PAD_BUTTON_B},
+    {SDL_GAMEPAD_BUTTON_NORTH, PAD_BUTTON_X},
+    {SDL_GAMEPAD_BUTTON_WEST, PAD_BUTTON_Y},
+    {SDL_GAMEPAD_BUTTON_START, PAD_BUTTON_START},
+    {SDL_GAMEPAD_BUTTON_BACK, PAD_TRIGGER_Z},
+    {PAD_NATIVE_BUTTON_INVALID, PAD_TRIGGER_L},
+    {PAD_NATIVE_BUTTON_INVALID, PAD_TRIGGER_R},
+    {SDL_GAMEPAD_BUTTON_DPAD_UP, PAD_BUTTON_UP},
+    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, PAD_BUTTON_DOWN},
+    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, PAD_BUTTON_LEFT},
+    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, PAD_BUTTON_RIGHT},
+}};
+
+// SDL's hidapi driver names the pad "Nintendo Wii U Pro Controller"; the Linux kernel driver's
+// "Nintendo Wii Remote Pro Controller" is only recognised by its USB id.
+static bool is_wii_u_pro(const aurora::gamepad::GameController& controller) {
+  const char* name = SDL_GetGamepadName(controller.m_controller);
+  const bool wiiUProId = SDL_GetGamepadVendor(controller.m_controller) == 0x057e &&
+                         SDL_GetGamepadProduct(controller.m_controller) == 0x0330;
+  return wiiUProId || (name != nullptr && SDL_strstr(name, "Wii U Pro Controller") != nullptr);
+}
+
+const std::array<PADButtonMapping, PAD_BUTTON_COUNT>&
+aurora::pad::detail::default_buttons(const gamepad::GameController& controller) {
+  if (is_wii_u_pro(controller)) {
+    return g_defaultButtonsWiiUPro;
+  }
+  switch (SDL_GetGamepadType(controller.m_controller)) {
+  case SDL_GAMEPAD_TYPE_XBOX360:
+    return g_defaultButtonsXBox360;
+  case SDL_GAMEPAD_TYPE_XBOXONE:
+    return g_defaultButtonsXBoxOne;
+  case SDL_GAMEPAD_TYPE_STANDARD:
+    return g_defaultButtonsStandard;
+  case SDL_GAMEPAD_TYPE_PS3:
+    return g_defaultButtonsPS3;
+  case SDL_GAMEPAD_TYPE_PS4:
+    return g_defaultButtonsPS4;
+  case SDL_GAMEPAD_TYPE_PS5:
+    return g_defaultButtonsPS5;
+  case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+    if (controller.m_pid == 0x2073) {
+      return g_defaultButtonsNSOGamecube;
+    }
+    return g_defaultButtonsProCon;
+  case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+    return g_defaultButtonsJoyConRight;
+  case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+    return g_defaultButtonsJoyConLeft;
+  case SDL_GAMEPAD_TYPE_GAMECUBE:
+    return g_defaultButtonsGamecube;
+  default:
+    return g_defaultButtonsStandard;
+  }
+}
+
+const std::array<PADAxisMapping, PAD_AXIS_COUNT>& aurora::pad::detail::default_axes() { return g_defaultAxes; }
+
+const PADKeyboardState& aurora::pad::detail::keyboard_state(uint32_t port) { return g_keyboardBindings[port]; }
+
+// Secondary bindings live only in memory; the runtime re-applies them after every (re)load,
+// so any mapping reset also clears them.
+static void reset_alt_button_mapping(aurora::gamepad::GameController* controller) {
   for (size_t i = 0; i < PAD_BUTTON_COUNT; ++i) {
     controller->m_altButtonMapping[i] = {PAD_NATIVE_BUTTON_INVALID, controller->m_buttonMapping[i].padButton};
   }
 }
 
-// SDL's hidapi Wii driver names the pad "Nintendo Wii U Pro Controller"; the
-// other names it produces are Wii Remotes, which the game reads through KPAD
-// and which therefore never take a GameCube mapping.
-static bool wii_default_mapping(const aurora::input::GameController* controller,
-                                std::array<PADButtonMapping, PAD_BUTTON_COUNT>& out) {
-  const char* name = SDL_GetGamepadName(controller->m_controller);
-  if (name == nullptr || SDL_strstr(name, "Wii U Pro Controller") == nullptr) {
-    return false;
-  }
-  out = g_defaultButtonsWiiUPro;
-  return true;
-}
-
-// Picks the default button table for a controller by name (Wii pads) or SDL gamepad type.
-void __PADSetDefaultMapping(aurora::input::GameController* controller) /*  NOLINT(*-reserved-identifier) */
+void __PADSetDefaultMapping(aurora::gamepad::GameController* controller) /*  NOLINT(*-reserved-identifier) */
 {
-  if (wii_default_mapping(controller, controller->m_buttonMapping)) {
-    reset_alt_button_mapping(controller);
-    return;
-  }
-  switch (SDL_GetGamepadType(controller->m_controller)) {
-  case SDL_GAMEPAD_TYPE_XBOX360:
-    controller->m_buttonMapping = g_defaultButtonsXBox360;
-    break;
-  case SDL_GAMEPAD_TYPE_XBOXONE:
-    controller->m_buttonMapping = g_defaultButtonsXBoxOne;
-    break;
-  case SDL_GAMEPAD_TYPE_STANDARD:
-    controller->m_buttonMapping = g_defaultButtonsStandard;
-    break;
-  case SDL_GAMEPAD_TYPE_PS3:
-    controller->m_buttonMapping = g_defaultButtonsPS3;
-    break;
-  case SDL_GAMEPAD_TYPE_PS4:
-    controller->m_buttonMapping = g_defaultButtonsPS4;
-    break;
-  case SDL_GAMEPAD_TYPE_PS5:
-    controller->m_buttonMapping = g_defaultButtonsPS5;
-    break;
-  case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
-    if (controller->m_pid == 0x2073) {
-      controller->m_buttonMapping = g_defaultButtonsNSOGamecube;
-    } else {
-      controller->m_buttonMapping = g_defaultButtonsProCon;
-    }
-    break;
-  case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
-    controller->m_buttonMapping = g_defaultButtonsJoyConRight;
-    break;
-  case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
-    controller->m_buttonMapping = g_defaultButtonsJoyConLeft;
-    break;
-  case SDL_GAMEPAD_TYPE_GAMECUBE:
-    controller->m_buttonMapping = g_defaultButtonsGamecube;
-    break;
-  default:
-    controller->m_buttonMapping = g_defaultButtonsStandard;
-    break;
-  }
+  controller->m_buttonMapping = aurora::pad::detail::default_buttons(*controller);
   reset_alt_button_mapping(controller);
 }
 
@@ -504,462 +555,262 @@ static bool is_valid_native_axis(const PADSignedNativeAxis axis) {
           (axis.sign == AXIS_SIGN_POSITIVE || axis.sign == AXIS_SIGN_NEGATIVE));
 }
 
-static PADDeadZones default_dead_zones(const aurora::input::GameController& controller) {
-  return {
-      .emulateTriggers = !(controller.m_isGameCube ||
-                           (SDL_GetGamepadType(controller.m_controller) == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO &&
-                            controller.m_pid == 0x2073)),
-      .useDeadzones = true,
-      .stickDeadZone = 8000,
-      .substickDeadZone = 8000,
-      .leftTriggerActivationZone = 31150,
-      .rightTriggerActivationZone = 31150,
+static bool dead_zones_valid(const PADDeadZones& deadZones) {
+  return deadZones.stickDeadZone <= SDL_JOYSTICK_AXIS_MAX && deadZones.substickDeadZone <= SDL_JOYSTICK_AXIS_MAX &&
+         deadZones.leftTriggerActivationZone <= SDL_JOYSTICK_AXIS_MAX &&
+         deadZones.rightTriggerActivationZone <= SDL_JOYSTICK_AXIS_MAX;
+}
+
+using aurora::gamepad::ControllerMapping;
+using aurora::gamepad::GameController;
+using aurora::gamepad::MappingReadResult;
+using MappingDestination = std::pair<std::filesystem::path, int>;
+
+// Mutable PAD getters can edit any individual field in place.
+static bool apply_mapping_edits(ControllerMapping& target, const ControllerMapping& baseline,
+                                const ControllerMapping& current, bool isGameCube) {
+  bool edited = false;
+  const auto apply = [&](auto& destination, auto before, auto after) {
+    if (before != after) {
+      destination = after;
+      edited = true;
+    }
   };
+  auto& zones = target.m_deadZones;
+  const auto& beforeZones = baseline.m_deadZones;
+  const auto& afterZones = current.m_deadZones;
+  apply(zones.emulateTriggers, beforeZones.emulateTriggers, afterZones.emulateTriggers);
+  apply(zones.useDeadzones, beforeZones.useDeadzones, afterZones.useDeadzones);
+  apply(zones.stickDeadZone, beforeZones.stickDeadZone, afterZones.stickDeadZone);
+  apply(zones.substickDeadZone, beforeZones.substickDeadZone, afterZones.substickDeadZone);
+  apply(zones.leftTriggerActivationZone, beforeZones.leftTriggerActivationZone, afterZones.leftTriggerActivationZone);
+  apply(zones.rightTriggerActivationZone, beforeZones.rightTriggerActivationZone, afterZones.rightTriggerActivationZone);
+  const auto savedButtons = target.m_buttonMapping;
+  for (size_t i = 0; i < PAD_BUTTON_COUNT; ++i) {
+    const auto& before = baseline.m_buttonMapping[i];
+    const auto& after = current.m_buttonMapping[i];
+    if (before.nativeButton == after.nativeButton && before.padButton == after.padButton) {
+      continue;
+    }
+    const auto saved = std::ranges::find(savedButtons, before.padButton, &PADButtonMapping::padButton);
+    const auto index = saved == savedButtons.end() ? i : static_cast<size_t>(saved - savedButtons.begin());
+    auto& button = target.m_buttonMapping[index];
+    apply(button.nativeButton, before.nativeButton, after.nativeButton);
+    apply(button.padButton, before.padButton, after.padButton);
+  }
+  for (size_t i = 0; i < PAD_AXIS_COUNT; ++i) {
+    auto& axis = target.m_axisMapping[i];
+    const auto& before = baseline.m_axisMapping[i];
+    const auto& after = current.m_axisMapping[i];
+    apply(axis.nativeAxis.nativeAxis, before.nativeAxis.nativeAxis, after.nativeAxis.nativeAxis);
+    apply(axis.nativeAxis.sign, before.nativeAxis.sign, after.nativeAxis.sign);
+    apply(axis.nativeButton, before.nativeButton, after.nativeButton);
+    apply(axis.padAxis, before.padAxis, after.padAxis);
+  }
+  if (!isGameCube) {
+    apply(target.m_rumbleIntensityLow, baseline.m_rumbleIntensityLow, current.m_rumbleIntensityLow);
+    apply(target.m_rumbleIntensityHigh, baseline.m_rumbleIntensityHigh, current.m_rumbleIntensityHigh);
+    apply(target.m_forceDeviceRumble, baseline.m_forceDeviceRumble, current.m_forceDeviceRumble);
+  }
+  return edited;
 }
 
-static void sanitize_dead_zones(aurora::input::GameController* controller, const int32_t playerIndex) {
-  PADDeadZones& deadZones = controller->m_deadZones;
-  const bool invalid =
-      deadZones.stickDeadZone > SDL_JOYSTICK_AXIS_MAX || deadZones.substickDeadZone > SDL_JOYSTICK_AXIS_MAX ||
-      deadZones.leftTriggerActivationZone > SDL_JOYSTICK_AXIS_MAX ||
-      deadZones.rightTriggerActivationZone > SDL_JOYSTICK_AXIS_MAX;
-  if (!invalid) {
-    return;
+static bool mapping_edited(const GameController& controller) {
+  if (!controller.m_mappingBaseline) {
+    return false;
   }
-
-  aurora::input::Log.warn("__PADLoadMapping port={}: invalid deadzone data in file, resetting to defaults",
-                          playerIndex);
-  deadZones = default_dead_zones(*controller);
+  auto mapping = *controller.m_mappingBaseline;
+  return apply_mapping_edits(mapping, *controller.m_mappingBaseline, controller, controller.m_isGameCube);
 }
 
-void __PADLoadMapping(aurora::input::GameController* controller) /*  NOLINT(*-reserved-identifier) */ {
-  int32_t playerIndex = SDL_GetGamepadPlayerIndex(controller->m_controller);
-  if (playerIndex == -1) {
-    return;
-  }
+static std::filesystem::path mapping_path(const std::filesystem::path& base, const GameController& controller) {
+  return base / fmt::format("{}_{:04X}_{:04X}.controller", aurora::gamepad::controller_name(controller.m_index),
+                           controller.m_vid, controller.m_pid);
+}
 
-  const std::filesystem::path basePath = fs_path_from_string(aurora::g_config.userPath);
-  if (!controller->m_mappingLoaded) {
-    __PADSetDefaultMapping(controller);
-    controller->m_axisMapping = g_defaultAxes;
+static MappingReadResult read_mapping(const std::filesystem::path& path, int port, const GameController& controller,
+                                      ControllerMapping& mapping) {
+  std::error_code error;
+  const auto status = std::filesystem::status(path, error);
+  if (status.type() == std::filesystem::file_type::not_found) {
+    return MappingReadResult::Missing;
   }
-
-  controller->m_mappingLoaded = true;
-
-  const auto path = fs_path_to_string(
-      basePath / fmt::format("{}_{:04X}_{:04X}.controller", PADGetName(playerIndex), controller->m_vid,
-                             controller->m_pid));
-  SDL_IOStream* file = SDL_IOFromFile(path.c_str(), "rb");
-  if (file == nullptr) {
-    return;
+  if (error || !std::filesystem::is_regular_file(status)) {
+    return MappingReadResult::Retry;
   }
+  auto file = aurora::io::open_file(path, "rb");
+  if (!file) {
+    return MappingReadResult::Retry;
+  }
+  const auto failed_read = [&] {
+    return SDL_GetIOStatus(file.get()) == SDL_IO_STATUS_EOF ? MappingReadResult::Invalid : MappingReadResult::Retry;
+  };
 
   uint32_t magic = 0;
-  SDL_ReadU32LE(file, &magic);
+  if (!SDL_ReadU32LE(file.get(), &magic)) {
+    return failed_read();
+  }
   if (magic != SBIG('CTRL')) {
-    aurora::input::Log.warn("Invalid controller mapping magic!");
-    SDL_CloseIO(file);
-    return;
+    Log.warn("Invalid controller mapping magic!");
+    return MappingReadResult::Invalid;
   }
 
   uint32_t version = 0;
-  SDL_ReadU32LE(file, &version);
-  if (version != k_mappingsFileVersion) {
-    aurora::input::Log.warn("Invalid controller mapping version! (Expected {0}, found {1})", k_mappingsFileVersion,
-                            version);
-    SDL_CloseIO(file);
-    return;
+  if (!SDL_ReadU32LE(file.get(), &version)) {
+    return failed_read();
+  }
+  if (version < k_minMappingsFileVersion || version > k_mappingsFileVersion) {
+    Log.warn("Invalid controller mapping version! (Expected {0}..{1}, found {2})", k_minMappingsFileVersion,
+             k_mappingsFileVersion, version);
+    return MappingReadResult::Invalid;
   }
 
-  bool isGameCube = false;
-  SDL_ReadIO(file, &isGameCube, sizeof(bool));
-  SDL_SeekIO(file, SDL_TellIO(file) + 31 & ~31, SDL_IO_SEEK_SET);
-  const auto dataStart = SDL_TellIO(file);
-  if (dataStart == -1) {
-    aurora::input::Log.warn("Unable to seek in controller bindings! Path: \"{}\"", path);
-    SDL_CloseIO(file);
-    return;
+  uint8_t isGameCubeValue = 0;
+  Sint64 dataStart = 0;
+  if (!SDL_ReadU8(file.get(), &isGameCubeValue)) {
+    return failed_read();
+  }
+  if (!seek_aligned(file.get(), dataStart)) {
+    Log.warn("Unable to read controller bindings header! Path: \"{}\"", aurora::io::fs_path_to_string(path));
+    return MappingReadResult::Retry;
+  }
+  const bool isGameCube = isGameCubeValue != 0;
+  if (isGameCube != controller.m_isGameCube) {
+    return MappingReadResult::Invalid;
   }
   if (isGameCube) {
-    constexpr uint32_t dzSecLen = sizeof(PADDeadZones);
-    constexpr uint32_t btnSecLen = sizeof(PADButtonMapping) * PAD_BUTTON_COUNT;
-    constexpr uint32_t axisSecLen = sizeof(PADAxisMapping) * PAD_AXIS_COUNT;
-    SDL_SeekIO(file, dataStart + (dzSecLen + btnSecLen + axisSecLen) * playerIndex, SDL_IO_SEEK_SET);
+    const Sint64 portOffset = dataStart + k_adapterSlotSize * port;
+    const auto size = SDL_GetIOSize(file.get());
+    if (size < 0) {
+      return MappingReadResult::Retry;
+    }
+    if (size >= dataStart && size <= portOffset && (size - dataStart) % k_adapterSlotSize == 0) {
+      return MappingReadResult::Missing;
+    }
+    if (SDL_SeekIO(file.get(), portOffset, SDL_IO_SEEK_SET) != portOffset) {
+      Log.warn("Unable to seek in controller bindings! Path: \"{}\"", aurora::io::fs_path_to_string(path));
+      return MappingReadResult::Retry;
+    }
   }
 
-  SDL_ReadIO(file, &controller->m_deadZones, sizeof(PADDeadZones));
-  SDL_ReadIO(file, &controller->m_buttonMapping, sizeof(PADButtonMapping) * PAD_BUTTON_COUNT);
-  SDL_ReadIO(file, &controller->m_axisMapping, sizeof(PADAxisMapping) * PAD_AXIS_COUNT);
+  auto [deadZones, buttonMapping, axisMapping, rumbleIntensityLow, rumbleIntensityHigh, forceDeviceRumble] = mapping;
+  bool ok = aurora::io::read_exact(file.get(), &deadZones, sizeof(deadZones)) &&
+            aurora::io::read_exact(file.get(), buttonMapping.data(), sizeof(buttonMapping)) &&
+            aurora::io::read_exact(file.get(), axisMapping.data(), sizeof(axisMapping));
   if (!isGameCube) {
-    SDL_ReadIO(file, &controller->m_rumbleIntensityLow, sizeof(u16));
-    SDL_ReadIO(file, &controller->m_rumbleIntensityHigh, sizeof(u16));
+    ok = ok && SDL_ReadU16LE(file.get(), &rumbleIntensityLow) && SDL_ReadU16LE(file.get(), &rumbleIntensityHigh);
+    if (version >= k_mappingsFileVersion) {
+      uint8_t forceDeviceRumbleValue = 0;
+      ok = ok && SDL_ReadU8(file.get(), &forceDeviceRumbleValue);
+      forceDeviceRumble = forceDeviceRumbleValue != 0;
+    }
   }
-  SDL_CloseIO(file);
-  sanitize_dead_zones(controller, playerIndex);
+  if (!ok) {
+    Log.warn("Unable to read controller bindings! Path: \"{}\"", aurora::io::fs_path_to_string(path));
+    return failed_read();
+  }
+  if (isGameCube) {
+    // Writing a later adapter port can leave zero-filled holes for earlier ports.
+    static constexpr std::array<unsigned char, k_adapterSlotSize> emptySlot{};
+    if (std::memcmp(&deadZones, emptySlot.data(), sizeof(deadZones)) == 0 &&
+        std::memcmp(buttonMapping.data(), emptySlot.data(), sizeof(buttonMapping)) == 0 &&
+        std::memcmp(axisMapping.data(), emptySlot.data(), sizeof(axisMapping)) == 0) {
+      return MappingReadResult::Missing;
+    }
+  }
+  if (!dead_zones_valid(deadZones)) {
+    Log.warn("__PADLoadMapping port={}: invalid deadzone data in file, keeping defaults", port);
+    deadZones = mapping.m_deadZones;
+  }
 
   bool axisCorrupt = false;
   for (uint32_t i = 0; i < PAD_AXIS_COUNT; ++i) {
-    if (controller->m_axisMapping[i].padAxis != static_cast<PADAxis>(i) ||
-        !is_valid_native_axis(controller->m_axisMapping[i].nativeAxis)) {
+    if (axisMapping[i].padAxis != static_cast<PADAxis>(i) || !is_valid_native_axis(axisMapping[i].nativeAxis)) {
       axisCorrupt = true;
       break;
     }
   }
   if (axisCorrupt) {
-    aurora::input::Log.warn("__PADLoadMapping port={}: corrupt axis data in file, resetting axes to defaults",
-                            playerIndex);
-    controller->m_axisMapping = g_defaultAxes;
+    Log.warn("__PADLoadMapping port={}: corrupt axis data in file, resetting axes to defaults", port);
+    axisMapping = g_defaultAxes;
   }
 
   bool buttonCorrupt = false;
   for (uint32_t i = 0; i < PAD_BUTTON_COUNT; ++i) {
-    if (controller->m_buttonMapping[i].padButton == 0) {
+    if (buttonMapping[i].padButton == 0) {
       buttonCorrupt = true;
       break;
     }
   }
   if (buttonCorrupt) {
-    aurora::input::Log.warn("__PADLoadMapping port={}: corrupt button data in file, resetting buttons to defaults",
-                            playerIndex);
-    __PADSetDefaultMapping(controller);
+    Log.warn("__PADLoadMapping port={}: corrupt button data in file, resetting buttons to defaults", port);
+    buttonMapping = aurora::pad::detail::default_buttons(controller);
   }
+  mapping = {deadZones, buttonMapping, axisMapping, rumbleIntensityLow, rumbleIntensityHigh, forceDeviceRumble};
+  return MappingReadResult::Loaded;
+}
+
+static void EnsureMappingLoaded(aurora::gamepad::GameController* controller) {
+  if (controller->m_mappingLoaded && !controller->m_isGameCube) {
+    return;
+  }
+  const int port = aurora::gamepad::player_index(controller->m_index);
+  const bool adapterMoved = controller->m_isGameCube && port != controller->m_mappingPort;
+  if (controller->m_mappingLoaded && !adapterMoved) {
+    return;
+  }
+  if (mapping_edited(*controller)) {
+    controller->m_mappingLoaded = true;
+    return;
+  }
+  if (port < 0 || (controller->m_isGameCube && port >= PAD_CHANMAX) || aurora::g_config.userPath == nullptr) {
+    return;
+  }
+
+  auto& mapping = static_cast<ControllerMapping&>(*controller);
+  auto loaded = mapping;
+  if (adapterMoved && controller->m_mappingBaseline) {
+    loaded = ControllerMapping{};
+    loaded.m_deadZones.emulateTriggers = false;
+  }
+  if (!controller->m_mappingLoaded || adapterMoved) {
+    loaded.m_buttonMapping = aurora::pad::detail::default_buttons(*controller);
+    loaded.m_axisMapping = g_defaultAxes;
+  }
+  const auto path = mapping_path(aurora::io::fs_path_from_string(aurora::g_config.userPath), *controller);
+  controller->m_mappingReadResult = read_mapping(path, port, *controller, loaded);
+  controller->m_mappingBaseline = loaded;
+  mapping = loaded;
   reset_alt_button_mapping(controller);
+  controller->m_mappingPort = port;
+  controller->m_mappingLoaded = true;
 }
 
-static void EnsureMappingLoaded(aurora::input::GameController* controller) {
-  if (!controller->m_mappingLoaded) {
-    __PADLoadMapping(controller);
-  }
-}
-
-static Sint16 _get_axis_value(const aurora::input::GameController* controller, //  NOLINT(*-reserved-identifier)
-                              PADAxis axis) {
-  const auto iter =
-      std::ranges::find_if(controller->m_axisMapping, [axis](const auto& pair) { return pair.padAxis == axis; });
-  if (iter == controller->m_axisMapping.end()) {
-    return 0;
-  }
-
-  if (iter->nativeAxis.nativeAxis != -1) {
-    const auto [nativeAxis, sign] = iter->nativeAxis;
-    const auto value = SDL_GetGamepadAxis(controller->m_controller, static_cast<SDL_GamepadAxis>(nativeAxis));
-    if (sign == AXIS_SIGN_POSITIVE) {
-      return value > 0 ? value : 0;
-    }
-    if (value >= 0) {
-      return 0;
-    }
-    // Clamp before negating so SDL's -32768 minimum fits in Sint16.
-    return static_cast<Sint16>(value == SDL_JOYSTICK_AXIS_MIN ? SDL_JOYSTICK_AXIS_MAX : -value);
-  }
-
-  assert(iter->nativeButton != -1);
-  if (SDL_GetGamepadButton(controller->m_controller, static_cast<SDL_GamepadButton>(iter->nativeButton))) {
-    return SDL_JOYSTICK_AXIS_MAX;
-  }
-  return 0;
-}
-
-static void neutralize_status(PADStatus& status) {
-  status.button = 0;
-  status.stickX = 0;
-  status.stickY = 0;
-  status.substickX = 0;
-  status.substickY = 0;
-  status.triggerLeft = 0;
-  status.triggerRight = 0;
-  status.analogA = 0;
-  status.analogB = 0;
-}
-
-static void apply_unblock_suppression(PADStatus& status, const u32 port, const bool captureHeldInput) {
-  if (captureHeldInput) {
-    g_suppressedButtons[port] |= status.button;
-    g_suppressLeftTrigger[port] = g_suppressLeftTrigger[port] || status.triggerLeft > ClampRegion.minTrigger;
-    g_suppressRightTrigger[port] = g_suppressRightTrigger[port] || status.triggerRight > ClampRegion.minTrigger;
-  }
-
-  g_suppressedButtons[port] &= status.button;
-  status.button &= ~g_suppressedButtons[port];
-
-  if (g_suppressLeftTrigger[port]) {
-    if (status.triggerLeft <= ClampRegion.minTrigger) {
-      g_suppressLeftTrigger[port] = false;
-    } else {
-      status.triggerLeft = 0;
-    }
-  }
-
-  if (g_suppressRightTrigger[port]) {
-    if (status.triggerRight <= ClampRegion.minTrigger) {
-      g_suppressRightTrigger[port] = false;
-    } else {
-      status.triggerRight = 0;
-    }
-  }
+void aurora::pad::detail::ensure_mapping_loaded(gamepad::GameController* controller) {
+  EnsureMappingLoaded(controller);
 }
 
 u32 PADRead(PADStatus* status) {
-  if (!g_keyboardBindingsLoaded) {
-    g_keyboardBindingsLoaded = true;
-    load_keyboard_bindings();
+  if (!g_initialized) {
+    Log.fatal("PADRead called before PADInit()!");
   }
 
-  int numKeys = 0;
-  const bool* kbState = SDL_GetKeyboardState(&numKeys);
-  const bool inputBlocked = g_blockPAD.load(std::memory_order_acquire);
-  const bool captureHeldInput = g_suppressHeldOnRead && !inputBlocked;
-  g_suppressHeldOnRead = false;
+  // Pick up capture changes made since the last event.
+  aurora::input::reconcile();
 
   uint32_t rumbleSupport = 0;
   for (uint32_t i = 0; i < PAD_CHANMAX; ++i) {
     memset(&status[i], 0, sizeof(PADStatus));
-    auto controller = aurora::input::get_controller_for_player(i);
-    if (controller == nullptr && !g_keyboardBindings[i].m_mappingsSet) {
+    // Support device rumble on port 0 regardless of whether a controller is connected.
+    if (device_rumble_available_for_port(i)) {
+      rumbleSupport |= PAD_CHAN0_BIT;
+    }
+    if (!aurora::pad::detail::read(i, status[i])) {
       status[i].err = PAD_ERR_NO_CONTROLLER;
-      g_suppressedButtons[i] = 0;
-      g_suppressLeftTrigger[i] = false;
-      g_suppressRightTrigger[i] = false;
       continue;
     }
 
-    status[i].err = PAD_ERR_NONE;
-    if (g_keyboardBindings[i].m_mappingsSet) {
-      std::ranges::for_each(
-          g_keyboardBindings[i].m_buttonMapping, [&kbState, &i, &status](const PADKeyButtonBinding& mapping) {
-            if (mapping.scancode > PAD_KEY_INVALID && kbState[mapping.scancode]) {
-              status[i].button |= mapping.padButton;
-            } else if (is_mouse_scancode(mapping.scancode) && is_mouse_button_pressed(mapping.scancode)) {
-              status[i].button |= mapping.padButton;
-            }
-          });
-
-      int lx = 0, ly = 0, rx = 0, ry = 0, tl = 0, tr = 0;
-      for (const auto& binding : g_keyboardBindings[i].m_axisMapping) {
-        bool pressed = false;
-        if (binding.scancode > PAD_KEY_INVALID) {
-          pressed = binding.scancode < numKeys && kbState[binding.scancode];
-        } else if (is_mouse_scancode(binding.scancode)) {
-          pressed = is_mouse_button_pressed(binding.scancode);
-        }
-        if (!pressed) {
-          continue;
-        }
-        switch (binding.padAxis) {
-        case PAD_AXIS_LEFT_X_POS:
-          lx += 127;
-          break;
-        case PAD_AXIS_LEFT_X_NEG:
-          lx -= 127;
-          break;
-        case PAD_AXIS_LEFT_Y_POS:
-          ly += 127;
-          break;
-        case PAD_AXIS_LEFT_Y_NEG:
-          ly -= 127;
-          break;
-        case PAD_AXIS_RIGHT_X_POS:
-          rx += 127;
-          break;
-        case PAD_AXIS_RIGHT_X_NEG:
-          rx -= 127;
-          break;
-        case PAD_AXIS_RIGHT_Y_POS:
-          ry += 127;
-          break;
-        case PAD_AXIS_RIGHT_Y_NEG:
-          ry -= 127;
-          break;
-        case PAD_AXIS_TRIGGER_L:
-          tl += 255;
-          break;
-        case PAD_AXIS_TRIGGER_R:
-          tr += 255;
-          break;
-        default:
-          break;
-        }
-      }
-      status[i].stickX = static_cast<s8>(std::clamp(static_cast<int>(status[i].stickX) + lx, -127, 127));
-      status[i].stickY = static_cast<s8>(std::clamp(static_cast<int>(status[i].stickY) + ly, -127, 127));
-      status[i].substickX = static_cast<s8>(std::clamp(static_cast<int>(status[i].substickX) + rx, -127, 127));
-      status[i].substickY = static_cast<s8>(std::clamp(static_cast<int>(status[i].substickY) + ry, -127, 127));
-      status[i].triggerLeft = static_cast<u8>(std::min(static_cast<int>(status[i].triggerLeft) + tl, 255));
-      status[i].triggerRight = static_cast<u8>(std::min(static_cast<int>(status[i].triggerRight) + tr, 255));
-    }
-
-    if (controller) {
-      EnsureMappingLoaded(controller);
-
-      // Wii U Pro Controller raw D-pad fallback. SDL's HIDAPI Wii driver posts
-      // the D-pad as joystick buttons 11-14 (the SDL_GAMEPAD_BUTTON_DPAD_*
-      // values) and never as a hat, but the mapping SDL generates for HIDAPI
-      // pads binds the D-pad to hat 0, so SDL_GetGamepadButton(DPAD_*) stays
-      // false. Keep this restricted to the Wii driver's pad so raw button
-      // indices don't interfere with other controller types.
-      const char* name = SDL_GetGamepadName(controller->m_controller);
-      const bool isWiiUPro = name != nullptr && SDL_strstr(name, "Wii U Pro Controller") != nullptr;
-
-      if (isWiiUPro) {
-        SDL_Joystick* joystick =
-            SDL_GetGamepadJoystick(controller->m_controller);
-
-        uint32_t raw = 0;
-        const int buttonCount = SDL_GetNumJoystickButtons(joystick);
-
-        for (int b = 0; b < buttonCount && b < 32; ++b) {
-          if (SDL_GetJoystickButton(joystick, b)) {
-            raw |= (1u << b);
-          }
-        }
-
-        // Up    = button 11
-        if (raw & (1u << 11)) {
-          status[i].button |= PAD_BUTTON_UP;
-        }
-        // Down  = button 12
-        if (raw & (1u << 12)) {
-          status[i].button |= PAD_BUTTON_DOWN;
-        }
-        // Left  = button 13
-        if (raw & (1u << 13)) {
-          status[i].button |= PAD_BUTTON_LEFT;
-        }
-        // Right = button 14
-        if (raw & (1u << 14)) {
-          status[i].button |= PAD_BUTTON_RIGHT;
-        }
-      }
-
-      bool leftTriggerSet = false;
-      bool rightTriggerSet = false;
-      std::ranges::for_each(controller->m_buttonMapping, [&controller, &i, &status, &leftTriggerSet,
-                                                          &rightTriggerSet](const auto& mapping) {
-        if (SDL_GetGamepadButton(controller->m_controller, static_cast<SDL_GamepadButton>(mapping.nativeButton))) {
-          status[i].button |= mapping.padButton;
-        }
-
-        if (mapping.padButton == PAD_TRIGGER_L && mapping.nativeButton != PAD_NATIVE_BUTTON_INVALID) {
-          leftTriggerSet = true;
-        }
-        if (mapping.padButton == PAD_TRIGGER_R && mapping.nativeButton != PAD_NATIVE_BUTTON_INVALID) {
-          rightTriggerSet = true;
-        }
-      });
-
-      std::ranges::for_each(controller->m_altButtonMapping, [&controller, &i, &status, &leftTriggerSet,
-                                                             &rightTriggerSet](const auto& mapping) {
-        if (mapping.nativeButton == PAD_NATIVE_BUTTON_INVALID) {
-          return;
-        }
-        if (SDL_GetGamepadButton(controller->m_controller, static_cast<SDL_GamepadButton>(mapping.nativeButton))) {
-          status[i].button |= mapping.padButton;
-        }
-
-        if (mapping.padButton == PAD_TRIGGER_L) {
-          leftTriggerSet = true;
-        }
-        if (mapping.padButton == PAD_TRIGGER_R) {
-          rightTriggerSet = true;
-        }
-      });
-
-
-      // TODO: Add serializable mappings for these (probably not necessary)?
-      static constexpr std::array<std::pair<SDL_GamepadButton, PADExtButton>, PAD_EXT_BUTTON_COUNT> kExtButtonMappings{{
-          {SDL_GAMEPAD_BUTTON_BACK, PAD_BUTTON_BACK},
-          {SDL_GAMEPAD_BUTTON_GUIDE, PAD_BUTTON_GUIDE},
-          {SDL_GAMEPAD_BUTTON_MISC1, PAD_BUTTON_MISC1},
-          {SDL_GAMEPAD_BUTTON_MISC2, PAD_BUTTON_MISC2},
-          {SDL_GAMEPAD_BUTTON_MISC3, PAD_BUTTON_MISC3},
-          {SDL_GAMEPAD_BUTTON_MISC4, PAD_BUTTON_MISC4},
-          {SDL_GAMEPAD_BUTTON_MISC5, PAD_BUTTON_MISC5},
-          {SDL_GAMEPAD_BUTTON_MISC6, PAD_BUTTON_MISC6},
-          {SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, PAD_BUTTON_RIGHT_PADDLE1},
-          {SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, PAD_BUTTON_LEFT_PADDLE1},
-          {SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2, PAD_BUTTON_RIGHT_PADDLE2},
-          {SDL_GAMEPAD_BUTTON_LEFT_PADDLE2, PAD_BUTTON_LEFT_PADDLE2},
-          {SDL_GAMEPAD_BUTTON_RIGHT_STICK, PAD_BUTTON_RIGHT_STICK},
-          {SDL_GAMEPAD_BUTTON_LEFT_STICK, PAD_BUTTON_LEFT_STICK},
-          {SDL_GAMEPAD_BUTTON_TOUCHPAD, PAD_BUTTON_TOUCHPAD},
-      }};
-
-      for (const auto& [native, button] : kExtButtonMappings) {
-        if (SDL_GetGamepadButton(controller->m_controller, native)) {
-          status[i].extButton |= button;
-        }
-      }
-
-      const auto xlPos = _get_axis_value(controller, PAD_AXIS_LEFT_X_POS);
-      const auto xlNeg = _get_axis_value(controller, PAD_AXIS_LEFT_X_NEG);
-      const auto ylPos = _get_axis_value(controller, PAD_AXIS_LEFT_Y_POS);
-      const auto ylNeg = _get_axis_value(controller, PAD_AXIS_LEFT_Y_NEG);
-
-      auto xl = static_cast<Sint16>(xlPos - xlNeg);
-      auto yl = static_cast<Sint16>(ylPos - ylNeg);
-      if (controller->m_deadZones.useDeadzones) {
-        if (std::abs(xl) > controller->m_deadZones.stickDeadZone) {
-          xl /= 256;
-        } else {
-          xl = 0;
-        }
-        if (std::abs(yl) > controller->m_deadZones.stickDeadZone) {
-          yl /= 256;
-        } else {
-          yl = 0;
-        }
-      } else {
-        xl /= 256;
-        yl /= 256;
-      }
-
-      status[i].stickX = static_cast<int8_t>(xl);
-      status[i].stickY = static_cast<int8_t>(yl);
-
-      const auto xrPos = _get_axis_value(controller, PAD_AXIS_RIGHT_X_POS);
-      const auto xrNeg = _get_axis_value(controller, PAD_AXIS_RIGHT_X_NEG);
-      const auto yrPos = _get_axis_value(controller, PAD_AXIS_RIGHT_Y_POS);
-      const auto yrNeg = _get_axis_value(controller, PAD_AXIS_RIGHT_Y_NEG);
-
-      auto xr = static_cast<Sint16>(xrPos - xrNeg);
-      auto yr = static_cast<Sint16>(yrPos - yrNeg);
-      if (controller->m_deadZones.useDeadzones) {
-        if (std::abs(xr) > controller->m_deadZones.substickDeadZone) {
-          xr /= 256;
-        } else {
-          xr = 0;
-        }
-
-        if (std::abs(yr) > controller->m_deadZones.substickDeadZone) {
-          yr /= 256;
-        } else {
-          yr = 0;
-        }
-      } else {
-        xr /= 256;
-        yr /= 256;
-      }
-
-      status[i].substickX = static_cast<int8_t>(xr);
-      status[i].substickY = static_cast<int8_t>(yr);
-
-      Sint16 tl = std::max(static_cast<Sint16>(0), _get_axis_value(controller, PAD_AXIS_TRIGGER_L));
-      Sint16 tr = std::max(static_cast<Sint16>(0), _get_axis_value(controller, PAD_AXIS_TRIGGER_R));
-
-      if (controller->m_deadZones.emulateTriggers) {
-        if (!leftTriggerSet && tl > controller->m_deadZones.leftTriggerActivationZone) {
-          status[i].button |= PAD_TRIGGER_L;
-        }
-        if (!rightTriggerSet && tr > controller->m_deadZones.rightTriggerActivationZone) {
-          status[i].button |= PAD_TRIGGER_R;
-        }
-      }
-      tl /= 128;
-      tr /= 128;
-
-      status[i].triggerLeft = static_cast<int8_t>(tl);
-      status[i].triggerRight = static_cast<int8_t>(tr);
-
+    if (auto* controller = aurora::gamepad::get_controller_for_player(i)) {
       if (controller->m_hasRumble) {
         rumbleSupport |= PAD_CHAN0_BIT >> i;
       }
@@ -972,39 +823,77 @@ u32 PADRead(PADStatus* status) {
         controller->m_isColorDirty = false;
       }
     }
-
-    if (inputBlocked) {
-      neutralize_status(status[i]);
-    } else {
-      apply_unblock_suppression(status[i], i, captureHeldInput);
-    }
   }
   return rumbleSupport;
 }
 
+void PADSetVirtualStatus(const u32 port, const PADStatus* virtualStatus) {
+  if (port < PAD_CHANMAX && virtualStatus != nullptr) {
+    aurora::pad::detail::set_virtual_status(port, virtualStatus);
+  }
+}
+
+void PADClearVirtualStatus(const u32 port) {
+  if (port < PAD_CHANMAX) {
+    aurora::pad::detail::set_virtual_status(port, nullptr);
+  }
+}
+
+void PADClearAllVirtualStatus() {
+  for (u32 port = 0; port < PAD_CHANMAX; ++port) {
+    aurora::pad::detail::set_virtual_status(port, nullptr);
+  }
+}
+
+BOOL PADConsumeCancellation(const u32 port) {
+  return port < PAD_CHANMAX && aurora::pad::detail::consume_cancellation(port) ? TRUE : FALSE;
+}
+
+BOOL PADIsInputCaptured(const u32 port) {
+  return port < PAD_CHANMAX && aurora::pad::detail::captured(port) ? TRUE : FALSE;
+}
+
 void PADControlMotor(const u32 chan, const u32 cmd) {
-  const auto controller = aurora::input::get_controller_for_player(chan);
-  const auto instance = aurora::input::get_instance_for_player(chan);
+  const auto controller = aurora::gamepad::get_controller_for_player(chan);
+  if (should_use_device_rumble(chan, controller)) {
+    u16 low = 0;
+    u16 high = 0;
+    if (controller != nullptr) {
+      EnsureMappingLoaded(controller);
+      low = controller->m_rumbleIntensityLow;
+      high = controller->m_rumbleIntensityHigh;
+    } else {
+      aurora::gamepad::get_device_rumble_intensity(&low, &high);
+    }
+    if (cmd == PAD_MOTOR_STOP || cmd == PAD_MOTOR_STOP_HARD) {
+      aurora::device::rumble(0, 0, 0);
+    } else if (cmd == PAD_MOTOR_RUMBLE) {
+      aurora::device::rumble(low, high, 0);
+    }
+    return;
+  }
+
   if (controller == nullptr) {
     return;
   }
 
+  const auto instance = aurora::gamepad::get_instance_for_player(chan);
   if (controller->m_isGameCube) {
     if (cmd == PAD_MOTOR_STOP) {
-      aurora::input::controller_rumble(instance, 0, 1, 0);
+      aurora::gamepad::controller_rumble(instance, 0, 0, 0);
     } else if (cmd == PAD_MOTOR_RUMBLE) {
-      aurora::input::controller_rumble(instance, 1, 1, 0);
+      aurora::gamepad::controller_rumble(instance, 1, 1, 0);
     } else if (cmd == PAD_MOTOR_STOP_HARD) {
-      aurora::input::controller_rumble(instance, 0, 0, 0);
+      aurora::gamepad::controller_rumble(instance, 0, 0, 0);
     }
   } else {
     if (cmd == PAD_MOTOR_STOP) {
-      aurora::input::controller_rumble(instance, 0, 0, 1);
+      aurora::gamepad::controller_rumble(instance, 0, 0, 1);
     } else if (cmd == PAD_MOTOR_RUMBLE) {
-      aurora::input::controller_rumble(instance, controller->m_rumbleIntensityLow, controller->m_rumbleIntensityHigh,
-                                       0);
+      aurora::gamepad::controller_rumble(instance, controller->m_rumbleIntensityLow, controller->m_rumbleIntensityHigh,
+                                         0);
     } else if (cmd == PAD_MOTOR_STOP_HARD) {
-      aurora::input::controller_rumble(instance, 0, 0, 0);
+      aurora::gamepad::controller_rumble(instance, 0, 0, 0);
     }
   }
 }
@@ -1141,7 +1030,7 @@ void PADClampCircle(PADStatus* status) {
 void PADGetVidPid(const u32 port, u32* vid, u32* pid) {
   *vid = 0;
   *pid = 0;
-  const auto* controller = aurora::input::get_controller_for_player(port);
+  const auto* controller = aurora::gamepad::get_controller_for_player(port);
   if (controller == nullptr) {
     return;
   }
@@ -1151,7 +1040,7 @@ void PADGetVidPid(const u32 port, u32* vid, u32* pid) {
 }
 
 const char* PADGetName(const u32 port) {
-  const auto* controller = aurora::input::get_controller_for_player(port);
+  const auto* controller = aurora::gamepad::get_controller_for_player(port);
   if (controller == nullptr) {
     return nullptr;
   }
@@ -1160,10 +1049,11 @@ const char* PADGetName(const u32 port) {
 }
 
 void PADSetButtonMapping(const u32 port, const PADButtonMapping mapping) {
-  auto* controller = aurora::input::get_controller_for_player(port);
+  auto* controller = aurora::gamepad::get_controller_for_player(port);
   if (controller == nullptr) {
     return;
   }
+  EnsureMappingLoaded(controller);
 
   const auto iter = std::ranges::find_if(controller->m_buttonMapping,
                                          [mapping](const auto& pair) { return mapping.padButton == pair.padButton; });
@@ -1174,6 +1064,30 @@ void PADSetButtonMapping(const u32 port, const PADButtonMapping mapping) {
   *iter = mapping;
 }
 
+void PADSetAltButtonMapping(const u32 port, const PADButtonMapping mapping) {
+  auto* controller = aurora::gamepad::get_controller_for_player(port);
+  if (controller == nullptr) {
+    return;
+  }
+  EnsureMappingLoaded(controller);
+  const auto iter = std::ranges::find_if(controller->m_altButtonMapping,
+                                         [mapping](const auto& pair) { return mapping.padButton == pair.padButton; });
+  if (iter != controller->m_altButtonMapping.end()) {
+    *iter = mapping;
+  }
+}
+
+PADButtonMapping* PADGetAltButtonMappings(const u32 port, u32* buttonCount) {
+  auto* controller = aurora::gamepad::get_controller_for_player(port);
+  if (controller == nullptr) {
+    *buttonCount = 0;
+    return nullptr;
+  }
+  EnsureMappingLoaded(controller);
+  *buttonCount = PAD_BUTTON_COUNT;
+  return controller->m_altButtonMapping.data();
+}
+
 void PADSetAllButtonMappings(const u32 port, const PADButtonMapping buttons[PAD_BUTTON_COUNT]) {
   for (uint32_t i = 0; i < PAD_BUTTON_COUNT; ++i) {
     PADSetButtonMapping(port, buttons[i]);
@@ -1181,7 +1095,7 @@ void PADSetAllButtonMappings(const u32 port, const PADButtonMapping buttons[PAD_
 }
 
 PADButtonMapping* PADGetButtonMappings(const u32 port, u32* buttonCount) {
-  auto* controller = aurora::input::get_controller_for_player(port);
+  auto* controller = aurora::gamepad::get_controller_for_player(port);
   if (controller == nullptr) {
     *buttonCount = 0;
     return nullptr;
@@ -1193,38 +1107,12 @@ PADButtonMapping* PADGetButtonMappings(const u32 port, u32* buttonCount) {
   return controller->m_buttonMapping.data();
 }
 
-void PADSetAltButtonMapping(const u32 port, const PADButtonMapping mapping) {
-  auto* controller = aurora::input::get_controller_for_player(port);
-  if (controller == nullptr) {
-    return;
-  }
-
-  const auto iter = std::ranges::find_if(controller->m_altButtonMapping,
-                                         [mapping](const auto& pair) { return mapping.padButton == pair.padButton; });
-  if (iter == controller->m_altButtonMapping.end()) {
-    return;
-  }
-
-  *iter = mapping;
-}
-
-PADButtonMapping* PADGetAltButtonMappings(const u32 port, u32* buttonCount) {
-  auto* controller = aurora::input::get_controller_for_player(port);
-  if (controller == nullptr) {
-    *buttonCount = 0;
-    return nullptr;
-  }
-
-  EnsureMappingLoaded(controller);
-  *buttonCount = PAD_BUTTON_COUNT;
-  return controller->m_altButtonMapping.data();
-}
-
 void PADSetAxisMapping(const u32 port, const PADAxisMapping mapping) {
-  auto* controller = aurora::input::get_controller_for_player(port);
+  auto* controller = aurora::gamepad::get_controller_for_player(port);
   if (controller == nullptr) {
     return;
   }
+  EnsureMappingLoaded(controller);
 
   const auto iter = std::ranges::find_if(controller->m_axisMapping,
                                          [mapping](const auto& pair) { return mapping.padAxis == pair.padAxis; });
@@ -1242,7 +1130,7 @@ void PADSetAllAxisMappings(const u32 port, const PADAxisMapping axes[PAD_AXIS_CO
 }
 
 PADAxisMapping* PADGetAxisMappings(const u32 port, u32* axisCount) {
-  auto* controller = aurora::input::get_controller_for_player(port);
+  auto* controller = aurora::gamepad::get_controller_for_player(port);
   if (controller == nullptr) {
     *axisCount = 0;
     return nullptr;
@@ -1318,6 +1206,40 @@ PADKeyAxisBinding* PADGetKeyAxisBindings(const u32 port, u32* axisCount) {
   return state.m_axisMapping.data();
 }
 
+BOOL PADSetDefaultKeyBindings(const u32 port, const PADDefaultKeyBindings* bindings) {
+  if (g_initialized || port >= PAD_MAX_CONTROLLERS || bindings == nullptr) {
+    return FALSE;
+  }
+
+  auto defaults = g_defaultKeyboardBindings[port];
+  for (auto& button : defaults.m_buttonMapping) {
+    const auto* binding = std::ranges::find(bindings->buttons, button.padButton, &PADKeyButtonBinding::padButton);
+    if (binding == std::end(bindings->buttons)) {
+      return FALSE;
+    }
+    button = *binding;
+  }
+  for (auto& axis : defaults.m_axisMapping) {
+    const auto* binding = std::ranges::find(bindings->axes, axis.padAxis, &PADKeyAxisBinding::padAxis);
+    if (binding == std::end(bindings->axes)) {
+      return FALSE;
+    }
+    axis = *binding;
+  }
+  g_defaultKeyboardBindings[port] = std::move(defaults);
+  return TRUE;
+}
+
+void PADRestoreDefaultKeyBindings(const u32 port) {
+  if (!g_initialized || port >= PAD_MAX_CONTROLLERS) {
+    return;
+  }
+  auto& state = g_keyboardBindings[port];
+  const auto& defaults = g_defaultKeyboardBindings[port];
+  state.m_buttonMapping = defaults.m_buttonMapping;
+  state.m_axisMapping = defaults.m_axisMapping;
+}
+
 void PADSetKeyboardActive(const u32 port, const BOOL active) {
   if (port >= PAD_MAX_CONTROLLERS) {
     return;
@@ -1329,8 +1251,8 @@ void PADClearKeyBindings(const u32 port) {
   if (port >= PAD_MAX_CONTROLLERS) {
     return;
   }
-  g_keyboardBindings[port].m_buttonMapping = g_defaultKeys;
-  g_keyboardBindings[port].m_axisMapping = g_defaultKeyAxis;
+  g_keyboardBindings[port].m_buttonMapping = kUnboundKeys;
+  g_keyboardBindings[port].m_axisMapping = kUnboundKeyAxes;
   g_keyboardBindings[port].m_mappingsSet = false;
 }
 
@@ -1338,60 +1260,69 @@ constexpr uint32_t k_keyboardMagic = SBIG('KBND');
 constexpr int32_t k_keyboardVersion = 3;
 
 static void load_keyboard_bindings() {
-  const auto filePath = fs_path_from_string(aurora::g_config.userPath) / "keyboard_bindings.dat";
-  SDL_IOStream* file = SDL_IOFromFile(fs_path_to_string(filePath).c_str(), "rb");
-  if (file == nullptr) {
+  if (aurora::g_config.userPath == nullptr) {
+    return;
+  }
+  const auto filePath = aurora::io::fs_path_from_string(aurora::g_config.userPath) / "keyboard_bindings.dat";
+  auto file = aurora::io::open_file(filePath, "rb");
+  if (!file) {
     return;
   }
 
   uint32_t magic = 0;
-  SDL_ReadU32LE(file, &magic);
-  if (magic != k_keyboardMagic) {
-    aurora::input::Log.warn("keyboard_bindings.dat: invalid magic");
-    SDL_CloseIO(file);
+  if (!SDL_ReadU32LE(file.get(), &magic) || magic != k_keyboardMagic) {
+    Log.warn("keyboard_bindings.dat: invalid magic");
     return;
   }
 
   uint32_t version = 0;
-  SDL_ReadU32LE(file, &version);
-  if (version != k_keyboardVersion) {
-    aurora::input::Log.warn("keyboard_bindings.dat: version mismatch (expected {}, got {})", k_keyboardVersion,
-                            version);
-    SDL_CloseIO(file);
+  if (!SDL_ReadU32LE(file.get(), &version) || version != k_keyboardVersion) {
+    Log.warn("keyboard_bindings.dat: version mismatch (expected {}, got {})", k_keyboardVersion, version);
     return;
   }
 
-  const int64_t dataStart = SDL_TellIO(file) + 31 & ~31;
-  SDL_SeekIO(file, dataStart, SDL_IO_SEEK_SET);
+  Sint64 dataStart = 0;
+  if (!seek_aligned(file.get(), dataStart)) {
+    Log.warn("keyboard_bindings.dat: unable to seek to bindings");
+    return;
+  }
 
-  for (uint32_t port = 0; port < g_keyboardBindings.size(); ++port) {
-    auto& [buttonMapping, axisMapping, mappingsSet] = g_keyboardBindings[port];
-    SDL_ReadIO(file, &mappingsSet, sizeof(bool));
-    SDL_ReadIO(file, buttonMapping.data(), sizeof(PADKeyButtonBinding) * PAD_BUTTON_COUNT);
-    SDL_ReadIO(file, axisMapping.data(), sizeof(PADKeyAxisBinding) * PAD_AXIS_COUNT);
+  auto bindings = g_keyboardBindings;
+  bool ok = true;
+  for (uint32_t port = 0; port < bindings.size(); ++port) {
+    auto& [buttonMapping, axisMapping, mappingsSet] = bindings[port];
+    uint8_t mappingsSetValue = 0;
+    ok = ok && SDL_ReadU8(file.get(), &mappingsSetValue) &&
+         aurora::io::read_exact(file.get(), buttonMapping.data(), sizeof(buttonMapping)) &&
+         aurora::io::read_exact(file.get(), axisMapping.data(), sizeof(axisMapping));
+    if (!ok) {
+      Log.warn("keyboard_bindings.dat: truncated bindings for port {}", port);
+      return;
+    }
+    mappingsSet = mappingsSetValue != 0;
 
     bool kbButtonCorrupt = false;
     for (uint32_t i = 0; i < PAD_BUTTON_COUNT; ++i) {
-      if (buttonMapping[i].padButton != g_defaultKeys[i].padButton) {
+      if (buttonMapping[i].padButton != kUnboundKeys[i].padButton) {
         kbButtonCorrupt = true;
         break;
       }
     }
     if (kbButtonCorrupt) {
-      aurora::input::Log.warn("keyboard_bindings.dat port={}: corrupt button identifiers, resetting to defaults", port);
-      buttonMapping = g_defaultKeys;
+      Log.warn("keyboard_bindings.dat port={}: corrupt button identifiers, resetting to defaults", port);
+      buttonMapping = g_defaultKeyboardBindings[port].m_buttonMapping;
     }
 
     bool kbAxisCorrupt = false;
     for (uint32_t i = 0; i < PAD_AXIS_COUNT; ++i) {
-      if (axisMapping[i].padAxis != g_defaultKeyAxis[i].padAxis) {
+      if (axisMapping[i].padAxis != kUnboundKeyAxes[i].padAxis) {
         kbAxisCorrupt = true;
         break;
       }
     }
     if (kbAxisCorrupt) {
-      aurora::input::Log.warn("keyboard_bindings.dat port={}: corrupt axis identifiers, resetting to defaults", port);
-      axisMapping = g_defaultKeyAxis;
+      Log.warn("keyboard_bindings.dat port={}: corrupt axis identifiers, resetting to defaults", port);
+      axisMapping = g_defaultKeyboardBindings[port].m_axisMapping;
     }
 
     if (mappingsSet) {
@@ -1404,96 +1335,147 @@ static void load_keyboard_bindings() {
       }
     }
   }
-  SDL_CloseIO(file);
+  g_keyboardBindings = std::move(bindings);
 }
 
 static void save_keyboard_bindings() {
-  const auto filePath = fs_path_from_string(aurora::g_config.userPath) / "keyboard_bindings.dat";
-  const auto filePathStr = fs_path_to_string(filePath);
-  SDL_IOStream* file = SDL_IOFromFile(filePathStr.c_str(), "wb");
-  if (file == nullptr) {
-    aurora::input::Log.warn("save_keyboard_bindings: failed to open {} for writing", filePathStr);
+  if (aurora::g_config.userPath == nullptr) {
+    return;
+  }
+  const auto filePath = aurora::io::fs_path_from_string(aurora::g_config.userPath) / "keyboard_bindings.dat";
+  const auto pathString = aurora::io::fs_path_to_string(filePath);
+  auto file = aurora::io::open_atomic_file(filePath);
+  if (!file) {
+    Log.warn("save_keyboard_bindings: failed to open {} for writing: {}", pathString, SDL_GetError());
     return;
   }
 
-  SDL_WriteU32LE(file, k_keyboardMagic);
-  SDL_WriteS32LE(file, k_keyboardVersion);
-
-  const int64_t dataStart = SDL_TellIO(file) + 31 & ~31;
-  SDL_SeekIO(file, dataStart, SDL_IO_SEEK_SET);
+  bool ok = SDL_WriteU32LE(file.get(), k_keyboardMagic) && SDL_WriteS32LE(file.get(), k_keyboardVersion);
+  Sint64 dataStart = 0;
+  ok = ok && seek_aligned(file.get(), dataStart);
 
   for (const auto& [buttonMapping, axisMapping, mappingsSet] : g_keyboardBindings) {
-    SDL_WriteU8(file, mappingsSet);
-    SDL_WriteIO(file, buttonMapping.data(), sizeof(PADKeyButtonBinding) * PAD_BUTTON_COUNT);
-    SDL_WriteIO(file, axisMapping.data(), sizeof(PADKeyAxisBinding) * PAD_AXIS_COUNT);
+    ok = ok && SDL_WriteU8(file.get(), mappingsSet) &&
+         aurora::io::write_exact(file.get(), buttonMapping.data(), sizeof(buttonMapping)) &&
+         aurora::io::write_exact(file.get(), axisMapping.data(), sizeof(axisMapping));
   }
-  SDL_CloseIO(file);
-}
-
-void __PADWriteDeadZones(SDL_IOStream* file, // NOLINT(*-reserved-identifier)
-                         const aurora::input::GameController& controller) {
-  SDL_WriteIO(file, &controller.m_deadZones, sizeof(PADDeadZones));
+  if (!ok || !file.commit()) {
+    Log.warn("save_keyboard_bindings: failed to write {}: {}", pathString, SDL_GetError());
+  }
 }
 
 void PADSerializeMappings() {
-  const std::filesystem::path basePath = fs_path_from_string(aurora::g_config.userPath);
+  if (aurora::g_config.userPath == nullptr) {
+    return;
+  }
+  const auto basePath = aurora::io::fs_path_from_string(aurora::g_config.userPath);
 
-  for (auto& controller : aurora::input::g_GameControllers | std::views::values) {
+  struct MappingWrite {
+    GameController* controller;
+    bool edited;
+    bool assigned;
+  };
+  std::map<MappingDestination, std::vector<MappingWrite>> writes;
+  for (auto& controller : aurora::gamepad::g_GameControllers | std::views::values) {
     EnsureMappingLoaded(&controller);
-    const auto filePath =
-        basePath / fmt::format("{}_{:04X}_{:04X}.controller", aurora::input::controller_name(controller.m_index),
-                               controller.m_vid, controller.m_pid);
-    std::string filePathStr = fs_path_to_string(filePath);
-
-    // don't truncate the file if it already exists
-    const char* openMode = std::filesystem::exists(filePath) ? "r+b" : "wb";
-    SDL_IOStream* file = SDL_IOFromFile(filePathStr.c_str(), openMode);
-    if (file == nullptr) {
-      return;
+    if (!controller.m_mappingBaseline) {
+      continue;
     }
-    SDL_SeekIO(file, 0, SDL_IO_SEEK_SET);
+    const bool edited = mapping_edited(controller);
+    const int port = aurora::gamepad::player_index(controller.m_index);
+    if (controller.m_isGameCube && (port < 0 || port >= PAD_CHANMAX)) {
+      continue;
+    }
+    if (!edited && controller.m_mappingReadResult != MappingReadResult::Missing &&
+        controller.m_mappingReadResult != MappingReadResult::Retry) {
+      continue;
+    }
+    writes[{mapping_path(basePath, controller), controller.m_isGameCube ? port : -1}].push_back(
+        {&controller, edited, port >= 0});
+  }
+  for (auto& [destination, candidates] : writes) {
+    const auto& [filePath, port] = destination;
+    // Identical pads can share a file. Publish once and prefer the assigned pad's edit.
+    const auto& write = *std::ranges::max_element(candidates, {}, [](const MappingWrite& item) {
+      return std::tuple{item.edited, item.assigned, item.controller->m_index};
+    });
+    auto& controller = *write.controller;
+    auto mapping = *controller.m_mappingBaseline;
+    const auto result =
+        read_mapping(filePath, controller.m_isGameCube ? port : controller.m_mappingPort, controller, mapping);
+    if (result == MappingReadResult::Retry) {
+      continue;
+    }
+    if (!write.edited && result != MappingReadResult::Missing) {
+      static_cast<ControllerMapping&>(controller) = mapping;
+      controller.m_mappingBaseline = mapping;
+      controller.m_mappingReadResult = result;
+      continue;
+    }
+    if (result == MappingReadResult::Loaded) {
+      apply_mapping_edits(mapping, *controller.m_mappingBaseline, controller, controller.m_isGameCube);
+    } else {
+      mapping = controller;
+    }
+
+    const auto filePathStr = aurora::io::fs_path_to_string(filePath);
+    const auto mode =
+        controller.m_isGameCube ? aurora::io::AtomicFileMode::Preserve : aurora::io::AtomicFileMode::Truncate;
+    auto file = aurora::io::open_atomic_file(filePath, mode);
+    if (!file) {
+      Log.warn("Unable to open controller bindings! Path: \"{}\": {}", filePathStr, SDL_GetError());
+      continue;
+    }
 
     // write header
     constexpr uint32_t magic = SBIG('CTRL');
-    SDL_WriteU32LE(file, magic);
-    SDL_WriteU32LE(file, k_mappingsFileVersion);
-    SDL_WriteU8(file, controller.m_isGameCube);
+    bool ok = SDL_SeekIO(file.get(), 0, SDL_IO_SEEK_SET) == 0 && SDL_WriteU32LE(file.get(), magic) &&
+              SDL_WriteU32LE(file.get(), k_mappingsFileVersion) && SDL_WriteU8(file.get(), controller.m_isGameCube);
 
     // start writing data at next 32-byte aligned offset
-    const int64_t dataStart = SDL_TellIO(file) + 31 & ~31;
-    if (dataStart == -1) {
-      aurora::input::Log.warn("Unable to seek in controller bindings! Path: \"{}\"", filePathStr);
-      return;
-    }
-    SDL_SeekIO(file, dataStart, SDL_IO_SEEK_SET);
+    Sint64 dataStart = 0;
+    ok = ok && seek_aligned(file.get(), dataStart);
     if (controller.m_isGameCube) {
       // GameCube adapters expose 4 input devices with the same vid/pid, we store all 4 in the same file
-      const auto port = aurora::input::player_index(controller.m_index);
-      constexpr int64_t dzSecLen = sizeof(PADDeadZones);
-      constexpr int64_t btnSecLen = sizeof(PADButtonMapping) * PAD_BUTTON_COUNT;
-      constexpr int64_t axisSecLen = sizeof(PADAxisMapping) * PAD_AXIS_COUNT;
-      // skip to offset in file for this particular port
-      SDL_SeekIO(file, dataStart + (dzSecLen + btnSecLen + axisSecLen) * port, SDL_IO_SEEK_SET);
+      const Sint64 portOffset = dataStart + k_adapterSlotSize * port;
+      ok = ok && SDL_SeekIO(file.get(), portOffset, SDL_IO_SEEK_SET) == portOffset;
     }
-    __PADWriteDeadZones(file, controller);
-    SDL_WriteIO(file, controller.m_buttonMapping.data(), sizeof(PADButtonMapping) * PAD_BUTTON_COUNT);
-    SDL_WriteIO(file, controller.m_axisMapping.data(), sizeof(PADAxisMapping) * PAD_AXIS_COUNT);
+    ok = ok && aurora::io::write_exact(file.get(), &mapping.m_deadZones, sizeof(mapping.m_deadZones)) &&
+         aurora::io::write_exact(file.get(), mapping.m_buttonMapping.data(), sizeof(mapping.m_buttonMapping)) &&
+         aurora::io::write_exact(file.get(), mapping.m_axisMapping.data(), sizeof(mapping.m_axisMapping));
 
     if (!controller.m_isGameCube) {
-      SDL_WriteIO(file, &controller.m_rumbleIntensityLow, sizeof(u16));
-      SDL_WriteIO(file, &controller.m_rumbleIntensityHigh, sizeof(u16));
+      ok = ok && SDL_WriteU16LE(file.get(), mapping.m_rumbleIntensityLow) &&
+           SDL_WriteU16LE(file.get(), mapping.m_rumbleIntensityHigh) &&
+           SDL_WriteU8(file.get(), mapping.m_forceDeviceRumble);
     }
-    SDL_CloseIO(file);
+    if (!ok || !file.commit()) {
+      Log.warn("Unable to write controller bindings! Path: \"{}\": {}", filePathStr, SDL_GetError());
+      continue;
+    }
+    for (const auto& candidate : candidates) {
+      auto& pad = *candidate.controller;
+      auto& current = static_cast<ControllerMapping&>(pad);
+      if (&pad == &controller || pad.m_mappingReadResult != MappingReadResult::Loaded) {
+        current = mapping;
+      }
+      pad.m_mappingBaseline = current;
+      pad.m_mappingReadResult = MappingReadResult::Loaded;
+      if (pad.m_isGameCube) {
+        pad.m_mappingPort = port;
+      }
+    }
   }
 
   save_keyboard_bindings();
 }
 
 PADDeadZones* PADGetDeadZones(const u32 port) {
-  auto* controller = aurora::input::get_controller_for_player(port);
+  auto* controller = aurora::gamepad::get_controller_for_player(port);
   if (controller == nullptr) {
     return nullptr;
   }
+  EnsureMappingLoaded(controller);
   return &controller->m_deadZones;
 }
 
@@ -1576,13 +1558,16 @@ const char* PADGetNativeAxisName(PADSignedNativeAxis axis) {
 }
 
 int32_t PADGetNativeButtonPressed(const u32 port) {
-  const auto* controller = aurora::input::get_controller_for_player(port);
-  if (controller == nullptr) {
+  if (port >= PAD_MAX_CONTROLLERS) {
+    return -1;
+  }
+  const auto source = aurora::pad::detail::controller_source(port);
+  if (source == aurora::input::kInvalidSourceId) {
     return -1;
   }
 
   for (int32_t i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; ++i) {
-    if (SDL_GetGamepadButton(controller->m_controller, static_cast<SDL_GamepadButton>(i)) != 0u) {
+    if (aurora::input::raw_button_pressed(source, static_cast<SDL_GamepadButton>(i))) {
       return i;
     }
   }
@@ -1590,19 +1575,22 @@ int32_t PADGetNativeButtonPressed(const u32 port) {
 }
 
 PADSignedNativeAxis PADGetNativeAxisPulled(const u32 port) {
-  const auto* controller = aurora::input::get_controller_for_player(port);
-  if (controller == nullptr) {
+  if (port >= PAD_MAX_CONTROLLERS) {
+    return {-1, AXIS_SIGN_POSITIVE};
+  }
+  const auto source = aurora::pad::detail::controller_source(port);
+  if (source == aurora::input::kInvalidSourceId) {
     return {-1, AXIS_SIGN_POSITIVE};
   }
 
   for (int32_t i = 0; i < SDL_GAMEPAD_AXIS_COUNT; ++i) {
-    const auto axisVal = SDL_GetGamepadAxis(controller->m_controller, static_cast<SDL_GamepadAxis>(i));
-    if (axisVal >= 16384) {
+    const float value = aurora::input::raw_axis(source, static_cast<SDL_GamepadAxis>(i));
+    if (value >= 0.5f) {
       return {i, AXIS_SIGN_POSITIVE};
     }
 
-    if (axisVal <= -16384) {
-      // SDL3 triggers rest at -32768, so skip their negative direction.
+    if (value <= -0.5f) {
+      // Triggers only report their positive direction.
       if (i == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || i == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) {
         continue;
       }
@@ -1613,20 +1601,20 @@ PADSignedNativeAxis PADGetNativeAxisPulled(const u32 port) {
 }
 
 void PADRestoreDefaultMapping(const u32 port) {
-  auto* controller = aurora::input::get_controller_for_player(port);
+  auto* controller = aurora::gamepad::get_controller_for_player(port);
   if (controller == nullptr) {
     return;
   }
+  EnsureMappingLoaded(controller);
   __PADSetDefaultMapping(controller);
   controller->m_axisMapping = g_defaultAxes;
 }
 
-void PADBlockInput(const bool block) {
-  if (g_blockPAD.exchange(block, std::memory_order_acq_rel) && !block) {
-    g_suppressHeldOnRead = true;
-  }
-}
+void PADBlockInput(const bool block) { aurora::pad::detail::set_blocked(block); }
 
+BOOL PADIsInputBlocked() {
+	return aurora::pad::detail::is_blocked();
+}
 
 SDL_Gamepad* PADGetSDLGamepadForIndex(const u32 index) {
   const auto* ctrl = __PADGetControllerForIndex(index);
@@ -1639,7 +1627,7 @@ SDL_Gamepad* PADGetSDLGamepadForIndex(const u32 index) {
 
 void PADSetDefaultMapping(const PADDefaultMapping* mapping, const PADControllerType type) {
   if (g_initialized) {
-    aurora::input::Log.fatal("PADSetDefaultMapping called after PADInit()!");
+    Log.fatal("PADSetDefaultMapping called after PADInit()!");
   }
 
   switch (type) {
@@ -1686,7 +1674,7 @@ void PADSetDefaultMapping(const PADDefaultMapping* mapping, const PADControllerT
 }
 
 BOOL PADSetColor(const u32 port, const u8 red, const u8 green, const u8 blue) {
-  const auto ctrl = aurora::input::get_controller_for_player(port);
+  const auto ctrl = aurora::gamepad::get_controller_for_player(port);
   if (ctrl == nullptr) {
     return FALSE;
   }
@@ -1699,7 +1687,7 @@ BOOL PADSetColor(const u32 port, const u8 red, const u8 green, const u8 blue) {
 }
 
 BOOL PADGetColor(const u32 port, u8* red, u8* green, u8* blue) {
-  const auto ctrl = aurora::input::get_controller_for_player(port);
+  const auto ctrl = aurora::gamepad::get_controller_for_player(port);
   if (ctrl == nullptr) {
     return FALSE;
   }
@@ -1711,70 +1699,131 @@ BOOL PADGetColor(const u32 port, u8* red, u8* green, u8* blue) {
 }
 
 BOOL PADSetSensorEnabled(const u32 port, const PADSensorType sensor, const BOOL enabled) {
-  const auto* ctrl = aurora::input::get_controller_for_player(port);
+  const auto* ctrl = aurora::gamepad::get_controller_for_player(port);
 
-  if (ctrl == nullptr) {
-    return FALSE;
+  if (controller_has_sensor(ctrl, sensor)) {
+    return SDL_SetGamepadSensorEnabled(ctrl->m_controller, static_cast<SDL_SensorType>(sensor), enabled ? true : false)
+               ? TRUE
+               : FALSE;
   }
 
-  return SDL_SetGamepadSensorEnabled(ctrl->m_controller, static_cast<SDL_SensorType>(sensor), enabled ? true : false)
-             ? TRUE
-             : FALSE;
+  return should_use_device_sensor(port, ctrl, sensor) ? TRUE : FALSE;
 }
 
 BOOL PADHasSensor(const u32 port, const PADSensorType sensor) {
-  const auto* ctrl = aurora::input::get_controller_for_player(port);
-  if (ctrl == nullptr) {
-    return FALSE;
+  const auto* ctrl = aurora::gamepad::get_controller_for_player(port);
+  if (controller_has_sensor(ctrl, sensor)) {
+    return TRUE;
   }
 
-  return SDL_GamepadHasSensor(ctrl->m_controller, static_cast<SDL_SensorType>(sensor)) ? TRUE : FALSE;
+  return should_use_device_sensor(port, ctrl, sensor) ? TRUE : FALSE;
 }
 
 BOOL PADGetSensorData(const u32 port, const PADSensorType sensor, f32* data, const int nValues) {
-  const auto* ctrl = aurora::input::get_controller_for_player(port);
+  const auto* ctrl = aurora::gamepad::get_controller_for_player(port);
+  if (controller_has_sensor(ctrl, sensor)) {
+    return SDL_GetGamepadSensorData(ctrl->m_controller, static_cast<SDL_SensorType>(sensor), data, nValues);
+  }
+
+  if (should_use_device_sensor(port, ctrl, sensor)) {
+    return get_device_sensor_data(sensor, data, nValues) ? TRUE : FALSE;
+  }
+
+  return FALSE;
+}
+
+BOOL PADHasLED(const u32 port) {
+  const auto* ctrl = aurora::gamepad::get_controller_for_player(port);
+
   if (ctrl == nullptr) {
     return FALSE;
   }
 
-  return SDL_GetGamepadSensorData(ctrl->m_controller, static_cast<SDL_SensorType>(sensor), data, nValues);
+  return ctrl->m_hasRgbLed;
 }
 
 BOOL PADSetRumbleIntensity(const u32 port, const u16 low, const u16 high) {
-  auto* ctrl = aurora::input::get_controller_for_player(port);
-  if (ctrl == nullptr || ctrl->m_isGameCube || !ctrl->m_hasRumble) {
+  auto* ctrl = aurora::gamepad::get_controller_for_player(port);
+  if (ctrl != nullptr) {
+    if (ctrl->m_isGameCube || (!ctrl->m_hasRumble && !should_use_device_rumble(port, ctrl))) {
+      return FALSE;
+    }
+    EnsureMappingLoaded(ctrl);
+    ctrl->m_rumbleIntensityLow = low;
+    ctrl->m_rumbleIntensityHigh = high;
+    return TRUE;
+  }
+
+  if (!should_use_device_rumble(port, nullptr)) {
     return FALSE;
   }
-  ctrl->m_rumbleIntensityLow = low;
-  ctrl->m_rumbleIntensityHigh = high;
-
+  aurora::gamepad::set_device_rumble_intensity(low, high);
   return TRUE;
 }
 
 BOOL PADGetRumbleIntensity(const u32 port, u16* low, u16* high) {
-  const auto* ctrl = aurora::input::get_controller_for_player(port);
-  if (ctrl == nullptr || ctrl->m_isGameCube || !ctrl->m_hasRumble) {
+  auto* ctrl = aurora::gamepad::get_controller_for_player(port);
+  if (ctrl != nullptr) {
+    if (ctrl->m_isGameCube || (!ctrl->m_hasRumble && !should_use_device_rumble(port, ctrl))) {
+      *low = 0;
+      *high = 0;
+      return FALSE;
+    }
+    EnsureMappingLoaded(ctrl);
+    *low = ctrl->m_rumbleIntensityLow;
+    *high = ctrl->m_rumbleIntensityHigh;
+    return TRUE;
+  }
+
+  if (!should_use_device_rumble(port, nullptr)) {
     *low = 0;
     *high = 0;
     return FALSE;
   }
 
-  *low = ctrl->m_rumbleIntensityLow;
-  *high = ctrl->m_rumbleIntensityHigh;
+  aurora::gamepad::get_device_rumble_intensity(low, high);
   return TRUE;
 }
 
 BOOL PADSupportsRumbleIntensity(const u32 port) {
-  const auto* ctrl = aurora::input::get_controller_for_player(port);
-  if (ctrl == nullptr) {
+  if (const auto* ctrl = aurora::gamepad::get_controller_for_player(port)) {
+    if (!ctrl->m_isGameCube && (ctrl->m_hasRumble || should_use_device_rumble(port, ctrl))) {
+      return TRUE;
+    }
+    return FALSE;
+  }
+  return should_use_device_rumble(port, nullptr) ? TRUE : FALSE;
+}
+
+BOOL PADCanForceDeviceRumble(const u32 port) {
+  const auto* ctrl = aurora::gamepad::get_controller_for_player(port);
+  return ctrl != nullptr && !ctrl->m_isGameCube && ctrl->m_hasRumble && device_rumble_available_for_port(port) ? TRUE
+                                                                                                               : FALSE;
+}
+
+BOOL PADGetForceDeviceRumble(const u32 port) {
+  auto* ctrl = aurora::gamepad::get_controller_for_player(port);
+  if (ctrl == nullptr || !PADCanForceDeviceRumble(port)) {
     return FALSE;
   }
 
-  return !ctrl->m_isGameCube && ctrl->m_hasRumble;
+  EnsureMappingLoaded(ctrl);
+  return ctrl->m_forceDeviceRumble ? TRUE : FALSE;
+}
+
+BOOL PADSetForceDeviceRumble(const u32 port, const BOOL force) {
+  auto* ctrl = aurora::gamepad::get_controller_for_player(port);
+  if (ctrl == nullptr || !PADCanForceDeviceRumble(port)) {
+    return FALSE;
+  }
+
+  EnsureMappingLoaded(ctrl);
+  ctrl->m_forceDeviceRumble = force != FALSE;
+  return TRUE;
 }
 
 BOOL PADIsGCAdapter(const u32 port) {
-  const auto* ctrl = aurora::input::get_controller_for_player(port);
+  const auto* ctrl = aurora::gamepad::get_controller_for_player(port);
   if (ctrl == nullptr) {
     return FALSE;
   }
@@ -1782,7 +1831,7 @@ BOOL PADIsGCAdapter(const u32 port) {
 }
 
 PADBatteryState PADGetBatteryState(const u32 port, f32* perc) {
-  const auto* ctrl = aurora::input::get_controller_for_player(port);
+  const auto* ctrl = aurora::gamepad::get_controller_for_player(port);
   if (ctrl == nullptr) {
     return PAD_BATTERYSTATE_ERROR;
   }
@@ -1798,7 +1847,7 @@ PADBatteryState PADGetBatteryState(const u32 port, f32* perc) {
 }
 
 PADControllerType PADGetControllerType(const u32 port) {
-  const auto* ctrl = aurora::input::get_controller_for_player(port);
+  const auto* ctrl = aurora::gamepad::get_controller_for_player(port);
   if (ctrl == nullptr) {
     return PAD_TYPE_UNKNOWN;
   }

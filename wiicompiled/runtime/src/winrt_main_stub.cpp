@@ -42,5 +42,8 @@ extern int RuntimeMain(int argc, char** argv);
 
 int main(Platform::Array<Platform::String^>^ args) {
     (void)args;
-    return SDL_RunApp(0, nullptr, &RuntimeMain, nullptr);
+    // Newer main.cpp walks argv[0..argc), so hand SDL_RunApp a valid array.
+    static char arg0[] = "WiiCompiled";
+    static char* argv[] = {arg0, nullptr};
+    return SDL_RunApp(1, argv, &RuntimeMain, nullptr);
 }

@@ -3,11 +3,16 @@
 
 [video]
 widescreen = true
+force_aspect = false
 resolution_multiplier = 2
 frame_interpolation_fps = 120
+frame_interpolation_ahead = 0
 display_mode = "windowed"
 graphics_api = "auto"
 skip_unready_pipelines = true
+vsync = false
+gx_worker = true
+debug_overlay = false
 # Threads compiling graphics pipelines at once. 0 (or leaving this out) uses
 # the driver default: one on Xbox, where the memory shared with the GPU can be
 # exhausted by concurrent compiles (crashing online play with a DXC
@@ -26,7 +31,7 @@ show_fps = true
 # joined by '+'. Common aliases (LB, RB, A, B, X, Y, Start, Select, ...)
 # work too. 'none' disables the chord so only F10 and the mouse open the
 # menu. Read once, at startup.
-# overlay_hotkey = "LB+RB+Y"
+overlay_hotkey = "left_shoulder+right_shoulder+north"
 # Dolphin-style custom textures. When enabled, the renderer indexes
 # texture_replacements/ next to this file at startup and substitutes
 # any tex1_<W>x<H>_<hash>[_<tlut hash>]_<format>.dds or .png it finds
@@ -55,6 +60,10 @@ mix_worker = true
 
 [network]
 enabled = true
+
+[controller]
+steam_input_override = false
+# steam_input_app_id = 480
 
 [discord]
 # Rich Presence talks only to a locally-running Discord client.

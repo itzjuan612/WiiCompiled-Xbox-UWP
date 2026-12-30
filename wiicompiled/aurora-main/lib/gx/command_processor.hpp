@@ -1,18 +1,23 @@
 #pragma once
 
-#include "dolphin/gx/GXEnum.h"
 #include "../internal.hpp"
+
+#include <cstdint>
+#include <span>
 
 namespace aurora::gx::fifo {
 
-// Reset the CP write-deduplication state whenever the GX shadow state is reinitialized.
-void reset_cp_register_cache();
+struct ProcessResult {
+  uint32_t bytesProcessed;
+  bool drawDone;
+  bool drawSync = false;
+  uint16_t token = 0;
+};
 
-// Process a buffer of GX FIFO commands
-void process(const uint8_t* data, uint32_t size, bool bigEndian);
-
-// Submit already-packed direct vertex bytes against the current GX state.
-bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, uint16_t vtxCount,
-                     uint32_t vertexBytes);
+// Process GX FIFO commands until the next draw done event or end of buffer
+ProcessResult process(const uint8_t* data, uint32_t size) noexcept;
+std::span<const uint16_t> static_indices() noexcept;
+void clear_draw_cache() noexcept;
+void clear_staged_arrays() noexcept;
 
 } // namespace aurora::gx::fifo

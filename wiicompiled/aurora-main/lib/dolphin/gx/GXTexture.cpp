@@ -2,14 +2,10 @@
 #include "__gx.h"
 
 #include "../../gfx/texture.hpp"
-#include "../../gfx/texture_replacement.hpp"
 #include "dolphin/gx/GXAurora.h"
 
-#include <absl/container/flat_hash_map.h>
-
 #include <algorithm>
-#include <cstddef>
-#include <utility>
+#include <cstring>
 
 #include "tracy/Tracy.hpp"
 
@@ -38,76 +34,6 @@ u32 next_tlut_obj_id() {
     FATAL("tlutObj ID overflow");
   }
   return sNextTlutObjId++;
-}
-
-  // Give each palette buffer a stable ID so its GPU cache can be reused.
-struct TlutIdentity {
-  const void* data = nullptr;
-  u32 format = 0;
-  u32 entries = 0;
-
-  bool operator==(const TlutIdentity& rhs) const noexcept {
-    return data == rhs.data && format == rhs.format && entries == rhs.entries;
-  }
-
-  template <typename H>
-  friend H AbslHashValue(H h, const TlutIdentity& key) {
-    return H::combine(std::move(h), key.data, key.format, key.entries);
-  }
-};
-
-struct TlutIdentityRecord {
-  u32 objId = 0;
-  u32 dataVersion = 0;
-  u64 digest = 0;
-};
-
-  // Limit cached palette IDs; evicted palettes are safely uploaded again.
-constexpr size_t MaxTlutIdentities = 4096;
-absl::flat_hash_map<TlutIdentity, TlutIdentityRecord> sTlutIdentities;
-
-  // Use separate high-range versions when a palette points to a new buffer.
-u32 sNextRepointedTlutDataVersion = 0;
-
-u32 next_repointed_tlut_data_version() {
-  if (sNextRepointedTlutDataVersion == 0x7FFFFFFFu) {
-    sNextRepointedTlutDataVersion = 0;
-  }
-  return 0x80000000u | ++sNextRepointedTlutDataVersion;
-}
-
-std::pair<u32, u32> resolve_tlut_identity(const void* data, GXTlutFmt format, u16 entries) {
-  if (data == nullptr || entries == 0) {
-    return {next_tlut_obj_id(), 1};
-  }
-
-  const auto digest =
-      static_cast<u64>(aurora::xxh3_hash_s(data, static_cast<size_t>(entries) * sizeof(u16)));
-  if (sTlutIdentities.size() >= MaxTlutIdentities) {
-    sTlutIdentities.clear();
-  }
-
-  const TlutIdentity key{
-      .data = data,
-      .format = static_cast<u32>(format),
-      .entries = entries,
-  };
-  auto [it, inserted] = sTlutIdentities.try_emplace(key);
-  auto& record = it->second;
-  if (inserted) {
-    record.objId = next_tlut_obj_id();
-    record.dataVersion = 1;
-    record.digest = digest;
-  } else if (record.digest != digest) {
-    // Same buffer, different palette: invalidate everything keyed on this ID.
-    record.digest = digest;
-    if (record.dataVersion >= 0x7FFFFFFFu) {
-      record.dataVersion = 1;
-    } else {
-      ++record.dataVersion;
-    }
-  }
-  return {record.objId, record.dataVersion};
 }
 
 int __cntlzw(unsigned int val) {
@@ -153,7 +79,7 @@ void init_texobj_common(GXTexObj_& obj, const void* data, u16 width, u16 height,
 }
 
 void emit_loaded_texobj_metadata(const GXTexObj_& obj, GXTexMapID id) {
-  GX_WRITE_AURORA(GX_LOAD_AURORA_TEXOBJ);
+  GX_WRITE_AURORA(GX_AURORA_LOAD_TEXOBJ);
   GX_WRITE_U8(static_cast<u8>(id));
   GX_WRITE_U64(reinterpret_cast<u64>(obj.data));
   GX_WRITE_U32(obj.width());
@@ -166,7 +92,7 @@ void emit_loaded_texobj_metadata(const GXTexObj_& obj, GXTexMapID id) {
 }
 
 void emit_loaded_tlut_metadata(const GXTlutObj_& obj, u32 idx) {
-  GX_WRITE_AURORA(GX_LOAD_AURORA_TLUT);
+  GX_WRITE_AURORA(GX_AURORA_LOAD_TLUT);
   GX_WRITE_U8(static_cast<u8>(idx));
   GX_WRITE_U64(reinterpret_cast<u64>(obj.data));
   GX_WRITE_U32(static_cast<u32>(obj.format));
@@ -276,6 +202,61 @@ void GXInitTexObjUserData(GXTexObj* obj_, void* userData) {
 void* GXGetTexObjUserData(const GXTexObj* obj_) {
   const auto* obj = reinterpret_cast<const GXTexObj_*>(obj_);
   return const_cast<void*>(obj->userData);
+}
+
+void GXGetTexObjLODAll(const GXTexObj* obj_, GXTexFilter* minFilter, GXTexFilter* magFilter,
+	f32* minLOD, f32* maxLOD, f32* lodBias, GXBool* biasClamp, GXBool* edgeLOD, GXAnisotropy* aniso) {
+	const auto* obj = reinterpret_cast<const GXTexObj_*>(obj_);
+	const u32 filter = (obj->mode0 >> 5) & 7;
+	*minFilter = GX_NEAR;
+
+	for (u32 i = 0; i < 6; ++i) {
+		if (GX2HWFiltConv[i] == filter) {
+			*minFilter = static_cast<GXTexFilter>(i);
+			break;
+		}
+	}
+
+	*magFilter = static_cast<GXTexFilter>((obj->mode0 >> 4) & 1);
+	*minLOD = static_cast<f32>(obj->mode1 & 255) / 16.0f;
+	*maxLOD = static_cast<f32>((obj->mode1 >> 8) & 255) / 16.0f;
+	*lodBias = static_cast<f32>(static_cast<s8>((obj->mode0 >> 9) & 255)) / 32.0f;
+	*biasClamp = static_cast<GXBool>((obj->mode0 >> 21) & 1);
+	*edgeLOD = static_cast<GXBool>(((obj->mode0 >> 8) & 1) == 0);
+	*aniso = static_cast<GXAnisotropy>((obj->mode0 >> 19) & 3);
+}
+
+void GXInitTexCacheRegion(GXTexRegion* region, GXBool is32bMipmap, u32 tmemEven, GXTexCacheSize sizeEven,
+	u32 tmemOdd, GXTexCacheSize sizeOdd) {
+	auto exponent = [](GXTexCacheSize size) -> u32 {
+		switch (size) {
+		case GX_TEXCACHE_32K:
+			return 3;
+		case GX_TEXCACHE_128K:
+			return 4;
+		case GX_TEXCACHE_512K:
+			return 5;
+		default:
+			return 0;
+		}
+	};
+
+	struct Region {
+		u32 image1;
+		u32 image2;
+		u16 sizeEven;
+		u16 sizeOdd;
+		u8 is32bMipmap;
+		u8 isCached;
+		u8 padding[2];
+	};
+
+	const u32 even = exponent(sizeEven);
+	const u32 odd = exponent(sizeOdd);
+	const Region value{((tmemEven >> 5) & 0x7fff) | (even << 15) | (even << 18),
+		((tmemOdd >> 5) & 0x7fff) | (odd << 15) | (odd << 18), 0, 0, is32bMipmap, GX_TRUE, {0, 0}};
+	static_assert(sizeof(value) == sizeof(*region));
+	std::memcpy(region, &value, sizeof(value));
 }
 
 void GXLoadTexObj(GXTexObj* obj_, GXTexMapID id) {
@@ -402,19 +383,17 @@ void GXInitTlutObj(GXTlutObj* obj_, const void* data, GXTlutFmt format, u16 entr
   obj->data = data;
   obj->format = format;
   obj->numEntries = entries;
-  const auto [tlutObjId, tlutDataVersion] = resolve_tlut_identity(data, format, entries);
-  obj->tlutObjId = tlutObjId;
-  obj->tlutDataVersion = tlutDataVersion;
+  obj->tlutObjId = next_tlut_obj_id();
+  obj->tlutDataVersion = 1;
 
   SET_REG_FIELD(0, obj->tlut, 2, 10, format);
   SET_REG_FIELD(0, obj->loadTlut0, 8, 24, 0x64);
-  aurora::gfx::texture_replacement::register_tlut(obj_, data, format, entries);
 }
 
 void GXInitTlutObjData(GXTlutObj* obj_, const void* data) {
   auto* obj = reinterpret_cast<GXTlutObj_*>(obj_);
   obj->data = data;
-  obj->tlutDataVersion = next_repointed_tlut_data_version();
+  ++obj->tlutDataVersion;
 }
 
 void GXLoadTlut(const GXTlutObj* obj_, u32 idx) {
@@ -429,7 +408,6 @@ void GXLoadTlut(const GXTlutObj* obj_, u32 idx) {
   GX_WRITE_RAS_REG(loadTlut1);
   __GXFlushTextureState();
 
-  aurora::gfx::texture_replacement::load_tlut(obj_, idx);
   emit_loaded_tlut_metadata(*obj, idx);
 }
 
@@ -438,9 +416,7 @@ void GXLoadTlut(const GXTlutObj* obj_, u32 idx) {
 // TODO GXInitTlutRegion
 // TODO GXInvalidateTexRegion
 
-void GXInvalidateTexAll() {
-  GX_WRITE_AURORA(GX_LOAD_AURORA_INVALIDATE_TEX_ALL);
-}
+void GXInvalidateTexAll() { GX_WRITE_AURORA(GX_AURORA_INVALIDATE_TEX_ALL); }
 
 // TODO GXPreLoadEntireTexture
 // TODO GXSetTexRegionCallback

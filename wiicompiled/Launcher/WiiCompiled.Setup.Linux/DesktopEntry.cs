@@ -13,8 +13,10 @@ internal static class DesktopEntry
     private static string PathFor(string profile) =>
         Path.Combine(ApplicationsDirectory, $"wiicompiled-{profile}.desktop");
 
-    public static void Create(string profile, string displayName, string exePath)
+    public static void Create(string profile, string displayName, string exePath, string iconPath)
     {
+        // macOS has no freedesktop menu; the installed .app bundle is the launchable entry itself.
+        if (OperatingSystem.IsMacOS()) return;
         // exePath is the installed native runtime binary itself (e.g.
         // .../Install/Base/WiiCompiled) - each profile already gets its own .desktop file here,
         // so there is no need to route through the setup tool's own launch-base/launch-retro
@@ -27,6 +29,8 @@ internal static class DesktopEntry
             "Type=Application\n" +
             $"Name={displayName}\n" +
             $"Exec={exePath}\n" +
+            $"Icon={Path.GetFullPath(iconPath)}\n" +
+            $"StartupWMClass=wiicompiled-{profile}\n" +
             "Categories=Game;\n" +
             "Terminal=false\n";
         File.WriteAllText(PathFor(profile), contents);

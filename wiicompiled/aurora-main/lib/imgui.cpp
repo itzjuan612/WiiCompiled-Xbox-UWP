@@ -2,16 +2,19 @@
 
 #include <cstddef>
 #include <cmath>
-#include <filesystem>
+#include <cstring>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <webgpu/webgpu_cpp.h>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_render.h>
 
-#include "fs_helper.hpp"
 #include "internal.hpp"
+#include "gfx/render_worker.hpp"
+#include "input/router.hpp"
 #include "webgpu/gpu.hpp"
 #include "window.hpp"
 
@@ -22,37 +25,110 @@
 #include "tracy/Tracy.hpp"
 
 namespace aurora::imgui {
-static float g_scale;
-static std::string g_imguiLog{};
-static bool g_useSdlRenderer = false;
-// Set once ImGui::Render() has produced this frame's draw data. Interpolation encodes up to four
-// ImGui passes per frame, and every one of them used to rebuild the draw lists from scratch.
-static bool g_frameDataBuilt = false;
+namespace {
+float g_scale;
+std::string g_imguiSettings{};
+std::string g_imguiLog{};
+bool g_useSdlRenderer = false;
 
-static std::vector<SDL_Texture*> g_sdlTextures;
-static std::vector<wgpu::Texture> g_wgpuTextures;
+std::vector<SDL_Texture*> g_sdlTextures;
+std::vector<wgpu::Texture> g_wgpuTextures;
 
-void remove_legacy_ini_file(const char* basePath) noexcept {
-  if (basePath == nullptr || *basePath == '\0') {
-    return;
+wgpu::Buffer create_texture_upload_buffer(uint32_t width, uint32_t height, const uint8_t* data,
+                                          uint32_t copyBytesPerRow) {
+  const uint32_t rowBytes = width * 4;
+  const uint64_t uploadSize = static_cast<uint64_t>(copyBytesPerRow) * height;
+  const wgpu::BufferDescriptor desc{
+      .label = "imgui texture upload buffer",
+      .usage = wgpu::BufferUsage::CopySrc,
+      .size = uploadSize,
+      .mappedAtCreation = true,
+  };
+  auto buffer = webgpu::g_device.CreateBuffer(&desc);
+  auto* dst = static_cast<uint8_t*>(buffer.GetMappedRange(0, uploadSize));
+  for (uint32_t row = 0; row < height; ++row) {
+    std::memcpy(dst, data, rowBytes);
+    dst += copyBytesPerRow;
+    data += rowBytes;
   }
-
-  std::error_code ec;
-  std::filesystem::remove(fs_path_from_string(basePath) / "imgui.ini", ec);
+  return buffer;
 }
+
+void enqueue_texture_upload(wgpu::Buffer buffer, wgpu::TexelCopyTextureInfo dst, wgpu::TexelCopyBufferLayout layout,
+                            wgpu::Extent3D size) {
+  gfx::render_worker::enqueue_work([buffer = std::move(buffer), dst = std::move(dst), layout, size] {
+    buffer.Unmap();
+    const wgpu::CommandEncoderDescriptor encoderDesc{
+        .label = "imgui texture upload encoder",
+    };
+    auto encoder = webgpu::g_device.CreateCommandEncoder(&encoderDesc);
+    const wgpu::TexelCopyBufferInfo src{
+        .layout = layout,
+        .buffer = buffer,
+    };
+    encoder.CopyBufferToTexture(&src, &dst, &size);
+    constexpr wgpu::CommandBufferDescriptor commandBufferDesc{
+        .label = "imgui texture upload command buffer",
+    };
+    auto commandBuffer = encoder.Finish(&commandBufferDesc);
+    webgpu::g_queue.Submit(1, &commandBuffer);
+  });
+}
+
+input::LayerId g_inputLayer = input::kInvalidLayerId;
+bool g_cursorManaged = false;
+
+input::EventResult input_layer_event(const input::InputEvent& event, void*) {
+  using Kind = input::InputSource::Kind;
+  const Kind kind = event.source.kind;
+  if (ImGui::GetCurrentContext() == nullptr || (kind != Kind::Keyboard && kind != Kind::Mouse)) {
+    return input::EventResult::Pass;
+  }
+  ImGuiIO& io = ImGui::GetIO();
+  if (event.payload.is<input::InputEvent::Cancelled>()) {
+    if (kind == Kind::Keyboard) {
+      io.ClearInputKeys();
+    } else {
+      io.ClearInputMouse();
+    }
+    return input::EventResult::Pass;
+  }
+  if (const SDL_Event* raw = input::detail::current_sdl_event()) {
+    process_event(*raw);
+  }
+  const bool capture = kind == Kind::Keyboard ? io.WantCaptureKeyboard || io.WantTextInput : io.WantCaptureMouse;
+  return capture ? input::EventResult::Consume : input::EventResult::Pass;
+}
+
+bool input_layer_captures(const input::InputSource& source, void*) {
+  if (ImGui::GetCurrentContext() == nullptr) {
+    return false;
+  }
+  const ImGuiIO& io = ImGui::GetIO();
+  switch (source.kind) {
+  case input::InputSource::Kind::Keyboard:
+    return io.WantCaptureKeyboard || io.WantTextInput;
+  case input::InputSource::Kind::Mouse:
+    return io.WantCaptureMouse;
+  default:
+    return false;
+  }
+}
+} // namespace
+
+struct DrawData::Impl {
+  ImDrawData drawData;
+  std::vector<std::unique_ptr<ImDrawList>> drawLists;
+};
 
 void create_context() noexcept {
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
   ImGuiIO& io = ImGui::GetIO();
-  io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
-  remove_legacy_ini_file(g_config.userPath);
-  remove_legacy_ini_file(g_config.cachePath);
+  g_imguiSettings = std::string{g_config.userPath} + "/imgui.ini";
   g_imguiLog = std::string{g_config.cachePath} + "/imgui.log";
-  io.IniFilename = nullptr;
+  io.IniFilename = g_imguiSettings.c_str();
   io.LogFilename = g_imguiLog.c_str();
-  ImGui::LoadIniSettingsFromMemory("", 0);
-  io.WantSaveIniSettings = false;
 }
 
 void initialize() noexcept {
@@ -66,15 +142,20 @@ void initialize() noexcept {
     ImGui_ImplWGPU_InitInfo info;
     info.Device = webgpu::g_device.Get();
     info.RenderTargetFormat = static_cast<WGPUTextureFormat>(webgpu::g_graphicsConfig.surfaceConfiguration.format);
-    // Interpolation records up to four ImGui passes in one command buffer, so keep three logical
-    // frames of renderer resources to stop them overwriting each other's vertex/index buffers.
-    info.NumFramesInFlight = 12;
     ImGui_ImplWGPU_Init(&info);
   }
+  g_inputLayer = input::register_layer({
+      .label = "aurora.imgui",
+      .priority = input::kImGuiLayerPriority,
+      .onEvent = input_layer_event,
+      .capturesSource = input_layer_captures,
+  });
 }
 
 void shutdown() noexcept {
   ZoneScoped;
+  input::unregister_layer(g_inputLayer);
+  g_inputLayer = input::kInvalidLayerId;
   if (g_useSdlRenderer) {
     ImGui_ImplSDLRenderer3_Shutdown();
   } else {
@@ -89,6 +170,20 @@ void shutdown() noexcept {
   g_wgpuTextures.clear();
 }
 
+void set_cursor_managed(bool managed) noexcept {
+  if (ImGui::GetCurrentContext() == nullptr) {
+    return;
+  }
+  auto& flags = ImGui::GetIO().ConfigFlags;
+  if (managed && (flags & ImGuiConfigFlags_NoMouseCursorChange) == 0) {
+    flags |= ImGuiConfigFlags_NoMouseCursorChange;
+    g_cursorManaged = true;
+  } else if (!managed && g_cursorManaged) {
+    flags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+    g_cursorManaged = false;
+  }
+}
+
 void process_event(const SDL_Event& event) noexcept {
   auto renderEvent = event;
   if (g_useSdlRenderer) {
@@ -97,31 +192,6 @@ void process_event(const SDL_Event& event) noexcept {
     }
   }
   ImGui_ImplSDL3_ProcessEvent(&renderEvent);
-}
-
-bool wants_capture_event(const SDL_Event& event) noexcept {
-  if (ImGui::GetCurrentContext() == nullptr) {
-    return false;
-  }
-
-  const ImGuiIO& io = ImGui::GetIO();
-  switch (event.type) {
-  case SDL_EVENT_MOUSE_MOTION:
-  case SDL_EVENT_MOUSE_BUTTON_DOWN:
-  case SDL_EVENT_MOUSE_BUTTON_UP:
-  case SDL_EVENT_MOUSE_WHEEL:
-  case SDL_EVENT_FINGER_DOWN:
-  case SDL_EVENT_FINGER_MOTION:
-  case SDL_EVENT_FINGER_UP:
-  case SDL_EVENT_FINGER_CANCELED:
-    return io.WantCaptureMouse;
-  case SDL_EVENT_KEY_DOWN:
-  case SDL_EVENT_KEY_UP:
-  case SDL_EVENT_TEXT_INPUT:
-    return io.WantCaptureKeyboard || io.WantTextInput;
-  default:
-    return false;
-  }
 }
 
 void new_frame(const AuroraWindowSize& size) noexcept {
@@ -152,13 +222,16 @@ void new_frame(const AuroraWindowSize& size) noexcept {
     ImGui_ImplSDLRenderer3_NewFrame();
     g_scale = size.scale;
   } else {
+    // The render worker may still be drawing the last frozen frame with the old device objects.
     if (g_scale != size.scale) {
       if (g_scale > 0.f) {
+        gfx::render_worker::synchronize();
         ImGui_ImplWGPU_CreateDeviceObjects();
       }
       g_scale = size.scale;
     }
     if (!ImGui::GetIO().Fonts->IsBuilt()) {
+      gfx::render_worker::synchronize();
       ImGui_ImplWGPU_CreateDeviceObjects();
     }
     ImGui_ImplWGPU_NewFrame();
@@ -175,25 +248,38 @@ void new_frame(const AuroraWindowSize& size) noexcept {
   // each frame; the desktop HWND build is already focused, so this is a no-op there.
   io.AddFocusEvent(true);
   ImGui::NewFrame();
-  g_frameDataBuilt = false;
 }
 
-void render_frame_data() noexcept {
+DrawData freeze() noexcept {
   ZoneScoped;
-  if (g_frameDataBuilt) {
+  ImGui::Render();
+
+  auto* data = ImGui::GetDrawData();
+  if (!data || data->CmdListsCount == 0) {
+    return {};
+  }
+  data->FramebufferScale = ImGui::GetIO().DisplayFramebufferScale;
+  auto frozen = std::make_shared<DrawData::Impl>();
+  frozen->drawData = *data;
+  frozen->drawLists.reserve(data->CmdListsCount);
+  frozen->drawData.CmdLists.resize(data->CmdListsCount);
+  for (int i = 0; i < data->CmdListsCount; ++i) {
+    frozen->drawLists.emplace_back(data->CmdLists[i]->CloneOutput());
+    frozen->drawData.CmdLists[i] = frozen->drawLists.back().get();
+  }
+  return DrawData{std::move(frozen)};
+}
+
+void render(const wgpu::RenderPassEncoder& pass, const DrawData& drawData) noexcept {
+  ZoneScoped;
+
+  if (!drawData.m_impl) {
     return;
   }
-  ImGui::Render();
-  auto* data = ImGui::GetDrawData();
-  data->FramebufferScale = ImGui::GetIO().DisplayFramebufferScale;
-  g_frameDataBuilt = true;
-}
-
-void render(const wgpu::RenderPassEncoder& pass) noexcept {
-  ZoneScoped;
-  render_frame_data();
-
-  auto* data = ImGui::GetDrawData();
+  auto* data = &drawData.m_impl->drawData;
+  if (data->CmdListsCount == 0) {
+    return;
+  }
   if (g_useSdlRenderer) {
     SDL_Renderer* renderer = window::get_sdl_renderer();
     SDL_RenderClear(renderer);
@@ -241,11 +327,13 @@ ImTextureID add_texture(uint32_t width, uint32_t height, const uint8_t* data) no
     const wgpu::TexelCopyTextureInfo dstView{
         .texture = texture,
     };
+    const uint32_t copyBytesPerRow = AURORA_ALIGN(width * 4, 256);
     const wgpu::TexelCopyBufferLayout dataLayout{
-        .bytesPerRow = 4 * width,
+        .bytesPerRow = copyBytesPerRow,
         .rowsPerImage = height,
     };
-    webgpu::g_queue.WriteTexture(&dstView, data, width * height * 4, &dataLayout, &size);
+    enqueue_texture_upload(create_texture_upload_buffer(width, height, data, copyBytesPerRow), dstView, dataLayout,
+                           size);
   }
   g_wgpuTextures.push_back(texture);
   return reinterpret_cast<ImTextureID>(textureView.MoveToCHandle());

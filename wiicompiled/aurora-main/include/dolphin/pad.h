@@ -156,6 +156,11 @@ typedef struct PADKeyAxisBinding {
   s16 influence; // normalized percentage between 0 and 1
 } PADKeyAxisBinding;
 
+typedef struct PADDefaultKeyBindings {
+  PADKeyButtonBinding buttons[PAD_BUTTON_COUNT];
+  PADKeyAxisBinding axes[PAD_AXIS_COUNT];
+} PADDefaultKeyBindings;
+
 /* New API to facilitate controller interactions */
 typedef struct PADDeadZones {
   bool emulateTriggers;
@@ -170,6 +175,24 @@ typedef struct PADButtonMapping {
   u32 nativeButton;
   PADButton padButton;
 } PADButtonMapping;
+
+// Explicitly disabled, unlike INVALID which permits default L/R trigger input.
+#define PAD_NATIVE_BUTTON_DISABLED 0xfffffffeu
+
+#ifdef __cplusplus
+// Axis-to-button bindings share the persisted nativeButton field without
+// changing the binary layout of existing controller mapping files.
+constexpr u32 PADEncodeAxisButton(u32 axis, bool negative, u32 threshold = 50) {
+  return 0x10000u | axis | (negative ? 0x80u : 0u) | (threshold << 8);
+}
+constexpr bool PADIsAxisButton(u32 binding) { return (binding & 0xffff0000u) == 0x10000u; }
+constexpr u32 PADAxisButtonThreshold(u32 binding) { return (binding >> 8) & 0xffu; }
+constexpr u32 PADAxisButtonAxis(u32 binding) { return binding & 0x7fu; }
+constexpr bool PADAxisButtonNegative(u32 binding) { return (binding & 0x80u) != 0; }
+constexpr u32 PADAxisButtonIdentity(u32 binding) {
+  return PADIsAxisButton(binding) ? (binding & ~0xff00u) : binding;
+}
+#endif
 
 typedef struct PADAxisMapping {
   PADSignedNativeAxis nativeAxis;
@@ -194,6 +217,7 @@ const char* PADGetName(u32 port);
 void PADSetButtonMapping(u32 port, PADButtonMapping mapping);
 void PADSetAllButtonMappings(u32 port, PADButtonMapping buttons[PAD_BUTTON_COUNT]);
 PADButtonMapping* PADGetButtonMappings(u32 port, u32* buttonCount);
+// Secondary physical button per GC button; not persisted.
 void PADSetAltButtonMapping(u32 port, PADButtonMapping mapping);
 PADButtonMapping* PADGetAltButtonMappings(u32 port, u32* buttonCount);
 void PADSetAxisMapping(u32 port, PADAxisMapping mapping);
@@ -207,6 +231,8 @@ PADKeyButtonBinding* PADGetKeyButtonBindings(u32 port, u32* buttonCount);
 BOOL PADSetKeyAxisBinding(u32 port, PADKeyAxisBinding binding);
 BOOL PADSetKeyAxisBindings(u32 port, PADKeyAxisBinding bindings[PAD_BUTTON_COUNT]);
 PADKeyAxisBinding* PADGetKeyAxisBindings(u32 port, u32* axisCount);
+BOOL PADSetDefaultKeyBindings(u32 port, const PADDefaultKeyBindings* bindings);
+void PADRestoreDefaultKeyBindings(u32 port);
 void PADClearKeyBindings(u32 port);
 void PADSetKeyboardActive(u32 port, BOOL active);
 
@@ -229,6 +255,16 @@ s32 PADGetNativeButtonPressed(u32 port);
 PADSignedNativeAxis PADGetNativeAxisPulled(u32 port);
 void PADRestoreDefaultMapping(u32 port);
 void PADBlockInput(bool block);
+BOOL PADIsInputBlocked(void);
+
+void PADSetVirtualStatus(u32 port, const PADStatus* status);
+void PADClearVirtualStatus(u32 port);
+void PADClearAllVirtualStatus();
+
+/* Returns TRUE once after held input on the port was cancelled, e.g. because a menu opened. */
+BOOL PADConsumeCancellation(u32 port);
+/* Returns TRUE while something above gameplay, such as a menu, captures any input the port reads. */
+BOOL PADIsInputCaptured(u32 port);
 
 /**
  * Set the default controller mapping used.
@@ -273,9 +309,14 @@ BOOL PADHasSensor(u32 port, PADSensorType sensor);
 
 BOOL PADGetSensorData(u32 port, PADSensorType sensor, f32* data, int nValues);
 
+BOOL PADHasLED(u32 port);
+
 BOOL PADSetRumbleIntensity(u32 port, u16 low, u16 high);
 BOOL PADGetRumbleIntensity(u32 port, u16* low, u16* high);
 BOOL PADSupportsRumbleIntensity(u32 port);
+BOOL PADCanForceDeviceRumble(u32 port);
+BOOL PADGetForceDeviceRumble(u32 port);
+BOOL PADSetForceDeviceRumble(u32 port, BOOL force);
 
 typedef enum PADBatteryState {
   PAD_BATTERYSTATE_ERROR = -1,

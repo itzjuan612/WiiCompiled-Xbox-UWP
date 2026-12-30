@@ -1,8 +1,15 @@
 #include "pipeline_cache.hpp"
 
 #include "clear.hpp"
+#include "frame_packet.hpp"
+#include "resources.hpp"
+#include "hash.hpp"
 #include "../gx/pipeline.hpp"
-#include "../fs_helper.hpp"
+#include "../gx/shader_info.hpp"
+#include "../io.hpp"
+#ifdef AURORA_ENABLE_RMLUI
+#include "../rmlui/pipeline.hpp"
+#endif
 #include "../sqlite_utils.hpp"
 #include "../webgpu/gpu.hpp"
 
@@ -11,10 +18,16 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <mutex>
+#include <optional>
+#include <ranges>
+#include <variant>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <SDL3/SDL_iostream.h>
@@ -23,6 +36,10 @@
 #include <fmt/format.h>
 #include <tracy/Tracy.hpp>
 
+namespace aurora::gx {
+void clear_shader_module_cache();
+}
+
 namespace aurora::gfx {
 static Module Log("aurora::gfx::pipeline_cache");
 
@@ -30,18 +47,11 @@ constexpr int PipelineCacheSchema = 1;
 constexpr const char* InitialPipelineCacheName = "initial_pipeline_cache.db";
 constexpr const char* SdlVfsName = "aurora_pipeline_cache_sdl_vfs";
 
-struct CachedPipeline {
-  wgpu::RenderPipeline pipeline;
-  uint32_t firstFrameUsed = UINT32_MAX;
-  // Frame of the last bind/find/wait that used this pipeline. Informational for diagnostics and
-  // any future reclamation work; the eviction sweep that consumed it was removed after measuring
-  // that releasing pipeline handles returns no memory on the Xbox driver (see pipeline_worker).
-  uint32_t lastUsedFrame = 0;
-};
+using NewPipelineCallback = std::function<CompiledPipeline()>;
 
 struct PendingPipeline {
   PipelineRef hash;
-  uint32_t firstFrameUsed = UINT32_MAX;
+  HashType cacheKey;
   NewPipelineCallback create;
 };
 
@@ -53,6 +63,20 @@ struct PipelineCacheWrite {
   uint32_t firstFrameUsed = UINT32_MAX;
 };
 
+using SavedPipelineConfig = std::variant<gx::PipelineConfig, clear::PipelineConfig
+#ifdef AURORA_ENABLE_RMLUI
+                                         ,
+                                         rmlui::PipelineConfig
+#endif
+                                         >;
+
+struct KnownPipeline {
+  ShaderType type;
+  SavedPipelineConfig config;
+  uint32_t firstFrameUsed;
+  uint32_t persistedFrame = UINT32_MAX;
+};
+
 struct SdlVfsSqliteFile {
   sqlite3_file base;
   SDL_IOStream* io = nullptr;
@@ -60,22 +84,7 @@ struct SdlVfsSqliteFile {
 
 static std::mutex g_pipelineMutex;
 static bool g_hasPipelineThread = false;
-static bool g_pipelineFrameActive = false;
-static std::atomic_bool g_skipUnreadyGxPipelines = false;
-// True while speculative (prewarm) compiles are parked because the device has no spare memory.
-// The prewarm queue never drains on a memory-constrained console, so without this the on-screen
-// "N shaders compiling" status would lie forever; it reports the real state instead.
-static std::atomic_bool g_prewarmParked{false};
 static size_t g_pipelinesPerFrame = 0;
-// Keep first-use compilation bounded. The render command stream remains ordered;
-// it waits for a queued pipeline only when the corresponding draw is consumed.
-constexpr size_t MaxQueuedPipelineBuilds = 256;
-// First-use compilation works best as a short parallel burst. Leave two logical processors for the
-// render and game threads, and cap large hosts to limit driver submissions and memory use.
-constexpr size_t ReservedLogicalProcessors = 2;
-constexpr size_t MaxPipelineWorkers = 22;
-// Cached clear and GX pipelines are prewarmed using the full worker pool.
-constexpr size_t MaxBackgroundPipelineWorkers = MaxPipelineWorkers;
 // For synchronous pipeline fallback (OpenGL)
 #ifdef NDEBUG
 constexpr size_t BuildPipelinesPerFrame = 5;
@@ -83,13 +92,25 @@ constexpr size_t BuildPipelinesPerFrame = 5;
 constexpr size_t BuildPipelinesPerFrame = 1;
 #endif
 static std::vector<std::thread> g_pipelineThreads;
-static bool g_pipelineThreadEnd = false;
-static size_t g_activeBackgroundPipelineWorkers = 0;
-static std::condition_variable g_pipelineCv;
-static absl::flat_hash_map<PipelineRef, CachedPipeline> g_pipelines;
-static std::deque<PendingPipeline> g_priorityPipelines;
-static std::deque<PendingPipeline> g_backgroundPipelines;
+static std::atomic_bool g_pipelineThreadEnd = false;
+static std::condition_variable g_pipelineQueueCv;
+static std::condition_variable g_pipelineReadyCv;
+static absl::flat_hash_map<PipelineRef, CompiledPipeline> g_pipelines;
+static absl::flat_hash_set<PipelineRef> g_requiredPipelines;
+static absl::flat_hash_map<HashType, KnownPipeline> g_knownPipelines;
+static std::optional<uint64_t> g_pipelineLayoutKey;
+static std::deque<PendingPipeline> g_pipelineQueue;
+static std::deque<PendingPipeline> g_backgroundPipelineQueue;
 static absl::flat_hash_set<PipelineRef> g_pendingPipelines;
+static std::atomic_bool g_gpuCachePrunePending = false;
+// True while speculative (prewarm) compiles are parked because the device has no spare memory;
+// the queued pipelines then compile on demand instead.
+static std::atomic_bool g_prewarmParked{false};
+// Compiles currently running (or committed to start), reserved against the memory gate.
+static std::atomic<uint32_t> g_inflightCompiles{0};
+
+// Upper bound for an explicit [video] pipeline_compile_workers value.
+constexpr size_t MaxPipelineWorkers = 22;
 
 static sqlite3* g_pipelineCacheDb = nullptr;
 static sqlite3_stmt* g_pipelineCacheLoadStmt = nullptr;
@@ -99,17 +120,12 @@ static std::thread g_pipelineCacheWriterThread;
 static std::condition_variable g_pipelineCacheWriterCv;
 static std::mutex g_pipelineCacheWriterMutex;
 static std::deque<PipelineCacheWrite> g_pipelineCacheWriteQueue;
-static absl::flat_hash_set<PipelineRef> g_pipelineCachePendingWrites;
 static bool g_pipelineCacheWriterStop = false;
 static int g_sdlVfsRegisterResult = SQLITE_ERROR;
 
-static SdlVfsSqliteFile* sdl_vfs_file(sqlite3_file* file) {
-  return reinterpret_cast<SdlVfsSqliteFile*>(file);
-}
+static SdlVfsSqliteFile* sdl_vfs_file(sqlite3_file* file) { return reinterpret_cast<SdlVfsSqliteFile*>(file); }
 
-static sqlite3_vfs* default_vfs(sqlite3_vfs* vfs) {
-  return static_cast<sqlite3_vfs*>(vfs->pAppData);
-}
+static sqlite3_vfs* default_vfs(sqlite3_vfs* vfs) { return static_cast<sqlite3_vfs*>(vfs->pAppData); }
 
 static int sdl_vfs_close(sqlite3_file* file) {
   auto* vfsFile = sdl_vfs_file(file);
@@ -335,20 +351,30 @@ static bool register_sdl_vfs() {
 }
 
 #if defined(__cpp_lib_atomic_ref)
-static std::atomic_ref queuedPipelines{g_stats.queuedPipelines};
-static std::atomic_ref createdPipelines{g_stats.createdPipelines};
+static std::atomic_ref queuedPipelines{detail::resources().stats.queuedPipelines};
+static std::atomic_ref createdPipelines{detail::resources().stats.createdPipelines};
 #else
 struct AtomicStatRef {
   uint32_t& ref;
-  void operator++() { __atomic_fetch_add(&ref, 1, __ATOMIC_RELAXED); }
-  void operator--() { __atomic_fetch_sub(&ref, 1, __ATOMIC_RELAXED); }
-  void operator++(int) { __atomic_fetch_add(&ref, 1, __ATOMIC_RELAXED); }
-  void operator--(int) { __atomic_fetch_sub(&ref, 1, __ATOMIC_RELAXED); }
-  void operator=(uint32_t val) { __atomic_store_n(&ref, val, __ATOMIC_RELAXED); }
-  uint32_t load() const { return __atomic_load_n(&ref, __ATOMIC_RELAXED); }
+
+  uint32_t operator++() { return __atomic_add_fetch(&ref, 1, __ATOMIC_RELAXED); }
+
+  uint32_t operator--() { return __atomic_sub_fetch(&ref, 1, __ATOMIC_RELAXED); }
+
+  uint32_t operator++(int) { return __atomic_fetch_add(&ref, 1, __ATOMIC_RELAXED); }
+
+  uint32_t operator--(int) { return __atomic_fetch_sub(&ref, 1, __ATOMIC_RELAXED); }
+
+  uint32_t operator+=(uint32_t val) { return __atomic_add_fetch(&ref, val, __ATOMIC_RELAXED); }
+
+  uint32_t operator=(uint32_t val) {
+    __atomic_store_n(&ref, val, __ATOMIC_RELAXED);
+    return val;
+  }
 };
-static AtomicStatRef queuedPipelines{g_stats.queuedPipelines};
-static AtomicStatRef createdPipelines{g_stats.createdPipelines};
+
+static AtomicStatRef queuedPipelines{detail::resources().stats.queuedPipelines};
+static AtomicStatRef createdPipelines{detail::resources().stats.createdPipelines};
 #endif
 
 template <typename PipelineConfig>
@@ -374,9 +400,6 @@ static void enqueue_pipeline_cache_write(PipelineCacheWrite write) {
 
   {
     std::lock_guard lock{g_pipelineCacheWriterMutex};
-    if (!g_pipelineCachePendingWrites.insert(write.hash).second) {
-      return;
-    }
     g_pipelineCacheWriteQueue.emplace_back(std::move(write));
   }
   g_pipelineCacheWriterCv.notify_one();
@@ -387,180 +410,217 @@ static auto find_pending_pipeline(Queue& queue, PipelineRef hash) {
   return std::find_if(queue.begin(), queue.end(), [=](const PendingPipeline& pending) { return pending.hash == hash; });
 }
 
-static PendingPipeline* touch_pending_pipeline(PipelineRef hash, bool prioritize) {
-  auto priorityIt = find_pending_pipeline(g_priorityPipelines, hash);
-  if (priorityIt != g_priorityPipelines.end()) {
-    return &*priorityIt;
+enum class PipelinePriority {
+  Background, // cache warmup
+  Normal,     // async skip draw
+  Blocking,   // wait for compilation before encoding the draw
+};
+
+static void promote_pending_pipeline(PipelineRef hash, PipelinePriority priority) {
+  if (priority == PipelinePriority::Background) {
+    return;
   }
 
-  auto backgroundIt = find_pending_pipeline(g_backgroundPipelines, hash);
-  if (backgroundIt == g_backgroundPipelines.end()) {
-    return nullptr;
+  auto backgroundIt = find_pending_pipeline(g_backgroundPipelineQueue, hash);
+  if (backgroundIt == g_backgroundPipelineQueue.end()) {
+    return;
   }
-
-  if (!prioritize) {
-    return &*backgroundIt;
+  if (priority == PipelinePriority::Blocking) {
+    g_pipelineQueue.emplace_front(std::move(*backgroundIt));
+  } else {
+    g_pipelineQueue.emplace_back(std::move(*backgroundIt));
   }
-
-  g_priorityPipelines.emplace_back(std::move(*backgroundIt));
-  g_backgroundPipelines.erase(backgroundIt);
-  return &g_priorityPipelines.back();
+  g_backgroundPipelineQueue.erase(backgroundIt);
 }
 
-// A persistent resolve is the last chance to complete its producing draw, so promote its queued
-// build ahead of first-use work. One already taken by a worker is compiling and has no entry.
-static bool promote_pending_pipeline_for_wait(PipelineRef hash) {
-  auto priorityIt = find_pending_pipeline(g_priorityPipelines, hash);
-  if (priorityIt != g_priorityPipelines.end()) {
-    if (priorityIt != g_priorityPipelines.begin()) {
-      PendingPipeline pending = std::move(*priorityIt);
-      g_priorityPipelines.erase(priorityIt);
-      g_priorityPipelines.emplace_front(std::move(pending));
-    }
-    return true;
+static std::optional<PendingPipeline> take_pending_pipeline(PipelineRef hash) {
+  auto priorityIt = find_pending_pipeline(g_pipelineQueue, hash);
+  if (priorityIt != g_pipelineQueue.end()) {
+    PendingPipeline pending = std::move(*priorityIt);
+    g_pipelineQueue.erase(priorityIt);
+    g_pendingPipelines.erase(hash);
+    return pending;
   }
 
-  auto backgroundIt = find_pending_pipeline(g_backgroundPipelines, hash);
-  if (backgroundIt == g_backgroundPipelines.end()) {
-    return false;
+  auto backgroundIt = find_pending_pipeline(g_backgroundPipelineQueue, hash);
+  if (backgroundIt != g_backgroundPipelineQueue.end()) {
+    PendingPipeline pending = std::move(*backgroundIt);
+    g_backgroundPipelineQueue.erase(backgroundIt);
+    g_pendingPipelines.erase(hash);
+    return pending;
   }
-  PendingPipeline pending = std::move(*backgroundIt);
-  g_backgroundPipelines.erase(backgroundIt);
-  g_priorityPipelines.emplace_front(std::move(pending));
-  return true;
+
+  return std::nullopt;
 }
 
-template <typename Queue>
-static bool remove_pending_pipeline(Queue& queue, PipelineRef hash) {
-  const auto it = find_pending_pipeline(queue, hash);
-  if (it == queue.end()) {
-    return false;
+static void notify_pipeline_ready(bool queued, uint32_t pipelineCount) {
+  createdPipelines += pipelineCount;
+  if (queued && --queuedPipelines == 0 && g_gpuCachePrunePending.exchange(false, std::memory_order_acq_rel)) {
+    // Prune GPU cache entries after fully loading the pipeline cache.
+    webgpu::cache_prune();
   }
-  queue.erase(it);
-  return true;
+  g_pipelineReadyCv.notify_all();
 }
 
-template <typename PipelineConfig>
-static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& config, NewPipelineCallback&& cb,
-                                      bool persist, std::optional<uint32_t> firstFrameUsedOverride) {
+template <typename Config>
+static void remember_pipeline_config(ShaderType type, const Config& config, uint32_t firstFrameUsed, bool persisted) {
+  const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
+  std::lock_guard lock{g_pipelineMutex};
+  auto [it, inserted] = g_knownPipelines.try_emplace(cacheKey, KnownPipeline{type, config, firstFrameUsed});
+  auto& known = it->second;
+  known.firstFrameUsed = std::min(known.firstFrameUsed, firstFrameUsed);
+  if (persisted) {
+    known.persistedFrame = std::min(known.persistedFrame, firstFrameUsed);
+  }
+}
+
+// Only configs that compiled are persisted, so a bad config can't fail every later startup.
+static void persist_known_pipeline_locked(HashType cacheKey) {
+  const auto it = g_knownPipelines.find(cacheKey);
+  if (it == g_knownPipelines.end()) {
+    return;
+  }
+  auto& known = it->second;
+  if (known.firstFrameUsed >= known.persistedFrame) {
+    return;
+  }
+  known.persistedFrame = known.firstFrameUsed;
+  std::visit(
+      [&](const auto& config) {
+        enqueue_pipeline_cache_write(make_pipeline_cache_write(known.type, cacheKey, config, known.firstFrameUsed));
+      },
+      known.config);
+}
+
+static void store_pipeline_locked(PipelineRef hash, HashType cacheKey, CompiledPipeline&& pipeline) {
+  // A failed compile returns a null main pipeline; never cache that, so a later draw retries it.
+  if (!static_cast<bool>(pipeline.main)) {
+    return;
+  }
+  g_pipelines.try_emplace(hash, std::move(pipeline));
+  persist_known_pipeline_locked(cacheKey);
+}
+
+static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, HashType cacheKey, NewPipelineCallback&& cb,
+                                      PipelinePriority priority = PipelinePriority::Normal) {
   ZoneScoped;
 
-  const PipelineRef hash = xxh3_hash(config, static_cast<HashType>(type));
-  const uint32_t firstFrameUsed = firstFrameUsedOverride.value_or(current_frame());
-  const uint32_t nowFrame = current_frame();  // separate from firstFrameUsed: a cache preload
-                                              // passes a stored (old) first-frame value in
-  const bool cachePreload = firstFrameUsedOverride.has_value();
+  const bool blocking = priority == PipelinePriority::Blocking;
   bool notifyWorker = false;
-  bool syncCreate = false;
-  bool removedPending = false;
-  bool notifyWaiters = false;
-  std::optional<PipelineCacheWrite> cacheWrite;
+  bool createdPipeline = false;
+  uint32_t pipelineCount = 0;
+  bool queued = false;
   {
     std::scoped_lock guard{g_pipelineMutex};
-    const bool deferGxPipeline = g_hasPipelineThread && g_pipelineFrameActive && type == ShaderType::GX;
-    const bool skipUnreadyGxPipeline = deferGxPipeline && g_skipUnreadyGxPipelines.load(std::memory_order_relaxed);
-    auto pipelineIt = g_pipelines.find(hash);
-    if (pipelineIt != g_pipelines.end()) {
-      pipelineIt->second.lastUsedFrame = nowFrame;
-      if (persist && firstFrameUsed < pipelineIt->second.firstFrameUsed) {
-        pipelineIt->second.firstFrameUsed = firstFrameUsed;
-        cacheWrite = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
+    if (const auto it = g_pipelines.find(runtimeKey); it != g_pipelines.end()) {
+      if (it->second.main) {
+        persist_known_pipeline_locked(cacheKey);
       }
-    } else if (g_pendingPipelines.contains(hash)) {
-      auto* pending = touch_pending_pipeline(hash, g_pipelineFrameActive);
-      if (pending != nullptr && firstFrameUsed < pending->firstFrameUsed) {
-        pending->firstFrameUsed = firstFrameUsed;
-        if (persist) {
-          cacheWrite = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
-        }
-      }
-      if (g_pipelineFrameActive && !deferGxPipeline) {
-        syncCreate = true;
-      }
-    } else {
-      if (g_pipelineFrameActive && !deferGxPipeline) {
-        syncCreate = true;
-      } else {
-        if (!cachePreload && deferGxPipeline && g_pendingPipelines.size() >= MaxQueuedPipelineBuilds &&
-            !g_backgroundPipelines.empty()) {
-          g_pendingPipelines.erase(g_backgroundPipelines.back().hash);
-          g_backgroundPipelines.pop_back();
-          --queuedPipelines;
-        }
+      return runtimeKey;
+    }
 
-        // Keep the pipeline queued past the cap rather than compiling synchronously: the recorded draw
-        // references this hash forever, and dropping it baked one-shot EFB copies incomplete.
-        if (!cachePreload && g_pendingPipelines.size() >= MaxQueuedPipelineBuilds && !skipUnreadyGxPipeline) {
-          syncCreate = true;
-        } else {
-          auto& targetQueue = deferGxPipeline ? g_priorityPipelines : g_backgroundPipelines;
-          targetQueue.emplace_back(PendingPipeline{
-              .hash = hash,
-              .firstFrameUsed = firstFrameUsed,
-              .create = std::move(cb),
-          });
-          g_pendingPipelines.insert(hash);
-          ++queuedPipelines;
-          if (persist) {
-            cacheWrite = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
+    if (blocking) {
+      g_requiredPipelines.insert(runtimeKey);
+    }
+
+    if (g_pendingPipelines.contains(runtimeKey)) {
+      if (blocking && !g_hasPipelineThread) {
+        auto pending = take_pending_pipeline(runtimeKey);
+        if (pending) {
+          try {
+            auto result = pending->create();
+            pipelineCount = result.pipeline_count();
+            store_pipeline_locked(runtimeKey, cacheKey, std::move(result));
+          } catch (const std::exception& e) {
+            Log.warn("Synchronous pipeline compilation threw (skipping): {}", e.what());
+            pipelineCount = 0;
+          } catch (...) {
+            Log.warn("Synchronous pipeline compilation threw an unknown exception (skipping)");
+            pipelineCount = 0;
           }
-          notifyWorker = true;
+          g_pipelinesPerFrame += std::max(1u, pipelineCount);
+          createdPipeline = true;
+          queued = true;
         }
+      } else {
+        promote_pending_pipeline(runtimeKey, priority);
+        notifyWorker = priority != PipelinePriority::Background;
       }
+    } else if (!g_hasPipelineThread && (blocking || g_pipelinesPerFrame < BuildPipelinesPerFrame)) {
+      try {
+        auto result = cb();
+        pipelineCount = result.pipeline_count();
+        store_pipeline_locked(runtimeKey, cacheKey, std::move(result));
+      } catch (const std::exception& e) {
+        Log.warn("Synchronous pipeline compilation threw (skipping): {}", e.what());
+        pipelineCount = 0;
+      } catch (...) {
+        Log.warn("Synchronous pipeline compilation threw an unknown exception (skipping)");
+        pipelineCount = 0;
+      }
+      g_pipelinesPerFrame += std::max(1u, pipelineCount);
+      createdPipeline = true;
+    } else {
+      PendingPipeline pending{
+          .hash = runtimeKey,
+          .cacheKey = cacheKey,
+          .create = std::move(cb),
+      };
+      switch (priority) {
+      case PipelinePriority::Background:
+        g_backgroundPipelineQueue.emplace_back(std::move(pending));
+        break;
+      case PipelinePriority::Normal:
+        g_pipelineQueue.emplace_back(std::move(pending));
+        break;
+      case PipelinePriority::Blocking:
+        g_pipelineQueue.emplace_back(std::move(pending));
+        break;
+      }
+      g_pendingPipelines.insert(runtimeKey);
+      ++queuedPipelines;
+      notifyWorker = true;
     }
   }
 
-  if (syncCreate) {
-    try {
-      const auto pipeline = cb();
-      {
-        std::scoped_lock guard{g_pipelineMutex};
-        removedPending = remove_pending_pipeline(g_priorityPipelines, hash);
-        removedPending = remove_pending_pipeline(g_backgroundPipelines, hash) || removedPending;
-        if (removedPending) {
-          g_pendingPipelines.erase(hash);
-        }
-        auto [it, inserted] = g_pipelines.try_emplace(hash, CachedPipeline{
-                                                                .pipeline = pipeline,
-                                                                .firstFrameUsed = firstFrameUsed,
-                                                                .lastUsedFrame = nowFrame,
-                                                            });
-        if (!inserted && persist && firstFrameUsed < it->second.firstFrameUsed) {
-          it->second.firstFrameUsed = firstFrameUsed;
-        }
-        if (inserted) {
-          ++createdPipelines;
-        }
-        if (persist) {
-          cacheWrite = make_pipeline_cache_write(type, hash, config, firstFrameUsed);
-        }
-        notifyWaiters = true;
-      }
-    } catch (const std::exception& e) {
-      // Dawn threw (memory ceiling). Leave the pipeline unbuilt; the draw skips and any pending
-      // entry still queued will be compiled (guarded) by a worker later. Never abort the caller.
-      Log.warn("Synchronous pipeline compilation threw (skipping): {}", e.what());
-    } catch (...) {
-      Log.warn("Synchronous pipeline compilation threw an unknown exception (skipping)");
-    }
-  }
-
-  if (cacheWrite) {
-    enqueue_pipeline_cache_write(std::move(*cacheWrite));
+  if (createdPipeline) {
+    notify_pipeline_ready(queued, pipelineCount);
   }
 
   if (notifyWorker) {
-    g_pipelineCv.notify_one();
-  }
-  if (notifyWaiters) {
-    g_pipelineCv.notify_all();
-  }
-  if (removedPending) {
-    --queuedPipelines;
+    g_pipelineQueueCv.notify_one();
   }
 
-  return hash;
+  // Queue the whole recorded pass before waiting. Encoding still waits for
+  // required pipelines, so compilation can overlap without dropping draws.
+  return runtimeKey;
 }
+
+static PipelineRef resolve_pipeline(ShaderType type, const gx::PipelineConfig& config, const RenderTargetLayout& layout,
+                                    PipelinePriority priority) {
+  const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
+  const auto runtimeKey = xxh3_hash(layout.key, cacheKey);
+  return find_pipeline_impl(
+      runtimeKey, cacheKey, [config, layout] { return create_pipeline(config, layout); }, priority);
+}
+
+static PipelineRef resolve_pipeline(ShaderType type, const clear::PipelineConfig& config,
+                                    const RenderTargetLayout& layout, PipelinePriority priority) {
+  const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
+  const auto runtimeKey = xxh3_hash(layout.key, cacheKey);
+  return find_pipeline_impl(
+      runtimeKey, cacheKey, [config, layout] { return CompiledPipeline{.main = create_pipeline(config, layout)}; },
+      priority);
+}
+
+#ifdef AURORA_ENABLE_RMLUI
+static PipelineRef resolve_pipeline(ShaderType type, const rmlui::PipelineConfig& config, const RenderTargetLayout&,
+                                    PipelinePriority priority) {
+  const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
+  return find_pipeline_impl(
+      cacheKey, cacheKey, [config] { return CompiledPipeline{.main = rmlui::create_pipeline(config)}; }, priority);
+}
+#endif
 
 static void pipeline_cache_abort() {
   g_pipelineCacheBroken = true;
@@ -600,8 +660,7 @@ static sqlite3* open_pipeline_cache_seed_db(const std::string& path) {
   }
 
   sqlite3* seedDb = nullptr;
-  const auto ret =
-      sqlite3_open_v2(path.c_str(), &seedDb, SQLITE_OPEN_READONLY | SQLITE_OPEN_PRIVATECACHE, SdlVfsName);
+  const auto ret = sqlite3_open_v2(path.c_str(), &seedDb, SQLITE_OPEN_READONLY | SQLITE_OPEN_PRIVATECACHE, SdlVfsName);
   if (ret != SQLITE_OK) {
     if (seedDb != nullptr) {
       sqlite3_close(seedDb);
@@ -723,8 +782,7 @@ static void seed_pipeline_cache() {
   }
 
   if (!readFailed) {
-    Log.info("Seeded pipeline cache from '{}' ({} rows merged, {} rows skipped)", seedPath, mergedRows,
-             skippedRows);
+    Log.info("Seeded pipeline cache from '{}' ({} rows merged, {} rows skipped)", seedPath, mergedRows, skippedRows);
   }
 }
 
@@ -736,7 +794,7 @@ static bool prepare_pipeline_cache_db() {
     return true;
   }
 
-  const auto path = fs_path_to_string(fs_path_from_string(g_config.pipelineCachePath) / "pipeline_cache.db");
+  const auto path = io::fs_path_to_string(io::fs_path_from_string(g_config.cachePath) / "pipeline_cache.db");
   auto ret = sqlite3_open(path.c_str(), &g_pipelineCacheDb);
   if (ret != SQLITE_OK) {
     Log.error("Failed to open pipeline cache database: {}", sqlite3_errmsg(g_pipelineCacheDb));
@@ -811,7 +869,7 @@ INSERT INTO aurora_schema VALUES ({});)",
   }
 
   ret = sqlite3_prepare_v3(g_pipelineCacheDb,
-                           "SELECT hash, config, first_frame_used FROM pipeline_cache "
+                           "SELECT config, first_frame_used FROM pipeline_cache "
                            "WHERE type = ? AND config_version = ? "
                            "ORDER BY first_frame_used ASC, rowid ASC",
                            -1, SQLITE_PREPARE_PERSISTENT, &g_pipelineCacheLoadStmt, nullptr);
@@ -865,7 +923,18 @@ static void prune_old_pipeline_cache_versions() {
   if (ret != SQLITE_OK) {
     Log.error("Failed to prune GX pipeline cache rows: {}", sqlite3_errmsg(g_pipelineCacheDb));
     pipeline_cache_abort();
+    return;
   }
+
+#ifdef AURORA_ENABLE_RMLUI
+  const auto rmlDelete = fmt::format("DELETE FROM pipeline_cache WHERE type = {} AND config_version < {}",
+                                     underlying(ShaderType::Rml), rmlui::RmlPipelineConfigVersion);
+  ret = sqlite::exec(g_pipelineCacheDb, rmlDelete.c_str());
+  if (ret != SQLITE_OK) {
+    Log.error("Failed to prune RmlUi pipeline cache rows: {}", sqlite3_errmsg(g_pipelineCacheDb));
+    pipeline_cache_abort();
+  }
+#endif
 }
 
 static bool write_pipeline_cache_record(const PipelineCacheWrite& write) {
@@ -932,7 +1001,6 @@ static void pipeline_cache_writer() {
         return;
       }
       batch.swap(g_pipelineCacheWriteQueue);
-      g_pipelineCachePendingWrites.clear();
     }
 
     bool writeFailed = false;
@@ -962,265 +1030,183 @@ static void pipeline_cache_writer() {
   }
 }
 
-// Boot prewarm telemetry: how long the cached-recipe rebuild takes and how well the
-// Dawn blob cache served it. Logged once, when the launch queue first drains.
-static std::atomic_bool g_prewarmActive{false};
-static std::chrono::steady_clock::time_point g_prewarmStart{};
-static uint32_t g_prewarmCount = 0;
+// A pipeline compile asks DXC for a transient allocation plus the PSO itself; when that exhausts
+// the app memory budget the whole device is removed and the process aborts. On a memory-tight
+// device (the Series S runs a Retro WFC race near its ceiling) the gate keeps a margin for every
+// compile that may be running at once. available_physical_memory() reports the app's remaining
+// budget on Xbox UWP and ordinary free RAM on Windows desktop.
+constexpr uint64_t kCompileHeadroomBytes = 512ull << 20;  // conservative per-compile transient
+// Speculative (prewarm) compiles stop long before the heap gets tight: releasing pipeline handles
+// does not return memory on the Xbox driver, so the only lever is not to over-commit. Demand
+// compiles keep a smaller reserve of their own: below it a needed compile is deferred and its
+// draw retried next frame, which still beats a DXC transient OOM.
+constexpr uint64_t kPrewarmMinFreeBytes = 900ull << 20;  // Xbox default; video.prewarm_min_free_mb overrides
+constexpr uint64_t kDemandMinFreeBytes = 256ull << 20;
 
-static void note_pipeline_queue_drained() {
-  if (!g_prewarmActive.exchange(false, std::memory_order_acq_rel)) {
-    return;
+// Free-memory floor (bytes) below which background prewarm stops; 0 disables the background gate.
+// Devices that do not share CPU/GPU memory only gate prewarm when the user configured a floor.
+static uint64_t prewarm_min_free_bytes() {
+  if (g_config.prewarmMinFreeMb > 0) {
+    return static_cast<uint64_t>(g_config.prewarmMinFreeMb) << 20;
   }
-  // Persist the monolithic Vulkan pipeline cache once after boot prewarm only; doing it on
-  // every drained burst stalls the device lock mid-race. Later first-use compiles are
-  // covered by the shutdown serialize.
-  webgpu::serialize_pipeline_caches();
-  const auto elapsed =
-      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_prewarmStart);
-  const auto stats = webgpu::blob_cache_stats();
-  Log.info("Pipeline prewarm finished: {} pipelines in {:.1f} s (Dawn blob cache: {}/{} hits, {} stores, {:.1f} MiB "
-           "loaded)",
-           g_prewarmCount, elapsed.count() / 1000.0, stats.hits, stats.lookups, stats.stores,
-           static_cast<double>(stats.hitBytes) / (1024.0 * 1024.0));
+  return webgpu::is_xbox_d3d12_driver() ? kPrewarmMinFreeBytes : 0;
 }
-
-static void compile_pending_pipeline(PendingPipeline pending) {
-  // pending.create() -> gx::create_pipeline -> build_shader can throw: Dawn raises a C++ exception
-  // when a compile hits the Series S memory ceiling during a busy Retro WFC race. That used to
-  // propagate out of the worker thread, terminate, and abort the whole process. Catch it here so a
-  // failed compile simply leaves the pipeline unbuilt: the referencing draw finds it missing next
-  // time and skips (deferred pipelines wait via skip_unready), so the scene degrades instead of
-  // crashing, and a later frame re-queues the compile once memory frees up.
-  auto create = std::move(pending.create);
-  const auto hash = pending.hash;
-  const uint32_t firstFrameUsed = pending.firstFrameUsed;
-  try {
-    auto result = create();
-    {
-      std::lock_guard lock{g_pipelineMutex};
-    const auto [_, inserted] = g_pipelines.try_emplace(hash, CachedPipeline{
-        .pipeline = std::move(result),
-        .firstFrameUsed = firstFrameUsed,
-        .lastUsedFrame = current_frame(),  // a pipeline is compiled because a draw needs it now
-    });
-      g_pendingPipelines.erase(hash);
-      if (inserted) {
-        ++createdPipelines;
-      }
-    }
-  } catch (const std::exception& e) {
-    Log.warn("Pipeline compilation threw (skipping this pipeline): {}", e.what());
-    std::lock_guard lock{g_pipelineMutex};
-    g_pendingPipelines.erase(hash);
-  } catch (...) {
-    Log.warn("Pipeline compilation threw an unknown exception (skipping this pipeline)");
-    std::lock_guard lock{g_pipelineMutex};
-    g_pendingPipelines.erase(hash);
-  }
-  g_pipelineCv.notify_all();
-  --queuedPipelines;
-  if (queuedPipelines.load() == 0) {
-    note_pipeline_queue_drained();
-  }
-}
-
-// Compiles currently running (or committed to start). A single free-memory check lets N workers all
-// see the same headroom and start together, collectively oversubscribing it - so the gate must
-// reserve for every in-flight compile, not just the one being asked about.
-static std::atomic<uint32_t> g_inflightCompiles{0};
 
 static bool pipeline_compile_memory_ok() {
-  // A pipeline compile asks DXC for a transient allocation plus the PSO itself; if that is the
-  // allocation that exhausts the app memory budget the whole device is removed and the process
-  // aborts. Keep a margin for every compile that may be running at once so a memory-tight scene
-  // (the Series S runs a Retro WFC race near its ceiling) never has the compiles tip it over. The
-  // margin is per-compile and sized from the measured DXC transient (an OOM still happened at ~468
-  // MB free with a 200 MB reserve, so the real peak is several hundred MB). The budget reads as
-  // unlimited on PC, so this gates Xbox in practice and only defers compiles until the working
-  // set shrinks; a deferred pipeline just skips its draw for now (skip_unready) instead of crashing.
-  constexpr uint64_t kCompileHeadroomBytes = 512ull << 20;  // conservative per-compile transient
   const uint64_t need =
       kCompileHeadroomBytes * (static_cast<uint64_t>(g_inflightCompiles.load(std::memory_order_relaxed)) + 1);
   return webgpu::available_physical_memory() >= need;
 }
 
-// Speculative (prewarm) compiles stop long before the heap gets tight: measurement on the Series
-// S showed that releasing pipeline handles does NOT return memory (free stayed pinned at ~510 MB
-// through 20 sweeps x 128 evictions - the driver keeps the pages committed), so eviction is
-// useless and the only working lever is to not over-commit in the first place. Demand (priority)
-// compiles keep a small reserve of their own: below it a needed compile is skipped and its draw
-// re-tries next frame, which still beats a DXC transient OOM.
-constexpr uint64_t kPrewarmMinFreeBytes = 900ull << 20;  // default; video.prewarm_min_free_mb overrides
-constexpr uint64_t kDemandMinFreeBytes = 256ull << 20;
-
-static void pipeline_worker() {
-#ifdef TRACY_ENABLE
-  tracy::SetThreadName("Pipeline compilation thread");
-#endif
-
-  while (true) {
-    PendingPipeline pending;
-    bool background = false;
-    {
-      std::unique_lock lock{g_pipelineMutex};
-      g_pipelineCv.wait(lock, [] {
-        return !g_priorityPipelines.empty() ||
-               (!g_backgroundPipelines.empty() &&
-                g_activeBackgroundPipelineWorkers < MaxBackgroundPipelineWorkers) ||
-               g_pipelineThreadEnd;
-      });
-      if (g_pipelineThreadEnd) {
-        return;
-      }
-      background = g_priorityPipelines.empty();
-      auto& source = background ? g_backgroundPipelines : g_priorityPipelines;
-      pending = std::move(source.front());
-      source.pop_front();
-      if (background) {
-        ++g_activeBackgroundPipelineWorkers;
-      }
-    }
-    const uint64_t prewarmMinFreeBytes =
-        g_config.prewarmMinFreeMb > 0
-            ? static_cast<uint64_t>(g_config.prewarmMinFreeMb) << 20
-            : kPrewarmMinFreeBytes;
-    const bool deferForMemory =
-        webgpu::available_physical_memory() <
-        (background ? prewarmMinFreeBytes : kDemandMinFreeBytes);
-    if (deferForMemory) {
-      // No headroom for this compile right now: return the request to the front of its queue and
-      // back off. Prewarm deferral is the normal steady state on a memory-constrained device (the
-      // resident set self-throttles to what the device can afford); demand deferral only happens
-      // near the ceiling and retries automatically next frame.
-      if (background) {
-        g_prewarmParked.store(true, std::memory_order_relaxed);
-        static bool s_parkLogged = false;
-        if (!s_parkLogged) {
-          s_parkLogged = true;
-          Log.warn("Pipeline prewarm parked at {} queued ({} MB free): the remaining pipelines "
-                   "compile on demand as scenes need them",
-                   g_backgroundPipelines.size() + g_priorityPipelines.size(),
-                   webgpu::available_physical_memory() >> 20);
-        }
-      }
-      std::unique_lock lock{g_pipelineMutex};
-      (background ? g_backgroundPipelines : g_priorityPipelines).push_front(std::move(pending));
-      if (background) {
-        --g_activeBackgroundPipelineWorkers;
-        g_pipelineCv.notify_all();
-      }
-      g_pipelineCv.wait_for(lock, std::chrono::milliseconds(250), [] { return g_pipelineThreadEnd; });
-      continue;
-    }
-    g_inflightCompiles.fetch_add(1, std::memory_order_relaxed);
-    // A compile is actually running again (memory recovered after a park, or a demand draw needs
-    // its pipeline): clear the parked flag so the overlay reports "compiling", not "deferred".
-    g_prewarmParked.store(false, std::memory_order_relaxed);
-    compile_pending_pipeline(std::move(pending));
-    g_inflightCompiles.fetch_sub(1, std::memory_order_relaxed);
-    if (background) {
-      {
-        std::lock_guard lock{g_pipelineMutex};
-        --g_activeBackgroundPipelineWorkers;
-      }
-      g_pipelineCv.notify_all();
-    }
-  }
-}
-
-static void build_synchronous_pipelines_for_frame() {
-  while (g_pipelinesPerFrame < BuildPipelinesPerFrame) {
-    if (!pipeline_compile_memory_ok()) {
-      return;  // defer to a worker once the working set has room; the draw skips meanwhile
-    }
-    PendingPipeline pending;
-    {
-      std::lock_guard lock{g_pipelineMutex};
-      if (g_priorityPipelines.empty() && g_backgroundPipelines.empty()) {
-        return;
-      }
-      auto& source = !g_priorityPipelines.empty() ? g_priorityPipelines : g_backgroundPipelines;
-      pending = std::move(source.front());
-      source.pop_front();
-    }
-    g_inflightCompiles.fetch_add(1, std::memory_order_relaxed);
-    compile_pending_pipeline(std::move(pending));
-    g_inflightCompiles.fetch_sub(1, std::memory_order_relaxed);
-    ++g_pipelinesPerFrame;
-  }
-}
-
 static size_t pipeline_worker_count() {
-  const size_t logicalProcessors = std::thread::hardware_concurrency();
-  if (logicalProcessors == 0) {
-    return 1;
-  }
-  const size_t availableWorkers =
-      logicalProcessors > ReservedLogicalProcessors ? logicalProcessors - ReservedLogicalProcessors : 1;
-  // An explicit [video] pipeline_compile_workers is honored (so a PC can be re-tuned without a
-  // build), except on Xbox: the console shares its memory between the CPU and GPU and every DXC
-  // compile is a large in-process transient. Four concurrent compiles exhaust the heap during the
-  // memory-heavy Retro WFC race / Mii-reveal / course-select screens - DXC returns E_OUTOFMEMORY,
-  // which Dawn treats as a fatal device removal -> abort, with the frame rate collapsing to ~18-33
-  // fps just before. So Xbox is hard-capped at a single worker even if the config asks for more.
-  const bool xbox = webgpu::is_xbox_d3d12_driver();
-  if (xbox) {
+  // On Xbox the console shares its memory between the CPU and GPU and every DXC compile is a large
+  // in-process transient; several concurrent compiles can exhaust the heap, which Dawn treats as a
+  // fatal device removal. Xbox is hard-capped at a single worker even if the config asks for more.
+  if (webgpu::is_xbox_d3d12_driver()) {
     if (g_config.pipelineCompileWorkers > 1) {
       Log.warn("[video] pipeline_compile_workers={} is unsafe on Xbox (CPU/GPU shared memory); using 1",
                g_config.pipelineCompileWorkers);
     }
     return 1;
   }
-  const size_t requested =
-      g_config.pipelineCompileWorkers > 0 ? g_config.pipelineCompileWorkers : availableWorkers;
-  return std::clamp<size_t>(requested, size_t{1}, MaxPipelineWorkers);
+  if (g_config.pipelineCompileWorkers > 0) {
+    return std::clamp<size_t>(g_config.pipelineCompileWorkers, size_t{1}, MaxPipelineWorkers);
+  }
+  return std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
 }
 
-template <typename PipelineConfig, typename CreateFn>
-static void load_pipeline_cache_entries(ShaderType type, uint32_t configVersion, CreateFn&& create) {
+static void pipeline_worker() {
+#ifdef TRACY_ENABLE
+  tracy::SetThreadName("Pipeline compilation thread");
+#endif
+
+  while (g_hasPipelineThread || g_pipelinesPerFrame < BuildPipelinesPerFrame) {
+    PendingPipeline pending;
+    bool background = false;
+    {
+      std::unique_lock lock{g_pipelineMutex};
+      if (g_hasPipelineThread) {
+        // Another worker may have consumed the remaining jobs since our last iteration.
+        g_pipelineQueueCv.wait(lock, [] {
+          return !g_pipelineQueue.empty() || !g_backgroundPipelineQueue.empty() ||
+                 g_pipelineThreadEnd.load(std::memory_order_relaxed);
+        });
+      } else {
+        if (!pipeline_compile_memory_ok()) {
+          return;  // defer to a later frame while memory is tight; the draw skips meanwhile
+        }
+        if (g_pipelineQueue.empty() && g_backgroundPipelineQueue.empty()) {
+          return;
+        }
+      }
+      if (g_pipelineThreadEnd.load(std::memory_order_relaxed)) {
+        break;
+      }
+      if (!g_pipelineQueue.empty()) {
+        pending = std::move(g_pipelineQueue.front());
+        g_pipelineQueue.pop_front();
+      } else {
+        pending = std::move(g_backgroundPipelineQueue.front());
+        g_backgroundPipelineQueue.pop_front();
+        background = true;
+      }
+    }
+    if (g_hasPipelineThread) {
+      const uint64_t minFree = background ? prewarm_min_free_bytes() : kDemandMinFreeBytes;
+      if (minFree > 0 && webgpu::available_physical_memory() < minFree) {
+        // No headroom for this compile right now: return the request to the front of its queue
+        // and back off. Prewarm deferral is the normal steady state on a memory-constrained device;
+        // demand deferral only happens near the ceiling and retries automatically.
+        std::unique_lock lock{g_pipelineMutex};
+        if (background) {
+          g_backgroundPipelineQueue.push_front(std::move(pending));
+          g_prewarmParked.store(true, std::memory_order_relaxed);
+          static std::atomic_bool s_parkLogged{false};
+          if (!s_parkLogged.exchange(true, std::memory_order_relaxed)) {
+            Log.warn("Pipeline prewarm parked at {} queued ({} MB free): the remaining pipelines "
+                     "compile on demand as scenes need them",
+                     g_backgroundPipelineQueue.size() + g_pipelineQueue.size(),
+                     webgpu::available_physical_memory() >> 20);
+          }
+          // Wake early when a demand pipeline is queued.
+          g_pipelineQueueCv.wait_for(lock, std::chrono::milliseconds(250), [] {
+            return g_pipelineThreadEnd.load(std::memory_order_relaxed) || !g_pipelineQueue.empty();
+          });
+        } else {
+          g_pipelineQueue.push_front(std::move(pending));
+          g_pipelineQueueCv.wait_for(lock, std::chrono::milliseconds(250), [] {
+            return g_pipelineThreadEnd.load(std::memory_order_relaxed);
+          });
+        }
+        continue;
+      }
+    }
+    g_inflightCompiles.fetch_add(1, std::memory_order_relaxed);
+    // A compile is actually running again (memory recovered after a park, or a demand draw needs
+    // its pipeline): clear the parked flag so the overlay reports "compiling", not "deferred".
+    g_prewarmParked.store(false, std::memory_order_relaxed);
+    std::optional<CompiledPipeline> result;
+    try {
+      result.emplace(pending.create());
+    } catch (const std::exception& e) {
+      // Dawn raises a C++ exception when a compile hits the device's memory ceiling. Leave the
+      // pipeline unbuilt: a referencing draw skips and a later frame retries the compile.
+      Log.warn("Pipeline compilation threw (skipping this pipeline): {}", e.what());
+    } catch (...) {
+      Log.warn("Pipeline compilation threw an unknown exception (skipping this pipeline)");
+    }
+    g_inflightCompiles.fetch_sub(1, std::memory_order_relaxed);
+    const uint32_t pipelineCount = result ? result->pipeline_count() : 0u;
+    {
+      std::lock_guard lock{g_pipelineMutex};
+      if (result) {
+        store_pipeline_locked(pending.hash, pending.cacheKey, std::move(*result));
+      }
+      g_pendingPipelines.erase(pending.hash);
+    }
+    if (!g_hasPipelineThread) {
+      g_pipelinesPerFrame += std::max(1u, pipelineCount);
+    }
+    notify_pipeline_ready(true, pipelineCount);
+  }
+}
+
+template <typename PipelineConfig>
+static size_t load_pipeline_cache_entries(ShaderType type, uint32_t configVersion) {
   if (!prepare_pipeline_cache_db()) {
-    return;
+    return 0;
   }
 
   auto ret = sqlite3_bind_int(g_pipelineCacheLoadStmt, 1, underlying(type));
   if (ret != SQLITE_OK) {
     Log.error("Failed to bind pipeline cache load type: {}", sqlite3_errmsg(g_pipelineCacheDb));
     pipeline_cache_abort();
-    return;
+    return 0;
   }
   ret = sqlite3_bind_int(g_pipelineCacheLoadStmt, 2, static_cast<int>(configVersion));
   if (ret != SQLITE_OK) {
     Log.error("Failed to bind pipeline cache load config version: {}", sqlite3_errmsg(g_pipelineCacheDb));
     pipeline_cache_abort();
-    return;
+    return 0;
   }
 
+  size_t acceptedRows = 0;
   while ((ret = sqlite3_step(g_pipelineCacheLoadStmt)) == SQLITE_ROW) {
-    const auto storedHash = static_cast<PipelineRef>(sqlite3_column_int64(g_pipelineCacheLoadStmt, 0));
-    const auto* configBlob = static_cast<const uint8_t*>(sqlite3_column_blob(g_pipelineCacheLoadStmt, 1));
-    const auto configSize = sqlite3_column_bytes(g_pipelineCacheLoadStmt, 1);
-    const auto firstFrameUsed = static_cast<uint32_t>(sqlite3_column_int64(g_pipelineCacheLoadStmt, 2));
+    const auto* configBlob = static_cast<const uint8_t*>(sqlite3_column_blob(g_pipelineCacheLoadStmt, 0));
+    const auto configSize = sqlite3_column_bytes(g_pipelineCacheLoadStmt, 0);
+    const auto firstFrameUsed = static_cast<uint32_t>(sqlite3_column_int64(g_pipelineCacheLoadStmt, 1));
     if (configSize != static_cast<int>(sizeof(PipelineConfig)) || (configSize != 0 && configBlob == nullptr)) {
       continue;
     }
-    if (xxh3_hash_s(configBlob, static_cast<size_t>(configSize), static_cast<HashType>(type)) != storedHash) {
-      Log.warn("Skipping cached pipeline configuration with mismatched content hash");
-      continue;
-    }
+
     PipelineConfig config;
     std::memcpy(&config, configBlob, sizeof(config));
     if (config.version != configVersion) {
       continue;
     }
-    if constexpr (std::is_same_v<PipelineConfig, gx::PipelineConfig>) {
-      if (!gx::valid_pipeline_config(config)) {
-        Log.warn("Skipping invalid cached GX pipeline configuration");
-        continue;
-      }
-    }
 
-    find_pipeline_impl(type, config, [=] { return create(config); }, false, firstFrameUsed);
+    remember_pipeline_config(type, config, firstFrameUsed, true);
+    ++acceptedRows;
   }
 
   if (ret != SQLITE_DONE) {
@@ -1230,26 +1216,26 @@ static void load_pipeline_cache_entries(ShaderType type, uint32_t configVersion,
 
   sqlite3_reset(g_pipelineCacheLoadStmt);
   sqlite3_clear_bindings(g_pipelineCacheLoadStmt);
+  return acceptedRows;
 }
 
-static void load_pipeline_cache() {
+static size_t load_pipeline_cache() {
   if (!prepare_pipeline_cache_db()) {
-    return;
+    return 0;
   }
   prune_old_pipeline_cache_versions();
   if (g_pipelineCacheBroken) {
-    return;
+    return 0;
   }
-  load_pipeline_cache_entries<clear::PipelineConfig>(ShaderType::Clear, clear::ClearPipelineConfigVersion,
-                                                     clear::create_pipeline);
-  load_pipeline_cache_entries<gx::PipelineConfig>(ShaderType::GX, gx::GXPipelineConfigVersion,
-                                                  gx::create_pipeline);
-  const auto queued = queuedPipelines.load();
-  if (queued > 0) {
-    g_prewarmCount = queued;
-    g_prewarmStart = std::chrono::steady_clock::now();
-    g_prewarmActive.store(true, std::memory_order_release);
-  }
+
+  size_t acceptedRows = 0;
+#ifdef AURORA_ENABLE_RMLUI
+  acceptedRows += load_pipeline_cache_entries<rmlui::PipelineConfig>(ShaderType::Rml, rmlui::RmlPipelineConfigVersion);
+#endif
+  acceptedRows +=
+      load_pipeline_cache_entries<clear::PipelineConfig>(ShaderType::Clear, clear::ClearPipelineConfigVersion);
+  acceptedRows += load_pipeline_cache_entries<gx::PipelineConfig>(ShaderType::GX, gx::GXPipelineConfigVersion);
+  return acceptedRows;
 }
 
 static void start_pipeline_cache_writer() {
@@ -1274,28 +1260,66 @@ static void stop_pipeline_cache_writer() {
   }
 
   g_pipelineCacheWriteQueue.clear();
-  g_pipelineCachePendingWrites.clear();
 }
 
-template <>
-PipelineRef find_pipeline(ShaderType type, const clear::PipelineConfig& config, NewPipelineCallback&& cb) {
-  return find_pipeline_impl(type, config, std::move(cb), true, std::nullopt);
+PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking) {
+  remember_pipeline_config(ShaderType::Clear, config, current_frame(), false);
+  return resolve_pipeline(ShaderType::Clear, config, layout,
+                          blocking ? PipelinePriority::Blocking : PipelinePriority::Normal);
 }
 
-template <>
-PipelineRef find_pipeline(ShaderType type, const gx::PipelineConfig& config, NewPipelineCallback&& cb) {
-  return find_pipeline_impl(type, config, std::move(cb), true, std::nullopt);
+PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking) {
+  remember_pipeline_config(ShaderType::GX, config, current_frame(), false);
+  return resolve_pipeline(ShaderType::GX, config, layout,
+                          blocking ? PipelinePriority::Blocking : PipelinePriority::Normal);
+}
+
+#ifdef AURORA_ENABLE_RMLUI
+PipelineRef find_pipeline(const rmlui::PipelineConfig& config) {
+  remember_pipeline_config(ShaderType::Rml, config, 0, false);
+  return resolve_pipeline(ShaderType::Rml, config, {}, PipelinePriority::Blocking);
+}
+#endif
+
+void rebuild_pipeline_cache() {
+  ZoneScoped;
+  const auto scene = scene_render_target_layout();
+  auto offscreen = scene;
+  offscreen.colorAttachmentCount = 1;
+  offscreen.sampleCount = 1;
+  detail::finalize_render_target_layout(offscreen);
+  g_pipelineLayoutKey = scene.key;
+
+  std::vector<KnownPipeline> known;
+  {
+    std::lock_guard lock{g_pipelineMutex};
+    known.reserve(g_knownPipelines.size());
+    for (const auto& pipeline : g_knownPipelines | std::views::values) {
+      known.push_back(pipeline);
+    }
+  }
+  std::ranges::sort(known, {}, &KnownPipeline::firstFrameUsed);
+  for (const auto& pipeline : known) {
+    std::visit(
+        [&](const auto& config) {
+          resolve_pipeline(pipeline.type, config, scene, PipelinePriority::Background);
+          if (offscreen.key != scene.key) {
+            resolve_pipeline(pipeline.type, config, offscreen, PipelinePriority::Background);
+          }
+        },
+        pipeline.config);
+  }
 }
 
 void initialize_pipeline_cache() {
   g_pipelineCacheBroken = false;
   g_pipelineCacheWriterStop = false;
-  g_pipelineFrameActive = false;
   g_pipelineThreadEnd = false;
-  g_activeBackgroundPipelineWorkers = 0;
+  g_gpuCachePrunePending = false;
+  g_prewarmParked = false;
+  g_inflightCompiles = 0;
 
-  if (webgpu::g_backendType == wgpu::BackendType::OpenGL || webgpu::g_backendType == wgpu::BackendType::OpenGLES ||
-      webgpu::g_backendType == wgpu::BackendType::WebGPU) {
+  if (webgpu::g_backendType == wgpu::BackendType::WebGPU) {
     g_hasPipelineThread = false;
   } else {
     g_hasPipelineThread = true;
@@ -1304,11 +1328,15 @@ void initialize_pipeline_cache() {
     for (size_t i = 0; i < workerCount; ++i) {
       g_pipelineThreads.emplace_back(pipeline_worker);
     }
-    Log.info("Enabled {} priority pipeline compilation workers ({} background prewarm)",
-             workerCount, MaxBackgroundPipelineWorkers);
+    Log.info("Enabled {} pipeline compilation workers", workerCount);
   }
 
-  load_pipeline_cache();
+  const size_t loadedCount = load_pipeline_cache();
+  rebuild_pipeline_cache();
+  if (!g_pipelineCacheBroken && loadedCount > 0) {
+    g_gpuCachePrunePending = true;
+  }
+
   if (!g_pipelineCacheBroken) {
     start_pipeline_cache_writer();
   }
@@ -1320,23 +1348,31 @@ void shutdown_pipeline_cache() {
       std::lock_guard lock{g_pipelineMutex};
       g_pipelineThreadEnd = true;
     }
-    g_pipelineCv.notify_all();
-    for (auto& thread : g_pipelineThreads) {
-      thread.join();
+    g_pipelineQueueCv.notify_all();
+    g_pipelineReadyCv.notify_all();
+
+    for (auto& worker : g_pipelineThreads) {
+      worker.join();
     }
+
+    g_pipelineThreads.clear();
   }
-  g_pipelineThreads.clear();
+  gx::clear_shader_module_cache();
   g_hasPipelineThread = false;
-  g_activeBackgroundPipelineWorkers = 0;
 
   stop_pipeline_cache_writer();
   pipeline_cache_abort();
   g_pipelineCacheBroken = false;
-  g_pipelineFrameActive = false;
   g_pipelinesPerFrame = 0;
+  g_gpuCachePrunePending = false;
+  g_prewarmParked = false;
+  g_inflightCompiles = 0;
   g_pipelines.clear();
-  g_priorityPipelines.clear();
-  g_backgroundPipelines.clear();
+  g_requiredPipelines.clear();
+  g_knownPipelines.clear();
+  g_pipelineLayoutKey.reset();
+  g_pipelineQueue.clear();
+  g_backgroundPipelineQueue.clear();
   g_pendingPipelines.clear();
 
   queuedPipelines = 0;
@@ -1344,108 +1380,76 @@ void shutdown_pipeline_cache() {
 }
 
 void begin_pipeline_frame() {
-  g_pipelineFrameActive = true;
   if (!g_hasPipelineThread) {
     g_pipelinesPerFrame = 0;
+  }
+  if (g_pipelineLayoutKey != scene_render_target_layout().key) {
+    rebuild_pipeline_cache();
   }
 }
 
 void end_pipeline_frame() {
-  g_pipelineFrameActive = false;
   if (!g_hasPipelineThread) {
-    build_synchronous_pipelines_for_frame();
+    pipeline_worker();
   }
 }
 
-void set_skip_unready_pipelines(bool enabled) noexcept {
-  g_skipUnreadyGxPipelines.store(enabled, std::memory_order_relaxed);
+static thread_local bool t_requireReadyPipelines = false;
+
+RequireReadyPipelinesScope::RequireReadyPipelinesScope(bool enabled) noexcept : m_previous(t_requireReadyPipelines) {
+  t_requireReadyPipelines = enabled;
 }
 
-bool skip_unready_pipelines() noexcept { return g_skipUnreadyGxPipelines.load(std::memory_order_relaxed); }
+RequireReadyPipelinesScope::~RequireReadyPipelinesScope() noexcept { t_requireReadyPipelines = m_previous; }
 
-uint32_t queued_pipeline_count() noexcept {
-#if defined(__cpp_lib_atomic_ref)
-  return queuedPipelines.load(std::memory_order_relaxed);
-#else
-  return queuedPipelines.load();
-#endif
-}
-
-bool prewarm_parked() noexcept {
-  return g_prewarmParked.load(std::memory_order_relaxed);
-}
-
-bool try_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline) {
-  std::scoped_lock lock{g_pipelineMutex};
-  const auto it = g_pipelines.find(ref);
-  if (it == g_pipelines.end()) {
-    return false;
+static void move_pending_pipeline_to_front(PipelineRef hash) {
+  const auto it = find_pending_pipeline(g_pipelineQueue, hash);
+  if (it == g_pipelineQueue.end()) {
+    promote_pending_pipeline(hash, PipelinePriority::Blocking);
+    return;
   }
-  it->second.lastUsedFrame = current_frame();
-  pipeline = it->second.pipeline;
-  return true;
+  if (it != g_pipelineQueue.begin()) {
+    PendingPipeline pending = std::move(*it);
+    g_pipelineQueue.erase(it);
+    g_pipelineQueue.emplace_front(std::move(pending));
+  }
 }
 
-static bool wait_pipeline_impl(PipelineRef ref, wgpu::RenderPipeline& pipeline, bool fatalIfMissing,
-                               bool persistentPass) {
-  std::unique_lock lock{g_pipelineMutex};
-  if (!g_pipelines.contains(ref) && g_pendingPipelines.contains(ref)) {
-    ZoneScopedN("wait_pipeline");
-    const auto finished = [ref] {
-      return g_pipelines.contains(ref) || !g_pendingPipelines.contains(ref) || g_pipelineThreadEnd;
-    };
-    if (persistentPass) {
-      if (promote_pending_pipeline_for_wait(ref)) {
-        g_pipelineCv.notify_all();
-      }
-      // A persistent resolve is the last chance to produce its texture, so timing out here loses
-      // that copy (the pass produces its texture without it). Only a pass marked requireReady
-      // takes this path, and the bounded wait below beats an unkillable render-thread deadlock.
+bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline) {
+  std::unique_lock guard{g_pipelineMutex};
+  const auto ready = [ref] {
+    return g_pipelines.contains(ref) || !g_pendingPipelines.contains(ref) ||
+           g_pipelineThreadEnd.load(std::memory_order_relaxed);
+  };
+  if (g_requiredPipelines.contains(ref)) {
+    // Bounded wait: if a compile throws or is parked for memory, drop this draw instead of hanging
+    // the render thread. A missing draw is recoverable; a deadlock is not.
+    if (!g_pipelineReadyCv.wait_for(guard, std::chrono::seconds(10), ready)) {
+      guard.unlock();
+      Log.error("Pipeline 0x{:x} was still not compiled after 10 s; dropping its draw", static_cast<uint64_t>(ref));
+      return false;
     }
-    // Bounded wait. A compile that would satisfy this waiter can only be stalled while the memory
-    // gate holds it back, and the worker evicts idle pipelines in exactly that state, so a healthy
-    // pipeline arrives in well under a second. If it is still missing after 10 s something is
-    // genuinely wrong (worker dead, gate stuck): skip the draw instead of hanging - a missing draw
-    // is recoverable, a deadlocked render thread is not.
-    const bool finishedInTime = g_pipelineCv.wait_for(lock, std::chrono::seconds(10), finished);
-    if (!finishedInTime) {
-      lock.unlock();
-      Log.error("Pipeline 0x{:x} was still not compiled after 10 s; dropping its draw",
-                static_cast<uint64_t>(ref));
+  } else if (t_requireReadyPipelines && g_hasPipelineThread && !g_pipelines.contains(ref) &&
+             g_pendingPipelines.contains(ref)) {
+    move_pending_pipeline_to_front(ref);
+    g_pipelineQueueCv.notify_one();
+    if (!g_pipelineReadyCv.wait_for(guard, std::chrono::seconds(10), ready)) {
+      guard.unlock();
+      Log.error("Pipeline 0x{:x} was still not compiled after 10 s; dropping its draw", static_cast<uint64_t>(ref));
       return false;
     }
   }
+
   const auto it = g_pipelines.find(ref);
-  if (it == g_pipelines.end()) {
-    lock.unlock();
-    if (fatalIfMissing) {
-      Log.error("Pipeline 0x{:x} is unavailable at its ordered draw boundary; dropping its draw",
-                static_cast<uint64_t>(ref));
-    } else {
-      Log.error("Pipeline 0x{:x} is unavailable for a persistent resolve pass; dropping its draw",
-                static_cast<uint64_t>(ref));
-    }
+  if (it == g_pipelines.end() || !it->second.main) {
     return false;
   }
-  it->second.lastUsedFrame = current_frame();
-  pipeline = it->second.pipeline;
+  pipeline = it->second;
   return true;
 }
 
-bool wait_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline) {
-  return wait_pipeline_impl(ref, pipeline, true, false);
-}
-
-bool wait_pipeline_for_persistent_pass(PipelineRef ref, wgpu::RenderPipeline& pipeline) {
-  return wait_pipeline_impl(ref, pipeline, false, true);
-}
+bool prewarm_parked() noexcept { return g_prewarmParked.load(std::memory_order_relaxed); }
 
 } // namespace aurora::gfx
 
-void aurora_set_skip_unready_pipelines(const bool enabled) { aurora::gfx::set_skip_unready_pipelines(enabled); }
-
-bool aurora_get_skip_unready_pipelines() { return aurora::gfx::skip_unready_pipelines(); }
-
-uint32_t aurora_get_queued_pipeline_count() { return aurora::gfx::queued_pipeline_count(); }
-
-bool aurora_get_prewarm_parked() { return aurora::gfx::prewarm_parked(); }
+extern "C" bool aurora_get_prewarm_parked() { return aurora::gfx::prewarm_parked(); }

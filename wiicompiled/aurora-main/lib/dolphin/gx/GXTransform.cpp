@@ -64,6 +64,14 @@ void GXLoadPosMtxImm(const void* mtx_, u32 id) {
   }
 }
 
+void GXLoadPosMtxIndx(u16 mtxIndx, u32 id) {
+  CHECK(id >= GX_PNMTX0 && id <= GX_PNMTX9, "invalid pn mtx {}", static_cast<int>(id));
+
+  GX_WRITE_U8(GX_LOAD_INDX_A);
+  GX_WRITE_U16(mtxIndx);
+  GX_WRITE_U16((11u << 12) | id * 4);
+}
+
 void GXLoadNrmMtxImm(const void* mtx_, u32 id) {
   CHECK(id >= GX_PNMTX0 && id <= GX_PNMTX9, "invalid pn mtx {}", static_cast<int>(id));
   const auto* mtx = reinterpret_cast<const f32*>(mtx_);
@@ -112,6 +120,12 @@ void GXLoadTexMtxImm(const void* mtx_, u32 id, GXTexMtxType type) {
   }
 }
 
+namespace {
+// GXSetZScaleOffset state; the defaults reproduce the plain 24-bit depth mapping.
+f32 sZScale = 1.6777215e7f;
+f32 sZOffset = 0.0f;
+} // namespace
+
 void GXSetViewport(float left, float top, float width, float height, float nearZ, float farZ) {
   GXSetViewportJitter(left, top, width, height, nearZ, farZ, 1);
 }
@@ -134,10 +148,10 @@ void GXSetViewportJitter(float left, float top, float width, float height, float
   sy = -height / 2.0f;
   ox = 340.0f + (left + width / 2.0f);
   oy = 340.0f + (top + height / 2.0f);
-  zmin = 1.6777215e7f * nearZ;
-  zmax = 1.6777215e7f * farZ;
+  zmin = sZScale * nearZ;
+  zmax = sZScale * farZ;
   sz = zmax - zmin;
-  oz = zmax;
+  oz = zmax + sZOffset;
 
   __gx->vpLeft = left;
   __gx->vpTop = top;
@@ -184,33 +198,28 @@ void GXProject(f32 x, f32 y, f32 z, const f32 mtx[3][4], const f32* pm, const f3
   *sz = vp[5] + (wc * (zc * (vp[5] - vp[4])));
 }
 
-// TODO GXLoadPosMtxIndx
 // TODO GXLoadNrmMtxImm3x3
-// TODO GXLoadNrmMtxIndx3x3
-// TODO GXLoadTexMtxIndx
-void GXSetZScaleOffset(f32 scale, f32 offset) {
-  g_gxState.zScale = scale;
-  g_gxState.zOffset = offset;
-  constexpr f32 z24Scale = 16777215.0f;
-  const f32 sz = z24Scale * offset;
-  const f32 oz = 1.0f + z24Scale * scale;
+void GXLoadNrmMtxIndx3x3(u16 mtxIndx, u32 id) {
+  CHECK(id >= GX_PNMTX0 && id <= GX_PNMTX9, "invalid pn mtx {}", static_cast<int>(id));
 
-  GX_WRITE_U8(0x10);
-  GX_WRITE_U32(0x101c);
-  GX_WRITE_F32(sz);
-  GX_WRITE_U8(0x10);
-  GX_WRITE_U32(0x101f);
-  GX_WRITE_F32(oz);
-  __gx->bpSent = 0;
+  GX_WRITE_U8(GX_LOAD_INDX_B);
+  GX_WRITE_U16(mtxIndx);
+  GX_WRITE_U16((8u << 12) | (id * 3 + 0x400));
 }
 
-void GXSetScissorBoxOffset(s32 x_off, s32 y_off) {
-  g_gxState.scissorOffsetX = x_off;
-  g_gxState.scissorOffsetY = y_off;
+// TODO GXLoadTexMtxIndx
+void GXSetZScaleOffset(f32 scale, f32 offset) {
+  sZOffset = offset * 16777215.0f;
+  sZScale = scale * 16777215.0f + 1.0f;
+  const f32 zmin = __gx->vpNearz * sZScale;
+  const f32 zmax = __gx->vpFarz * sZScale;
 
-  const u32 reg = 0x59000000u | (((static_cast<u32>(y_off + 0x156) * 0x200u) & 0x000ffc00u)) |
-                  ((static_cast<u32>(x_off + 0x156) >> 1) & 0x000003ffu);
-  GX_WRITE_RAS_REG(reg);
+  GX_WRITE_U8(0x10);
+  GX_WRITE_U32(0x101C);
+  GX_WRITE_XF_REG_F(28, zmax - zmin);
+  GX_WRITE_U8(0x10);
+  GX_WRITE_U32(0x101F);
+  GX_WRITE_XF_REG_F(31, zmax + sZOffset);
   __gx->bpSent = 0;
 }
 }

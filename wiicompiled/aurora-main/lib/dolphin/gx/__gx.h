@@ -4,6 +4,13 @@
 
 #include "../../gx/fifo.hpp"
 
+extern "C" {
+void __GXRecordVtxDesc();
+void __GXRecordVtxAttrFmt(u8 fmt);
+void __GXInvalidateVtxState();
+void __GXInvalidateVtxCPReg(u8 reg);
+}
+
 #define GX_WRITE_U8(ub) aurora::gx::fifo::write_u8(static_cast<uint8_t>(ub))
 #define GX_WRITE_DATA(data, length) aurora::gx::fifo::write_data(data, length)
 #define GX_WRITE_U16(us) aurora::gx::fifo::write_u16(static_cast<uint16_t>(us))
@@ -58,6 +65,7 @@
 // GX_WRITE_SOME_REG4: generic CP register write (VCD, VAT, matrix index)
 #define GX_WRITE_SOME_REG4(a, b, c, addr)                                                                              \
   do {                                                                                                                 \
+    __GXInvalidateVtxCPReg(static_cast<u8>(b));                                                                         \
     GX_WRITE_U8(a);                                                                                                    \
     GX_WRITE_U8(b);                                                                                                    \
     GX_WRITE_U32(c);                                                                                                   \
@@ -67,23 +75,25 @@
 
 #define SET_REG_FIELD(line, reg, size, shift, val)                                                                     \
   do {                                                                                                                 \
-    (reg) = ((u32)(reg) & ~(((1u << (size)) - 1) << (shift))) | ((u32)(val) << (shift));                               \
+    constexpr int kMask = ((1u << (size)) - 1) << (shift);                                                             \
+    (reg) = (u32(reg) & ~kMask) | ((u32(val) << (shift)) & kMask);                                                     \
   } while (0)
 
 #define GX_WRITE_AURORA(cmd)     \
   do {                           \
-    GX_WRITE_U8(GX_LOAD_AURORA); \
+    GX_WRITE_U8(GX_AURORA);      \
     GX_WRITE_U16(cmd);           \
   } while (0)
 
 #define GX_WRITE_CP_REG(addr, value)  \
   do {                                \
+  __GXInvalidateVtxCPReg(static_cast<u8>(addr)); \
   GX_WRITE_U8(GX_LOAD_CP_REG);        \
   GX_WRITE_U8(addr);                  \
   GX_WRITE_U32(value);                \
   } while (0)
 
-// This shadow register struct contains the GX state Aurora needs on PC.
+// Shadow register struct
 struct __GXData_struct {
   u16 vNum;         // vertex count for flush prim
   u16 bpSent;       // BP register was sent (need flush prim before next draw)
@@ -125,6 +135,9 @@ struct __GXData_struct {
   u32 cmode1;       // destination alpha register
   u32 zmode;        // Z-buffer mode register
   u32 peCtrl;       // pixel engine control
+  u32 cpTex;        // copy texture trigger register
+  u32 cpDisp;       // copy display trigger register
+  GXAlphaReadMode alphaRead; // PE alpha read mode
 
   u32 genMode;      // general mode (numTexGens, numChans, numTevStages, cullMode, numIndStages)
 
@@ -160,6 +173,16 @@ struct __GXData_struct {
                     // bit 2: gen mode
                     // bit 3: VCD
                     // bit 4: VAT
+  u32 sentVcdLo;
+  u32 sentVcdHi;
+  u32 sentVatA[8];
+  u32 sentVatB[8];
+  u32 sentVatC[8];
+  GXAttrType sentNrmType;
+  u8 sentHasNrms;
+  u8 sentHasBiNrms;
+  u8 sentVcdValid;
+  u8 sentVatValid;
 };
 
 extern __GXData_struct* __gx;

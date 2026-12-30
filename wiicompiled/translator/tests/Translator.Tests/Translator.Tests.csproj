@@ -26,6 +26,14 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Translator.Core\Translator.Core.csproj" />
     <ProjectReference Include="..\..\src\Translator.Cli\Translator.Cli.csproj" />
+    <ProjectReference Include="..\..\..\Launcher\WiiCompiled.Setup.Common\WiiCompiled.Setup.Common.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\..\Launcher\WiiCompiled.Setup.Linux\DiscTool.cs" Link="Extraction\DiscTool.cs" />
+    <Compile Include="..\..\..\Launcher\WiiCompiled.Setup.Linux\ProjectManifest.cs" Link="Extraction\ProjectManifest.cs" />
+    <Compile Include="..\..\..\Launcher\WiiCompiled.Setup.Linux\InstallStages.cs" Link="Extraction\InstallStages.cs" />
+    <Content Include="TestAssets\RetroWfcPayload\binary\payload.RMC?D00.bin" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!--

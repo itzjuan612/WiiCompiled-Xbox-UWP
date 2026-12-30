@@ -1,4 +1,5 @@
-#include "common.hpp"
+#include "resources.hpp"
+#include "recording.hpp"
 
 #include "../internal.hpp"
 #include "../webgpu/gpu.hpp"
@@ -9,12 +10,10 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <utility>
 
 #include <fmt/format.h>
-#include <magic_enum.hpp>
 #include <tracy/Tracy.hpp>
 #include <webgpu/webgpu_cpp.h>
 
@@ -23,18 +22,7 @@ using webgpu::g_device;
 using webgpu::g_queue;
 
 namespace {
-Module Log("aurora::gfx");
-
-constexpr u32 div_ceil(u32 value, u32 divisor) noexcept { return (value + divisor - 1) / divisor; }
-
-uint32_t clamp_mip_count(uint32_t width, uint32_t height, uint32_t mips, const char* label) noexcept {
-  const uint32_t maxMips = max_texture_mip_count(width, height);
-  const uint32_t safeMips = std::clamp(mips, 1u, maxMips);
-  if (safeMips != mips) {
-    Log.warn("{}: clamping mip count {} to {} for {}x{} texture", label, mips, safeMips, width, height);
-  }
-  return safeMips;
-}
+constexpr Module Log{"aurora::gfx"};
 
 wgpu::Extent3D physical_size(wgpu::Extent3D size, TextureFormatInfo info) {
   const uint32_t width = ((size.width + info.blockWidth - 1) / info.blockWidth) * info.blockWidth;
@@ -42,67 +30,107 @@ wgpu::Extent3D physical_size(wgpu::Extent3D size, TextureFormatInfo info) {
   return {.width = width, .height = height, .depthOrArrayLayers = size.depthOrArrayLayers};
 }
 
-// Xbox D3D12 mishandles WriteTexture with row strides that are not
-// 256-byte aligned; pad the rows ourselves so the queue sees an aligned pitch.
-std::vector<uint8_t> pad_upload_rows(const uint8_t* src, uint32_t bytesPerRow, uint32_t rowsPerImage,
-                                     uint32_t depthOrArrayLayers, uint32_t& uploadBytesPerRow) noexcept {
-  uploadBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
-  if (uploadBytesPerRow == bytesPerRow) {
-    return {};
+// R8 storage (GX_TF_R8_PC, unmipped GX_TF_I8) is sampled as RRRR, RG8 storage (GX_TF_RG8_PC) as RRRG.
+bool setup_swizzle(wgpu::TextureComponentSwizzleDescriptor& swizzle, wgpu::TextureFormat format) noexcept {
+  if (!webgpu::g_textureComponentSwizzleSupported) {
+    return false;
   }
-  std::vector<uint8_t> padded(size_t{uploadBytesPerRow} * rowsPerImage * depthOrArrayLayers);
-  for (uint32_t layer = 0; layer < depthOrArrayLayers; ++layer) {
-    for (uint32_t row = 0; row < rowsPerImage; ++row) {
-      std::memcpy(padded.data() + (size_t{layer} * rowsPerImage + row) * uploadBytesPerRow,
-                  src + (size_t{layer} * rowsPerImage + row) * bytesPerRow, bytesPerRow);
-    }
+
+  switch (format) {
+  case wgpu::TextureFormat::R8Unorm:
+    swizzle.swizzle.r = wgpu::ComponentSwizzle::R;
+    swizzle.swizzle.g = wgpu::ComponentSwizzle::R;
+    swizzle.swizzle.b = wgpu::ComponentSwizzle::R;
+    swizzle.swizzle.a = wgpu::ComponentSwizzle::R;
+    return true;
+  case wgpu::TextureFormat::RG8Unorm:
+    swizzle.swizzle.r = wgpu::ComponentSwizzle::R;
+    swizzle.swizzle.g = wgpu::ComponentSwizzle::R;
+    swizzle.swizzle.b = wgpu::ComponentSwizzle::R;
+    swizzle.swizzle.a = wgpu::ComponentSwizzle::G;
+    return true;
+  default:
+    return false;
   }
-  return padded;
+}
+
+wgpu::AddressMode wgpu_address_mode(GXTexWrapMode mode) {
+  switch (mode) {
+    DEFAULT_FATAL("invalid wrap mode {}", underlying(mode));
+  case GX_CLAMP:
+    return wgpu::AddressMode::ClampToEdge;
+  case GX_REPEAT:
+    return wgpu::AddressMode::Repeat;
+  case GX_MIRROR:
+    return wgpu::AddressMode::MirrorRepeat;
+  }
+}
+
+std::pair<wgpu::FilterMode, wgpu::MipmapFilterMode> wgpu_filter_mode(GXTexFilter filter) {
+  switch (filter) {
+    DEFAULT_FATAL("invalid filter mode {}", static_cast<int>(filter));
+  case GX_NEAR:
+    return {wgpu::FilterMode::Nearest, wgpu::MipmapFilterMode::Undefined};
+  case GX_LINEAR:
+    return {wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Undefined};
+  case GX_NEAR_MIP_NEAR:
+    return {wgpu::FilterMode::Nearest, wgpu::MipmapFilterMode::Nearest};
+  case GX_LIN_MIP_NEAR:
+    return {wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Nearest};
+  case GX_NEAR_MIP_LIN:
+    return {wgpu::FilterMode::Nearest, wgpu::MipmapFilterMode::Linear};
+  case GX_LIN_MIP_LIN:
+    return {wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Linear};
+  }
+}
+
+u16 wgpu_aniso(GXAnisotropy aniso) {
+  switch (aniso) {
+    DEFAULT_FATAL("invalid aniso {}", static_cast<int>(aniso));
+  case GX_ANISO_1:
+  case GX_MAX_ANISOTROPY:
+    return 1;
+  case GX_ANISO_2:
+    return std::max<u16>(webgpu::g_graphicsConfig.textureAnisotropy / 2, 1);
+  case GX_ANISO_4:
+    return std::max<u16>(webgpu::g_graphicsConfig.textureAnisotropy, 1);
+  }
 }
 } // namespace
 
-TextureFormatInfo format_info(wgpu::TextureFormat format) noexcept {
-  switch (format) {
-    DEFAULT_FATAL("unimplemented texture format {}", magic_enum::enum_name(format));
-  case wgpu::TextureFormat::R8Unorm:
-    return {1, 1, 1, false};
-  case wgpu::TextureFormat::RG8Unorm:
-  case wgpu::TextureFormat::R16Sint:
-    return {1, 1, 2, false};
-  case wgpu::TextureFormat::RGBA8Unorm:
-  case wgpu::TextureFormat::BGRA8Unorm:
-  case wgpu::TextureFormat::R32Float:
-    return {1, 1, 4, false};
-  case wgpu::TextureFormat::BC1RGBAUnorm:
-    return {4, 4, 8, true};
-  case wgpu::TextureFormat::BC3RGBAUnorm:
-  case wgpu::TextureFormat::BC5RGUnorm:
-  case wgpu::TextureFormat::BC7RGBAUnorm:
-    return {4, 4, 16, true};
+// Unmipped GX_TF_I8 detiles straight into upload staging, skipping the intermediate buffer. Returns false, having
+// queued nothing, when the regular path must handle the upload.
+static bool upload_i8_direct(const TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
+  if constexpr (!UseTextureBuffer) {
+    return false;
   }
-}
-
-uint64_t calc_texture_size(wgpu::TextureFormat format, u32 width, u32 height, u32 mips) noexcept {
-  const auto info = format_info(format);
-  uint64_t total = 0;
-  for (uint32_t mip = 0; mip < mips; ++mip) {
-    const uint32_t mipWidth = std::max(width >> mip, 1u);
-    const uint32_t mipHeight = std::max(height >> mip, 1u);
-    const uint64_t widthBlocks = div_ceil(mipWidth, info.blockWidth);
-    const uint64_t heightBlocks = div_ceil(mipHeight, info.blockHeight);
-    const uint64_t mipBytes = widthBlocks * heightBlocks * info.blockSize;
-    total += mipBytes;
+  if (ref.gxFormat != GX_TF_I8 || ref.mipCount != 1 || ref.size.depthOrArrayLayers != 1 ||
+      (ref.format != wgpu::TextureFormat::R8Unorm && ref.format != wgpu::TextureFormat::RGBA8Unorm)) {
+    return false;
   }
-  return total;
+  if (data.size() < i8_tiled_size(ref.size.width, ref.size.height)) {
+    return false;
+  }
+  const bool rgba = ref.format == wgpu::TextureFormat::RGBA8Unorm;
+  const uint32_t bytesPerRow = ref.size.width * (rgba ? 4 : 1);
+  uint8_t* dst = map_texture_upload(bytesPerRow, ref.size.height, {.texture = ref.texture}, ref.size);
+  if (dst == nullptr) {
+    return false;
+  }
+  decode_i8_level(rgba, ref.size.width, ref.size.height, data.data(), dst, AURORA_ALIGN(bytesPerRow, 256));
+  return true;
 }
 
 TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mips, u32 format, ArrayRef<uint8_t> data,
                                     bool tlut, const char* label) noexcept {
   ZoneScoped;
 
-  mips = clamp_mip_count(width, height, mips, label);
   auto handle = new_dynamic_texture_2d(width, height, mips, format, label);
   auto& ref = *handle;
+
+  if (!tlut && upload_i8_direct(ref, data)) {
+    return handle;
+  }
 
   ConvertedTexture converted;
   if (ref.gxFormat != InvalidTextureFormat) {
@@ -111,7 +139,7 @@ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mi
       CHECK(ref.mipCount == 1, "new_static_texture_2d[{}]: expected tlut mipCount 1, got {}", label, ref.mipCount);
       converted = convert_tlut(ref.gxFormat, ref.size.width, data);
     } else {
-      converted = convert_texture(ref.gxFormat, ref.size.width, ref.size.height, ref.mipCount, data);
+      converted = convert_texture(ref.gxFormat, ref.format, ref.size.width, ref.size.height, ref.mipCount, data);
     }
     if (!converted.data.empty()) {
       data = converted.data;
@@ -132,27 +160,20 @@ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mi
     const uint32_t heightBlocks = physicalSize.height / info.blockHeight;
     const uint32_t bytesPerRow = widthBlocks * info.blockSize;
     const uint32_t dataSize = bytesPerRow * heightBlocks * mipSize.depthOrArrayLayers;
-    if (offset > data.size() || dataSize > data.size() - offset) {
-      Log.warn("new_static_texture_2d[{}]: stopping at mip {}: expected at least {} bytes, got {}", label, mip,
-               static_cast<size_t>(offset) + dataSize, data.size());
-      return handle;
-    }
+    CHECK(offset + dataSize <= data.size(), "new_static_texture_2d[{}]: expected at least {} bytes, got {}", label,
+          offset + dataSize, data.size());
     const wgpu::TexelCopyTextureInfo dstView{
         .texture = ref.texture,
         .mipLevel = mip,
     };
     if constexpr (UseTextureBuffer) {
-      push_texture_upload(data.data() + offset, dataSize, bytesPerRow, heightBlocks, dstView, physicalSize);
+      queue_texture_upload_data(data.data() + offset, bytesPerRow, heightBlocks, std::move(dstView), physicalSize);
     } else {
-      uint32_t uploadBytesPerRow = bytesPerRow;
-      const auto padded =
-          pad_upload_rows(data.data() + offset, bytesPerRow, heightBlocks, mipSize.depthOrArrayLayers, uploadBytesPerRow);
       const wgpu::TexelCopyBufferLayout dataLayout{
-          .bytesPerRow = uploadBytesPerRow,
+          .bytesPerRow = bytesPerRow,
           .rowsPerImage = heightBlocks,
       };
-      g_queue.WriteTexture(&dstView, padded.empty() ? data.data() + offset : padded.data(),
-                           padded.empty() ? dataSize : static_cast<uint32_t>(padded.size()), &dataLayout, &physicalSize);
+      g_queue.WriteTexture(&dstView, data.data() + offset, dataSize, &dataLayout, &physicalSize);
     }
     offset += dataSize;
   }
@@ -165,8 +186,7 @@ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mi
 TextureHandle new_dynamic_texture_2d(uint32_t width, uint32_t height, uint32_t mips, u32 gxFormat,
                                      const char* label) noexcept {
   ZoneScopedS(3);
-  mips = clamp_mip_count(width, height, mips, label);
-  const auto wgpuFormat = to_wgpu(gxFormat);
+  const auto wgpuFormat = static_texture_format(gxFormat, mips);
   const wgpu::Extent3D size{
       .width = width,
       .height = height,
@@ -189,6 +209,10 @@ TextureHandle new_dynamic_texture_2d(uint32_t width, uint32_t height, uint32_t m
       .dimension = wgpu::TextureViewDimension::e2D,
       .mipLevelCount = mips,
   };
+  wgpu::TextureComponentSwizzleDescriptor swizzle;
+  if (setup_swizzle(swizzle, wgpuFormat)) {
+    textureViewDescriptor.nextInChain = &swizzle;
+  }
   auto textureView = texture.CreateView(&textureViewDescriptor);
   return std::make_shared<TextureRef>(std::move(texture), std::move(textureView), wgpu::TextureView{}, size, wgpuFormat,
                                       mips, gxFormat);
@@ -205,8 +229,7 @@ TextureHandle new_render_texture(uint32_t width, uint32_t height, u32 gxFormat, 
   };
   const wgpu::TextureDescriptor textureDescriptor{
       .label = label,
-      .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst |
-               wgpu::TextureUsage::RenderAttachment,
+      .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::RenderAttachment,
       .dimension = wgpu::TextureDimension::e2D,
       .size = size,
       .format = wgpuFormat,
@@ -239,8 +262,7 @@ TextureHandle new_conv_texture(uint32_t width, uint32_t height, u32 gxFormat, co
   };
   const wgpu::TextureDescriptor textureDescriptor{
       .label = label,
-      .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc |
-               wgpu::TextureUsage::RenderAttachment,
+      .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::RenderAttachment,
       .dimension = wgpu::TextureDimension::e2D,
       .size = size,
       .format = wgpuFormat,
@@ -265,9 +287,14 @@ TextureHandle new_conv_texture(uint32_t width, uint32_t height, u32 gxFormat, co
 void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
   ZoneScoped;
 
+  if (upload_i8_direct(ref, data)) {
+    ref.hasArbitraryMips = false;
+    return;
+  }
+
   ConvertedTexture converted;
   if (ref.gxFormat != InvalidTextureFormat) {
-    converted = convert_texture(ref.gxFormat, ref.size.width, ref.size.height, ref.mipCount, data);
+    converted = convert_texture(ref.gxFormat, ref.format, ref.size.width, ref.size.height, ref.mipCount, data);
     ref.hasArbitraryMips = converted.hasArbitraryMips;
     if (!converted.data.empty()) {
       data = converted.data;
@@ -287,32 +314,63 @@ void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
     const uint32_t heightBlocks = physicalSize.height / info.blockHeight;
     const uint32_t bytesPerRow = widthBlocks * info.blockSize;
     const uint32_t dataSize = bytesPerRow * heightBlocks * mipSize.depthOrArrayLayers;
-    if (offset > data.size() || dataSize > data.size() - offset) {
-      Log.warn("write_texture: stopping at mip {}: expected at least {} bytes, got {}", mip,
-               static_cast<size_t>(offset) + dataSize, data.size());
-      return;
-    }
+    CHECK(offset + dataSize <= data.size(), "write_texture: expected at least {} bytes, got {}", offset + dataSize,
+          data.size());
     const wgpu::TexelCopyTextureInfo dstView{
         .texture = ref.texture,
         .mipLevel = mip,
     };
     if constexpr (UseTextureBuffer) {
-      push_texture_upload(data.data() + offset, dataSize, bytesPerRow, heightBlocks, dstView, physicalSize);
+      queue_texture_upload_data(data.data() + offset, bytesPerRow, heightBlocks, std::move(dstView), physicalSize);
     } else {
-      uint32_t uploadBytesPerRow = bytesPerRow;
-      const auto padded =
-          pad_upload_rows(data.data() + offset, bytesPerRow, heightBlocks, mipSize.depthOrArrayLayers, uploadBytesPerRow);
       const wgpu::TexelCopyBufferLayout dataLayout{
-          .bytesPerRow = uploadBytesPerRow,
+          .bytesPerRow = bytesPerRow,
           .rowsPerImage = heightBlocks,
       };
-      g_queue.WriteTexture(&dstView, padded.empty() ? data.data() + offset : padded.data(),
-                           padded.empty() ? dataSize : static_cast<uint32_t>(padded.size()), &dataLayout, &physicalSize);
+      g_queue.WriteTexture(&dstView, data.data() + offset, dataSize, &dataLayout, &physicalSize);
     }
     offset += dataSize;
   }
   if (data.size() != UINT32_MAX && offset < data.size()) {
     Log.warn("write_texture: texture used {} bytes, but given {} bytes", offset, data.size());
   }
+}
+
+wgpu::SamplerDescriptor TextureBind::get_descriptor() const noexcept {
+  auto [minFilter, mipFilter] = wgpu_filter_mode(texObj.min_filter());
+  auto [magFilter, _] = wgpu_filter_mode(texObj.mag_filter());
+  const bool mipsEnabled = mipFilter != wgpu::MipmapFilterMode::Undefined;
+  float minLod = texObj.min_lod();
+  float maxLod = texObj.max_lod();
+  u16 maxAnisotropy = wgpu_aniso(texObj.max_aniso());
+  if (ref && ref->isReplacement) {
+    minLod = 0.f;
+    maxLod = 1000.f;
+    if (!mipsEnabled) {
+      mipFilter = wgpu::MipmapFilterMode::Nearest;
+    }
+  } else if (mipFilter == wgpu::MipmapFilterMode::Undefined) {
+    minLod = 0.f;
+    maxLod = 0.f;
+  }
+  if ((ref && ref->hasArbitraryMips) || !mipsEnabled) {
+    maxAnisotropy = 1;
+  } else if (maxAnisotropy > 1) {
+    magFilter = wgpu::FilterMode::Linear;
+    minFilter = wgpu::FilterMode::Linear;
+    mipFilter = wgpu::MipmapFilterMode::Linear;
+  }
+  return {
+      .label = "Generated Filtering Sampler",
+      .addressModeU = wgpu_address_mode(texObj.wrap_s()),
+      .addressModeV = wgpu_address_mode(texObj.wrap_t()),
+      .addressModeW = wgpu::AddressMode::Repeat,
+      .magFilter = magFilter,
+      .minFilter = minFilter,
+      .mipmapFilter = mipFilter,
+      .lodMinClamp = minLod,
+      .lodMaxClamp = maxLod,
+      .maxAnisotropy = maxAnisotropy,
+  };
 }
 } // namespace aurora::gfx

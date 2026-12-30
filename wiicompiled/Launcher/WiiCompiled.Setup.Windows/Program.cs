@@ -1,17 +1,18 @@
 ﻿namespace WiiCompiled.Setup.Windows;
 
+using System.Reflection;
 using System.Runtime.InteropServices;
 
 internal static class Program
 {
-    private static int Main(string[] args)
+    private static int Main(string[] args) => Run(args, PlatformChecks.EnsureSupportedHost);
+
+    internal static int Run(string[] args, Action ensureSupportedHost)
     {
         var progressJson = CommandLine.WantsProgressJson(args);
 
         try
         {
-            PlatformChecks.EnsureSupportedHost();
-
             if (args.Length == 0 && GetConsoleProcessList(new uint[1], 1) == 1)
             {
                 Console.Out.WriteLine(
@@ -30,7 +31,7 @@ internal static class Program
             {
                 // A command line was supplied, so a caller is driving this process. Rejecting the
                 // command with a modal dialog would hang that caller forever.
-                if (progressJson) new NdjsonInstallReporter().Failure(ex.Message);
+                if (progressJson) new NdjsonInstallReporter(ProductInfo.Version).Failure(ex.Message, InstallFailureCodes.For(ex));
                 else Console.Error.WriteLine(ex.Message);
                 return 1;
             }
@@ -41,6 +42,9 @@ internal static class Program
             if (command.Mode == AppMode.Help)
                 return ConsoleCommands.Help();
 
+            // Version and help stay available so callers can identify the setup on any host.
+            ensureSupportedHost();
+
             if (command.Mode == AppMode.SelfTest)
                 return SelfTests.Run();
 
@@ -49,6 +53,9 @@ internal static class Program
 
             if (command.Mode == AppMode.EmitPayloadIdentities)
                 return ConsoleCommands.EmitPayloadIdentities(command);
+
+            if (command.Mode == AppMode.VerifyPayload)
+                return ConsoleCommands.VerifyPayload();
 
             if (command.Mode == AppMode.CheckProducts)
             {
@@ -63,6 +70,8 @@ internal static class Program
 
             if (command.Mode is AppMode.SilentInstall or AppMode.RepairProducts)
             {
+                // CPUs without x86-64-v3 get an x86-64-v2 build.
+                HostCpuRequirement.EnsureSupported(X86CpuProfile.V2);
                 using var cancellationSignal = CancellationSignal.ObserveEnvironment();
                 return command.Mode == AppMode.SilentInstall
                     ? ConsoleCommands.Install(command, cancellationSignal.Token).GetAwaiter().GetResult()
@@ -90,7 +99,7 @@ internal static class Program
             // errors raised outside it.
             if (progressJson)
             {
-                new NdjsonInstallReporter().Failure(ex.Message);
+                new NdjsonInstallReporter(ProductInfo.Version).Failure(ex.Message, InstallFailureCodes.For(ex));
                 Console.Error.WriteLine(ex);
             }
             else
@@ -121,7 +130,9 @@ internal static class PlatformChecks
 internal static class ProductInfo
 {
     public const string Name = "WiiCompiled";
-    public const string Version = "0.2.31";
+    public static readonly string Version =
+        typeof(ProductInfo).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!
+            .InformationalVersion;
 
     /// <summary>
     /// The setup executable is copied into the installation under this name. It is the launcher and

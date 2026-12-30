@@ -2,7 +2,9 @@
 
 #include "../dolphin/vi/vi_internal.hpp"
 #include "../gx/gx.hpp"
+#include "../gfx/render_worker.hpp"
 #include "../webgpu/gpu.hpp"
+#include "../webgpu/gpu_prof.hpp"
 
 #include <algorithm>
 #include <array>
@@ -69,6 +71,7 @@ struct PendingMap {
   uint64_t byteSize = 0;
 };
 
+bool g_enabled = false;
 std::array<Slot, SlotCount> g_slots;
 size_t g_nextSlot = 0;
 wgpu::BindGroupLayout g_bindGroupLayout;
@@ -92,7 +95,7 @@ struct Params {
 
 constexpr std::string_view ReversedZBody = R"(
 fn gx_z24(depth: f32) -> u32 {
-    return min(u32(clamp(depth, 0.0, 1.0) * 16777216.0), 0x00ffffffu);
+    return min(u32(clamp(1.0 - depth, 0.0, 1.0) * 16777215.0 + 0.5), 0x00ffffffu);
 }
 )"sv;
 
@@ -196,7 +199,7 @@ wgpu::BindGroupLayout create_bind_group_layout(const char* label) {
   return g_device.CreateBindGroupLayout(&descriptor);
 }
 
-Params make_params(wgpu::Extent3D sourceSize, Vec2<uint32_t> dstSize) noexcept {
+Params make_params(wgpu::Extent3D sourceSize, Vec2<uint32_t> dstSize, AuroraViewportPolicy policy) noexcept {
   Params params{
       .dstWidth = dstSize.x,
       .dstHeight = dstSize.y,
@@ -204,16 +207,16 @@ Params make_params(wgpu::Extent3D sourceSize, Vec2<uint32_t> dstSize) noexcept {
       .srcHeight = sourceSize.height,
   };
 
-  if (gx::g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE) {
+  if (policy == AURORA_VIEWPORT_NATIVE) {
     return params;
   }
 
-  const auto logicalSize = vi::configured_fb_size();
+  const auto logicalSize = dstSize;
   if (logicalSize.x == 0 || logicalSize.y == 0 || sourceSize.width == 0 || sourceSize.height == 0) {
     return params;
   }
 
-  const bool stretch = gx::g_gxState.viewportPolicy == AURORA_VIEWPORT_STRETCH;
+  const bool stretch = policy == AURORA_VIEWPORT_STRETCH || policy == AURORA_VIEWPORT_16_9;
   const float scaleX = static_cast<float>(sourceSize.width) / static_cast<float>(logicalSize.x);
   const float scaleY = static_cast<float>(sourceSize.height) / static_cast<float>(logicalSize.y);
   const float scale = std::min(scaleX, scaleY);
@@ -224,6 +227,50 @@ Params make_params(wgpu::Extent3D sourceSize, Vec2<uint32_t> dstSize) noexcept {
   params.offsetY =
       stretch ? 0.f : (static_cast<float>(sourceSize.height) - static_cast<float>(logicalSize.y) * scale) * 0.5f;
   return params;
+}
+
+void encode_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& depthView, const Params& params,
+	const wgpu::Buffer& storageBuffer, const wgpu::Buffer& paramsBuffer, const wgpu::Buffer& readbackBuffer,
+	uint64_t offset, uint64_t byteSize) {
+	AURORA_ASSERT(render_worker::is_worker_thread(), "Depth peek queue write must run on the render worker");
+	g_queue.WriteBuffer(paramsBuffer, 0, &params, sizeof(params));
+
+	const std::array bindGroupEntries{
+		wgpu::BindGroupEntry{
+			.binding = 0,
+			.textureView = depthView,
+		},
+		wgpu::BindGroupEntry{
+			.binding = 1,
+			.buffer = storageBuffer,
+			.size = byteSize,
+		},
+		wgpu::BindGroupEntry{
+			.binding = 2,
+			.buffer = paramsBuffer,
+			.size = sizeof(Params),
+		},
+	};
+	const wgpu::BindGroupDescriptor bindGroupDescriptor{
+		.label = "Depth Peek Bind Group",
+		.layout = g_bindGroupLayout,
+		.entryCount = bindGroupEntries.size(),
+		.entries = bindGroupEntries.data(),
+	};
+	const auto bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+
+	const wgpu::ComputePassDescriptor passDescriptor{
+		.label = "Depth Peek Compute Pass",
+		.timestampWrites = webgpu::gpu_prof::pass_writes("Depth peek"),
+	};
+	const auto pass = cmd.BeginComputePass(&passDescriptor);
+	pass.SetPipeline(g_pipeline);
+	pass.SetBindGroup(0, bindGroup);
+	pass.DispatchWorkgroups((params.dstWidth + WorkgroupSizeX - 1) / WorkgroupSizeX,
+		(params.dstHeight + WorkgroupSizeY - 1) / WorkgroupSizeY);
+	pass.End();
+
+	cmd.CopyBufferToBuffer(storageBuffer, 0, readbackBuffer, offset, byteSize);
 }
 
 bool ensure_slot(Slot& slot, uint32_t width, uint32_t height) {
@@ -303,8 +350,12 @@ void complete_slot(size_t slotIdx, wgpu::MapAsyncStatus status, wgpu::StringView
 } // namespace
 
 void initialize() {
+  if (!webgpu::g_hasCoreFeatures) {
+    return;
+  }
   g_bindGroupLayout = create_bind_group_layout("Depth Peek Bind Group Layout");
   g_pipeline = create_pipeline(g_bindGroupLayout, "Depth Peek Pipeline");
+  g_enabled = true;
 }
 
 void shutdown() {
@@ -317,6 +368,9 @@ void shutdown() {
 }
 
 void request_snapshot() noexcept {
+  if (!g_enabled) {
+    return;
+  }
   std::lock_guard lock{g_mutex};
   g_snapshotRequested = true;
 }
@@ -330,25 +384,13 @@ bool read_latest(uint16_t x, uint16_t y, uint32_t& z) noexcept {
   return true;
 }
 
-void poll() noexcept {
-  if (g_instance) {
-    g_instance.ProcessEvents();
-  }
-}
-
 void encode_frame_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& depthView,
                            wgpu::Extent3D sourceSize, uint32_t msaaSamples) noexcept {
-  ZoneScoped;
-  const auto now = Clock::now();
-  {
-    std::lock_guard lock{g_mutex};
-    if (!g_snapshotRequested || now < g_nextSnapshotTime) {
-      return;
-    }
-    g_snapshotRequested = false;
-    g_nextSnapshotTime = now + SnapshotInterval;
+  if (!g_enabled) {
+    return;
   }
 
+  ZoneScoped;
   const auto dstSize = vi::configured_fb_size();
   if (!depthView || dstSize.x == 0 || dstSize.y == 0 || sourceSize.width == 0 || sourceSize.height == 0) {
     return;
@@ -357,7 +399,7 @@ void encode_frame_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureV
     Log.fatal("Depth Peek from multisampled EFB targets is not supported");
   }
 
-  const Params params = make_params(sourceSize, dstSize);
+  const Params params = make_params(sourceSize, dstSize, gx::g_gxState.viewportPolicy);
   wgpu::Buffer storageBuffer;
   wgpu::Buffer readbackBuffer;
   wgpu::Buffer paramsBuffer;
@@ -375,46 +417,43 @@ void encode_frame_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureV
     byteSize = slot->byteSize;
   }
 
-  g_queue.WriteBuffer(paramsBuffer, 0, &params, sizeof(params));
+	encode_snapshot(cmd, depthView, params, storageBuffer, paramsBuffer, readbackBuffer, 0, byteSize);
+}
 
-  const std::array bindGroupEntries{
-      wgpu::BindGroupEntry{
-          .binding = 0,
-          .textureView = depthView,
-      },
-      wgpu::BindGroupEntry{
-          .binding = 1,
-          .buffer = storageBuffer,
-          .size = byteSize,
-      },
-      wgpu::BindGroupEntry{
-          .binding = 2,
-          .buffer = paramsBuffer,
-          .size = sizeof(Params),
-      },
-  };
-  const wgpu::BindGroupDescriptor bindGroupDescriptor{
-      .label = "Depth Peek Bind Group",
-      .layout = g_bindGroupLayout,
-      .entryCount = bindGroupEntries.size(),
-      .entries = bindGroupEntries.data(),
-  };
-  const auto bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+bool encode_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& depthView,
+	wgpu::Extent3D sourceSize, Vec2<uint32_t> logicalSize, AuroraViewportPolicy policy,
+	uint32_t msaaSamples, const wgpu::Buffer& destination, uint64_t offset) {
+	if (!g_enabled || !depthView || logicalSize.x == 0 || logicalSize.y == 0 || sourceSize.width == 0 || sourceSize.height == 0) {
+		return false;
+	}
 
-  const wgpu::ComputePassDescriptor passDescriptor{
-      .label = "Depth Peek Compute Pass",
-  };
-  const auto pass = cmd.BeginComputePass(&passDescriptor);
-  pass.SetPipeline(g_pipeline);
-  pass.SetBindGroup(0, bindGroup);
-  pass.DispatchWorkgroups((dstSize.x + WorkgroupSizeX - 1) / WorkgroupSizeX,
-                          (dstSize.y + WorkgroupSizeY - 1) / WorkgroupSizeY);
-  pass.End();
+	if (msaaSamples > 1) {
+		return false;
+	}
 
-  cmd.CopyBufferToBuffer(storageBuffer, 0, readbackBuffer, 0, byteSize);
+	const uint64_t byteSize = static_cast<uint64_t>(logicalSize.x) * logicalSize.y * sizeof(uint32_t);
+	const wgpu::BufferDescriptor storageDescriptor{
+		.label = "Draw sync depth storage",
+		.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc,
+		.size = byteSize,
+	};
+	const wgpu::BufferDescriptor paramsDescriptor{
+		.label = "Draw sync depth parameters",
+		.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst,
+		.size = sizeof(Params),
+	};
+	const auto storageBuffer = g_device.CreateBuffer(&storageDescriptor);
+	const auto paramsBuffer = g_device.CreateBuffer(&paramsDescriptor);
+	const auto params = make_params(sourceSize, logicalSize, policy);
+	encode_snapshot(cmd, depthView, params, storageBuffer, paramsBuffer, destination, offset, byteSize);
+	return true;
 }
 
 void after_submit() noexcept {
+  if (!g_enabled) {
+    return;
+  }
+
   std::vector<PendingMap> pendingMaps;
   {
     std::lock_guard lock{g_mutex};
@@ -441,7 +480,22 @@ void after_submit() noexcept {
   }
 }
 
+bool claim_snapshot() noexcept {
+  std::lock_guard lock{g_mutex};
+  if (!g_snapshotRequested) return false;
+  const auto now = Clock::now();
+  if (now < g_nextSnapshotTime) return false;
+  g_snapshotRequested = false;
+  g_nextSnapshotTime = now + SnapshotInterval;
+  return true;
+}
+
 namespace testing {
+bool snapshot_requested() noexcept {
+  std::lock_guard lock{g_mutex};
+  return g_snapshotRequested;
+}
+
 void reset() noexcept {
   std::lock_guard lock{g_mutex};
   g_snapshotRequested = false;
@@ -451,11 +505,6 @@ void reset() noexcept {
   for (auto& slot : g_slots) {
     slot.state = SlotState::Available;
   }
-}
-
-bool snapshot_requested() noexcept {
-  std::lock_guard lock{g_mutex};
-  return g_snapshotRequested;
 }
 
 void set_latest(uint32_t width, uint32_t height, const std::vector<uint32_t>& data) {

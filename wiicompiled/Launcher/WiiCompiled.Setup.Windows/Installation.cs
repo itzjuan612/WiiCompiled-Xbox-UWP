@@ -131,6 +131,8 @@ internal sealed class Installation
         Workspace + "LocalBuild.ps1",
         Workspace + "NativeBuildFlags.ps1",
         Workspace + @"projects\mkwii\recomp.yml",
+        Workspace + @"projects\mkwii-ntsc-u\recomp.yml",
+        Workspace + @"projects\mkwii-ntsc-j\recomp.yml",
         Workspace + @"runtime\CMakeLists.txt",
         Workspace + @"runtime\assets\dsp\dsp_coef.bin"
     ];
@@ -167,6 +169,26 @@ internal sealed class Installation
     public bool HasRetroProduct => File.Exists(RetroExecutable);
 
     public InstallState? ReadInstallState() => JsonState.TryRead<InstallState>(InstallStatePath);
+
+    /// <summary>The game id of the installed disc, which selects its region's Retro-WFC payload.</summary>
+    public string ReadGameId()
+    {
+        try { return ReadDiscGameId(GameDataDirectory); }
+        catch (IOException ex)
+        {
+            throw new InvalidDataException(
+                "The installed game data has no readable disc header. Apply setup again with the disc image.", ex);
+        }
+    }
+
+    /// <summary>The six-character game id in an extracted disc's <c>sys/boot.bin</c>.</summary>
+    internal static string ReadDiscGameId(string dataRoot)
+    {
+        using var stream = File.OpenRead(Path.Combine(dataRoot, "sys", "boot.bin"));
+        var id = new byte[6];
+        stream.ReadExactly(id);
+        return System.Text.Encoding.ASCII.GetString(id);
+    }
 
     internal ToolkitState? ReadToolkitState() => JsonState.TryRead<ToolkitState>(ToolkitStatePath);
 
@@ -228,17 +250,25 @@ internal sealed class Installation
     /// recorded <c>retro_rewind_root</c>. Reads only compile inputs, so it stays cheap for every status check and launch.
     /// </summary>
     internal RetroRewindCompileInputs? ResolveCanonicalCompileInputs(string? explicitDirectory,
-        out string? error, CancellationToken cancellationToken = default)
+        out ProductState? error, CancellationToken cancellationToken = default)
     {
         error = null;
-        var selected = string.IsNullOrWhiteSpace(explicitDirectory)
-            ? ConfiguredRetroRewindRoot
-            : explicitDirectory;
+        var selected = explicitDirectory;
+        if (string.IsNullOrWhiteSpace(selected))
+        {
+            if (RuntimeConfiguration.GetParseError(ConfigPath) is { } configError)
+            {
+                error = new ProductState(ProductStatus.Blocked, configError);
+                return null;
+            }
+            selected = ConfiguredRetroRewindRoot;
+        }
         if (string.IsNullOrWhiteSpace(selected))
         {
             if (HasRetroProduct || ReadInstallState()?.RetroRewindInstalled == true)
-                error = "No canonical Retro Rewind folder is recorded for this installation. " +
-                        "Repair it with Wheel Wizard's current Retro Rewind folder.";
+                error = new ProductState(ProductStatus.InputsMissing,
+                    "No canonical Retro Rewind folder is recorded for this installation. " +
+                    "Repair it with Wheel Wizard's current Retro Rewind folder.");
             return null;
         }
 
@@ -249,7 +279,8 @@ internal sealed class Installation
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException
                                    or ArgumentException)
         {
-            error = "The canonical Retro Rewind folder cannot be read: " + ex.Message;
+            error = new ProductState(ProductStatus.InputsMissing,
+                "The canonical Retro Rewind folder cannot be read: " + ex.Message);
             return null;
         }
     }
@@ -298,7 +329,7 @@ internal sealed class Installation
     /// update leaves this product current.
     /// </summary>
     public ProductState CheckRetroRewind(string toolkitFingerprint,
-        RetroRewindCompileInputs? canonical, string? canonicalError = null,
+        RetroRewindCompileInputs? canonical, ProductState? canonicalError = null,
         bool? cachedRetroWfcPayloadMatches = null)
     {
         var state = CheckRetroRewindCore(toolkitFingerprint, canonical, canonicalError,
@@ -310,7 +341,7 @@ internal sealed class Installation
     }
 
     internal ProductState CheckRetroRewindCore(string toolkitFingerprint,
-        RetroRewindCompileInputs? canonical, string? canonicalError = null,
+        RetroRewindCompileInputs? canonical, ProductState? canonicalError = null,
         bool? cachedRetroWfcPayloadMatches = null)
     {
         var installState = ReadCurrentInstallState();
@@ -326,8 +357,7 @@ internal sealed class Installation
                 : new ProductState(ProductStatus.Absent, "Retro Rewind is not installed.");
         }
 
-        if (canonicalError is not null)
-            return new ProductState(ProductStatus.InputsMissing, canonicalError);
+        if (canonicalError is not null) return canonicalError;
 
         var fingerprint = ReadProductFingerprint(RetroDirectory, toolkitFingerprint);
         if (fingerprint is null)
@@ -396,7 +426,7 @@ internal sealed class Installation
 
         try
         {
-            var payload = InputValidation.ResolveRetroWfcPayloadFile(WorkspaceRetroWfcPayload);
+            var payload = InputValidation.ResolveRetroWfcPayloadFile(WorkspaceRetroWfcPayload, ReadGameId());
             if (!InputValidation.Sha256File(payload).Equals(fingerprint.RetroWfcPayloadSha256,
                     StringComparison.OrdinalIgnoreCase) ||
                 new FileInfo(payload).Length != fingerprint.RetroWfcPayloadLength)
@@ -581,7 +611,7 @@ internal sealed class Installation
     {
         try
         {
-            var payload = InputValidation.ResolveRetroWfcPayloadFile(WorkspaceRetroWfcPayload);
+            var payload = InputValidation.ResolveRetroWfcPayloadFile(WorkspaceRetroWfcPayload, ReadGameId());
             return new FileInfo(payload).Length == snapshot.ByteLength &&
                    InputValidation.Sha256File(payload).Equals(snapshot.Sha256, StringComparison.Ordinal);
         }

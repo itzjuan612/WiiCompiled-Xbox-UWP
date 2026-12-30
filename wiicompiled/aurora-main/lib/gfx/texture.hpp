@@ -1,30 +1,18 @@
 #pragma once
+#include <bit>
 #include <dolphin/gx.h>
 
 #include <utility>
 
-#include "common.hpp"
+#include "types.hpp"
 
 namespace aurora::gfx {
-constexpr uint32_t max_texture_mip_count(uint32_t width, uint32_t height) noexcept {
-  uint32_t dimension = std::max(width, height);
-  uint32_t count = 1;
-  while (dimension > 1) {
-    dimension >>= 1;
-    ++count;
-  }
-  return count;
-}
-
-struct TextureUpload {
-  wgpu::TexelCopyBufferLayout layout;
-  wgpu::TexelCopyTextureInfo tex;
-  wgpu::Extent3D size;
-
-  TextureUpload(wgpu::TexelCopyBufferLayout layout, wgpu::TexelCopyTextureInfo tex, wgpu::Extent3D size) noexcept
-  : layout(layout), tex(std::move(tex)), size(size) {}
-};
-extern std::vector<TextureUpload> g_textureUploads;
+void queue_texture_upload_data(const uint8_t* data, uint32_t bytesPerRow, uint32_t rowsPerImage,
+                               wgpu::TexelCopyTextureInfo tex, wgpu::Extent3D size);
+// Queues an upload whose texels the caller writes in place right away: `rowsPerImage` rows at the copy pitch
+// AURORA_ALIGN(bytesPerRow, 256).
+uint8_t* map_texture_upload(uint32_t bytesPerRow, uint32_t rowsPerImage, wgpu::TexelCopyTextureInfo tex,
+                            wgpu::Extent3D size);
 
 struct TextureFormatInfo {
   uint8_t blockWidth;
@@ -34,6 +22,7 @@ struct TextureFormatInfo {
 };
 TextureFormatInfo format_info(wgpu::TextureFormat format) noexcept;
 uint64_t calc_texture_size(wgpu::TextureFormat format, uint32_t width, uint32_t height, uint32_t mips) noexcept;
+bool is_block_aligned(wgpu::TextureFormat format, uint32_t width, uint32_t height) noexcept;
 
 constexpr u32 InvalidTextureFormat = -1;
 struct TextureRef {
@@ -46,6 +35,10 @@ struct TextureRef {
   u32 gxFormat;
   bool hasArbitraryMips = false;
   bool isReplacement = false;
+  // Owned by the GX texture cache (FIFO processor thread): bumped on every in-place content rewrite, and the
+  // last GX texture frame whose draws sampled this texture (UINT64_MAX: never).
+  uint32_t contentVersion = 0;
+  uint64_t lastSampledFrame = UINT64_MAX;
 
   TextureRef(wgpu::Texture texture, wgpu::TextureView sampleTextureView, wgpu::TextureView attachmentTextureView,
              wgpu::Extent3D size, wgpu::TextureFormat format, uint32_t mipCount, u32 gxFormat)
@@ -84,8 +77,10 @@ struct GXTexObj_ {
 
   static constexpr u32 get_bits(u32 reg, u32 size, u32 shift) noexcept { return (reg >> shift) & ((1u << size) - 1); }
 
-  u32 width() const noexcept { return mWidth != 0 ? mWidth : get_bits(image0, 10, 0) + 1 & 0x3FF; }
-  u32 height() const noexcept { return mHeight != 0 ? mHeight : get_bits(image0, 10, 10) + 1 & 0x3FF; }
+  u32 width() const noexcept { return mWidth != 0 ? mWidth : image0 == UINT32_MAX ? 0 : get_bits(image0, 10, 0) + 1; }
+  u32 height() const noexcept {
+    return mHeight != 0 ? mHeight : image0 == UINT32_MAX ? 0 : get_bits(image0, 10, 10) + 1;
+  }
   u32 raw_format() const noexcept { return get_bits(image0, 4, 20); }
   u32 format() const noexcept { return mFormat != aurora::gfx::InvalidTextureFormat ? mFormat : raw_format(); }
   GXTexWrapMode wrap_s() const noexcept { return static_cast<GXTexWrapMode>(get_bits(mode0, 2, 0)); }
@@ -98,12 +93,14 @@ struct GXTexObj_ {
   }
   GXTexFilter mag_filter() const noexcept { return get_bits(mode0, 1, 4) != 0 ? GX_LINEAR : GX_NEAR; }
   GXBool has_mips() const noexcept { return (flags & 1u) != 0 ? GX_TRUE : GX_FALSE; }
+  // Bad guest max LOD values must not request more levels than the texture can have.
   u32 mip_count() const noexcept {
     if (!has_mips()) {
       return 1;
     }
     const u32 requested = std::max<u32>(static_cast<u32>(max_lod()) + 1, 1u);
-    return std::min(requested, aurora::gfx::max_texture_mip_count(width(), height()));
+    const u32 largest = std::max<u32>(std::max<u32>(width(), height()), 1u);
+    return std::min(requested, static_cast<u32>(std::bit_width(largest)));
   }
   GXBool do_edge_lod() const noexcept { return get_bits(mode0, 1, 8) == 0 ? GX_TRUE : GX_FALSE; }
   float lod_bias() const noexcept { return static_cast<float>(static_cast<int8_t>(get_bits(mode0, 8, 9))) / 32.0f; }
@@ -115,6 +112,10 @@ struct GXTexObj_ {
   // Custom flag for texture caching
   bool no_cache() const noexcept { return (flags & 0x80) != 0; }
   void set_no_cache(bool value) noexcept { flags = value ? flags | 0x80 : flags & ~0x80; }
+
+  // Hacky workaround for an instances where incremental IDs are used for GXCopyTex, but the copy tex was invalidated
+  // and the texture reference is still present.
+  bool has_data() const noexcept { return reinterpret_cast<uintptr_t>(data) >= 0x10000; }
 };
 static_assert(sizeof(GXTexObj_) <= sizeof(GXTexObj), "GXTexObj too small!");
 struct GXTlutObj_ {
@@ -137,9 +138,11 @@ namespace aurora::gfx {
 struct TextureBind {
   TextureHandle ref;
   GXTexObj_ texObj;
+  uint64_t generation = 0;
 
   TextureBind() noexcept = default;
-  TextureBind(const GXTexObj_& obj, TextureHandle handle) noexcept : ref(std::move(handle)), texObj(obj) {}
+  TextureBind(const GXTexObj_& obj, TextureHandle handle, uint64_t bindGeneration = 0) noexcept
+  : ref(std::move(handle)), texObj(obj), generation(bindGeneration) {}
   void reset() noexcept { ref.reset(); }
   [[nodiscard]] wgpu::SamplerDescriptor get_descriptor() const noexcept;
   operator bool() const noexcept { return ref.operator bool(); }

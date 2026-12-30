@@ -23,11 +23,13 @@ void GXLoadPosMtxImm(f32 mtx[3][4], u32 id);
 void GXLoadNrmMtxImm(f32 mtx[3][4], u32 id);
 void GXLoadTexMtxImm(f32 mtx[][4], u32 id, GXTexMtxType type);
 #endif
+void GXLoadPosMtxIndx(u16 mtxIndx, u32 id);
+void GXLoadNrmMtxIndx3x3(u16 mtxIndx, u32 id);
 void GXSetViewport(f32 left, f32 top, f32 wd, f32 ht, f32 nearz, f32 farz);
 void GXSetCurrentMtx(u32 id);
 void GXSetViewportJitter(f32 left, f32 top, f32 wd, f32 ht, f32 nearz, f32 farz, u32 field);
-void GXSetZScaleOffset(f32 scale, f32 offset);
 void GXSetScissorBoxOffset(s32 x_off, s32 y_off);
+void GXSetZScaleOffset(f32 scale, f32 offset);
 void GXSetClipMode(GXClipMode mode);
 
 #ifdef __cplusplus

@@ -1,7 +1,12 @@
 #pragma once
 
+#include "friend_code_keyboard.h"
 #include "settings_overlay.h"
+#include "steam_input_layout.h"
 #include "runtime_config.h"
+#include "gx_worker.h"
+#include "nand_commit.h"
+#include "perf_stats.h"
 
 #include <aurora/aurora.h>
 #include <aurora/event.h>
@@ -16,7 +21,8 @@
 #endif
 
 extern "C" bool g_dynamicAspectRatioEnabled;
-void ConfigureMkwDynamicAspect(bool widescreen, uint32_t surfaceWidth, uint32_t surfaceHeight);
+void ConfigureMkwDynamicAspect(bool widescreen, bool forceAspect, uint32_t surfaceWidth, uint32_t surfaceHeight);
+void SetMkwForceAspect(bool enabled);
 void UpdateMkwDynamicAspectSurface(uint32_t surfaceWidth, uint32_t surfaceHeight);
 // Arms the "keep EGG::Frustum's projection scale" flag on every screen that
 // renders to a fixed-size offscreen target. Cheap and idempotent; called from
@@ -57,8 +63,19 @@ inline void Flush(bool force = false) {
 // fiber re-enters runtime teardown and can fault while the fiber machinery is
 // still active.  A window close is an intentional successful exit, so end the
 // process directly and do not run the crash/atexit paths.
-[[noreturn]] inline void ExitForAuroraWindowClose() noexcept {
+// Saves what a successful exit must keep (window placement, traces, pending NAND
+// writes) and lets go of the controllers, ahead of ending the process directly.
+inline void PrepareForAuroraWindowClose() noexcept {
+    settings_overlay::ReleaseControllers();
+    SteamInputLayout::Release();
     WindowPlacementPersistence::Flush(true);
+    PerfStats::FlushTrace();
+    // ExitProcess skips the atexit drain.
+    NandCommit::WaitForPendingCommits();
+}
+
+[[noreturn]] inline void ExitForAuroraWindowClose() noexcept {
+    PrepareForAuroraWindowClose();
 #if defined(_WIN32)
     ::ExitProcess(0);
 #else
@@ -114,6 +131,8 @@ inline void ProcessAuroraEvents(const AuroraEvent* events) {
         g_mkwDynamicAspectSurfacePending.store(true, std::memory_order_release);
     }
     settings_overlay::HandleEvents(events);
+    FriendCodeKeyboard::HandleEvents(events);
+    SteamInputLayout::HandleEvents(events);
 }
 
 inline void ApplyPendingMkwDynamicAspectSurface() {
@@ -128,15 +147,97 @@ inline void ApplyPendingMkwDynamicAspectSurface() {
     UpdateMkwDynamicAspectSurface(surfaceWidth, surfaceHeight);
 }
 
+extern std::atomic_bool g_auroraFrameActive;
+void GxWorkerBeginFrame();
+void GxWorkerEndFrame(AuroraImguiFrame* imgui);
+void SetAuroraFrameGxBegun(bool begun);
+
+// Set by a frame end that left the GX worker finishing the frame: the next frame begins (and joins
+// the worker) only once the game records GX work, calls GXDrawDone, or idles with the worker done.
+// The surface policy was already applied at the frame end. Game thread only.
+inline bool g_auroraFrameBeginDeferred = false;
+// Begins the deferred frame, if any.
+void BeginDeferredAuroraFrame();
+// The same, from inside the GX call about to record the frame's first work.
+void BeginDeferredAuroraFrameBeforeRecord();
+// Begins a deferred frame only if that cannot wait on the worker.
+inline void BeginDeferredAuroraFrameIfCaughtUp() {
+    if (GxWorker::ShouldDefer() && g_auroraFrameBeginDeferred && GxWorker::CaughtUp()) {
+        BeginDeferredAuroraFrame();
+    }
+}
+
 inline bool BeginAuroraFrame() {
+    // Any begin resumes a deferred one, whose frame end already applied the surface policy.
+    const bool applySurface = !g_auroraFrameBeginDeferred;
+    const bool deferredWorker = GxWorker::ShouldDefer();
+    if (deferredWorker) {
+        // A guest callback can start the deferred frame during this wait.
+        GxWorker::Sync(PerfStats::WaitSite::BeginFrameSync);
+        if (g_auroraFrameActive.load(std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    if (g_auroraFrameBeginDeferred) {
+        g_auroraFrameBeginDeferred = false;
+        GxWorker::SetBeforeNextRecord(nullptr);
+    }
+    if (deferredWorker) {
+        bool begun = false;
+        {
+            PerfStats::WaitScope wait;
+            begun = aurora_begin_frame_window();
+        }
+        if (!begun) {
+            return false;
+        }
+        GxWorker::Submit([] { GxWorkerBeginFrame(); });
+        g_auroraFrameActive.store(true, std::memory_order_release);
+        if (applySurface) {
+            ApplyPendingMkwDynamicAspectSurface();
+        }
+        return true;
+    }
     if (!aurora_begin_frame()) {
         return false;
     }
-    ApplyPendingMkwDynamicAspectSurface();
+    SetAuroraFrameGxBegun(true);
+    g_auroraFrameActive.store(true, std::memory_order_release);
+    if (applySurface) {
+        ApplyPendingMkwDynamicAspectSurface();
+    }
     return true;
+}
+
+// Ends the frame. With the GX worker, the game thread joins it here so the next frame never overlaps
+// guest memory the worker may still read, unless deferSync: the worker then finishes the frame while
+// the game runs, the way the GPU still drains the FIFO after GXCopyDisp until the guest's next
+// GXDrawDone. The caller must then defer the next begin (DeferAuroraFrameBegin). Returns whether the
+// join was deferred.
+inline bool EndAuroraFrame(bool deferSync = false) {
+    if (GxWorker::ShouldDefer()) {
+        AuroraImguiFrame* imgui = aurora_end_frame_window();
+        GxWorker::Submit([imgui] { GxWorkerEndFrame(imgui); });
+        if (deferSync) {
+            GxWorker::Kick();
+            return true;
+        }
+        GxWorker::Sync(PerfStats::WaitSite::EndFrameSync);
+        return false;
+    }
+    aurora_end_frame();
+    SetAuroraFrameGxBegun(false);
+    return false;
+}
+
+// Leaves the next begin to the first GX work recorded, BeginDeferredAuroraFrame, or any other begin.
+inline void DeferAuroraFrameBegin() {
+    g_auroraFrameBeginDeferred = true;
+    GxWorker::SetBeforeNextRecord(BeginDeferredAuroraFrameBeforeRecord);
 }
 
 // Poll Aurora events and update cached window/framebuffer dimensions.
 inline void UpdateAuroraAndProcessEvents() {
+    PerfStats::WaitScope events{PerfStats::WaitSite::Events};
     ProcessAuroraEvents(aurora_update());
 }

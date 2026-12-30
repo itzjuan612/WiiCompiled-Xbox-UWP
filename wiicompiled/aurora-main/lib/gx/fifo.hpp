@@ -16,7 +16,21 @@ extern uint32_t sDlSize;
 extern uint32_t sDlWritePos;
 } // namespace detail
 
+enum class ProcessingMode : uint8_t {
+  // Process FIFO synchronously at drain()
+  Drain,
+  // Process FIFO synchronously at publish() (useful for profiling)
+  Inline,
+  // Process FIFO asynchronously on a worker thread; drain() synchronizes
+  Thread
+};
+ProcessingMode processing_mode() noexcept;
+
 void init();
+void shutdown();
+
+void begin_frame() noexcept;
+void end_frame() noexcept;
 
 // Out-of-line slow path: grows internal buffer then appends data
 void write_data_grow(const void* data, uint32_t length);
@@ -24,7 +38,7 @@ void write_data_grow(const void* data, uint32_t length);
 inline void write_data(const void* data, const uint32_t length) {
   if (!detail::sInDisplayList)
     LIKELY {
-      if (detail::sBufferSize + length <= detail::sBufferCapacity)
+      if (length <= detail::sBufferCapacity - detail::sBufferSize)
         LIKELY {
           std::memcpy(detail::sBufferData + detail::sBufferSize, data, length);
           detail::sBufferSize += length;
@@ -32,7 +46,7 @@ inline void write_data(const void* data, const uint32_t length) {
         }
       write_data_grow(data, length);
     }
-  else if (detail::sDlWritePos + length <= detail::sDlSize) {
+  else if (length <= detail::sDlSize - detail::sDlWritePos) {
     std::memcpy(detail::sDlBuffer + detail::sDlWritePos, data, length);
     detail::sDlWritePos += length;
   }
@@ -73,12 +87,35 @@ inline void write_f32(const float val) {
   write_data(&out, sizeof(out));
 }
 
+// Overwrites an unpublished u32 previously written at the given offset.
+void patch_u32(uint32_t offset, uint32_t val);
+
+// Completed draws and display lists published together, unless a sync point comes first.
+inline constexpr uint32_t kDrawBatchSize = 8;
+
+// Marks a complete draw and publishes when the draw batch or unpublished bytes are full.
+void finish_draw() noexcept;
+
+// Marks a display list written to the FIFO. Lists that may hold a sync point, draw done or frame
+// buffer transition publish at once, the rest batch like draws.
+void finish_display_list(const void* data, uint32_t size) noexcept;
+
+// Makes commands written so far available to the FIFO processor.
+void publish() noexcept;
+
+using DrawSyncCallback = void (*)(uint16_t);
+DrawSyncCallback set_draw_sync_callback(DrawSyncCallback callback) noexcept;
+uint16_t draw_sync_token() noexcept;
+
+using DrawDoneCallback = void (*)();
+DrawDoneCallback set_draw_done_callback(DrawDoneCallback callback) noexcept;
+
 // Display list recording
 void begin_display_list(uint8_t* buf, uint32_t size);
 uint32_t end_display_list();
 bool in_display_list();
 
-// Drain the internal FIFO buffer through the command processor
+// Ensure all buffered commands have been processed.
 void drain();
 
 // Internal buffer inspection
@@ -87,3 +124,11 @@ uint32_t get_buffer_size();
 void clear_buffer();
 
 } // namespace aurora::gx::fifo
+
+extern "C" {
+// The scan finish_display_list runs on a called list, for callers that cache its answer per list.
+bool AuroraDisplayListNeedsPromptPublish(const void* data, uint32_t size);
+// Supplies that answer for the next GXCallDisplayList of exactly this data and size on the GX
+// producer thread, which then skips the scan. Any other list ignores and clears it.
+void AuroraHintDisplayListPromptPublish(const void* data, uint32_t size, bool promptPublish);
+}

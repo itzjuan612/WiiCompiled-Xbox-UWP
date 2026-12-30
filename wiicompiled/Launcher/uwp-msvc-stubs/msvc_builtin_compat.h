@@ -40,6 +40,11 @@
 // __cpuid_count -> __cpuidex, and host_cpu_baseline.cpp includes it directly. Force-including
 // it here would break every TU (C1083) since the name is only needed by that one file.
 
+// Only C++ translation units see the GNU-style builtin shims: C dependencies
+// (zlib-ng in particular) detect and define their own Microsoft fallbacks,
+// which a pre-included macro of the same name would break.
+#ifdef __cplusplus
+
 // --- 2) Leading/trailing zero + popcount ------------------------------------
 // MSVC's __lzcnt/__tzcnt are undefined on 0 input; the _BitScan* family is
 // well-defined (returns 0 when no bit is set). We fold the 0-case explicitly so
@@ -113,6 +118,33 @@ static inline unsigned mkw_msvc_popcount32u(unsigned x)
 #ifndef __builtin_rotateleft16
 #define __builtin_rotateleft16(x, n) _rotl16((unsigned short)(x), (unsigned)(n))
 #endif
+
+// --- 4) Branch hints, traps, prefetch, floating comparisons -----------------
+// These are used by newer runtime/aurora code paths. Keep them C-compatible
+// (this header is force-included into C and C++ TUs alike).
+#ifndef __builtin_expect
+#define __builtin_expect(expr, expected) (expr)
+#endif
+#ifndef __builtin_unreachable
+#define __builtin_unreachable() __assume(0)
+#endif
+#ifndef __builtin_trap
+#define __builtin_trap() abort()
+#endif
+#ifndef __builtin_prefetch
+#define __builtin_prefetch(...) ((void)0)
+#endif
+#ifndef __builtin_isunordered
+#define __builtin_isunordered(a, b) (((a) != (a)) || ((b) != (b)))
+#endif
+#ifndef __builtin_isgreater
+#define __builtin_isgreater(a, b) ((a) > (b))
+#endif
+#ifndef __builtin_islessgreater
+#define __builtin_islessgreater(a, b) (((a) < (b)) || ((a) > (b)))
+#endif
+
+#endif  // __cplusplus
 
 #endif  // _M_X64 || _M_ARM64
 #endif  // _MSC_VER

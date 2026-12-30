@@ -7,6 +7,7 @@
 # Local tooling state
 .codegraph/
 .serena/
+msvc-junctions/
 
 # Personal runtime configuration (console paths, controller bindings)
 /Config.toml

@@ -10,20 +10,17 @@
 #if defined(_MSC_VER)
 #include <intrin.h>
 #ifndef __cpuid_count
-// GCC/Clang: void __cpuid_count(unsigned int leaf, unsigned int subleaf,
-//                               unsigned int* eax, unsigned int* ebx,
-//                               unsigned int* ecx, unsigned int* edx);
-// MSVC:       void __cpuidex(int* cpuInfo, int leaf, int subleaf);
-static inline void __cpuid_count(unsigned int leaf, unsigned int subleaf,
-                                 unsigned int* eax, unsigned int* ebx,
-                                 unsigned int* ecx, unsigned int* edx) {
-    int buf[4] = {0, 0, 0, 0};
-    __cpuidex(buf, (int)leaf, (int)subleaf);
-    if (eax) *eax = (unsigned int)buf[0];
-    if (ebx) *ebx = (unsigned int)buf[1];
-    if (ecx) *ecx = (unsigned int)buf[2];
-    if (edx) *edx = (unsigned int)buf[3];
-}
+// GCC/Clang's <cpuid.h> defines __cpuid_count as a macro that writes through its
+// last four lvalue arguments; mirror that spelling for MSVC's __cpuidex.
+#define __cpuid_count(leaf, subleaf, eax, ebx, ecx, edx) \
+    do { \
+        int _mkw_cpuid_buf[4] = {0, 0, 0, 0}; \
+        __cpuidex(_mkw_cpuid_buf, (int)(leaf), (int)(subleaf)); \
+        (eax) = (unsigned int)_mkw_cpuid_buf[0]; \
+        (ebx) = (unsigned int)_mkw_cpuid_buf[1]; \
+        (ecx) = (unsigned int)_mkw_cpuid_buf[2]; \
+        (edx) = (unsigned int)_mkw_cpuid_buf[3]; \
+    } while (0)
 #endif
 #endif  // _MSC_VER
 

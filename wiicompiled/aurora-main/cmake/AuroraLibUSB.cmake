@@ -7,12 +7,27 @@
 include(FetchContent)
 FetchContent_Declare(libusb
   URL "https://github.com/libusb/libusb/releases/download/v${AURORA_LIBUSB_VERSION}/libusb-${AURORA_LIBUSB_VERSION}.tar.bz2"
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  DOWNLOAD_EXTRACT_TIMESTAMP FALSE
 )
 # Upstream ships no CMakeLists.txt, so this only populates the source tree.
 FetchContent_MakeAvailable(libusb)
 
 set(_libusb_root "${libusb_SOURCE_DIR}/libusb")
+
+# Skip Windows' failed descriptor placeholder before libusb queries its hub port.
+# Keep the offline dependency tree untouched.
+set(_winusb_source "${_libusb_root}/os/windows_winusb.c")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_winusb_source}")
+file(READ "${_winusb_source}" _winusb)
+set(_anchor "// We use the GEN pass to detect driverless devices...")
+string(REPLACE "${_anchor}" "if (aurora_failed_usb_descriptor(dev_id)) continue;\n\t\t\t\t${_anchor}"
+  _patched_winusb "${_winusb}")
+if(_patched_winusb STREQUAL _winusb)
+  message(FATAL_ERROR "The libusb Windows enumeration patch no longer applies")
+endif()
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/windows_winusb.c"
+  CONTENT "#include \"windows_device_filter.h\"\n${_patched_winusb}" @ONLY)
+
 add_library(usb-1.0 STATIC
   "${_libusb_root}/core.c"
   "${_libusb_root}/descriptor.c"
@@ -24,7 +39,7 @@ add_library(usb-1.0 STATIC
   "${_libusb_root}/os/threads_windows.c"
   "${_libusb_root}/os/windows_common.c"
   "${_libusb_root}/os/windows_usbdk.c"
-  "${_libusb_root}/os/windows_winusb.c"
+  "${CMAKE_CURRENT_BINARY_DIR}/windows_winusb.c"
 )
 target_include_directories(usb-1.0
   PUBLIC "${_libusb_root}"

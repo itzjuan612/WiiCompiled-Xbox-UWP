@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using Translator.Core.Disassembly;
 using Translator.Core.Ir;
+using Translator.Core.Mods;
 
 namespace Translator.Core.Lifting;
 
@@ -16,10 +17,13 @@ public sealed partial class PpcLifter
         IReadOnlyList<PpcInstruction> instructions,
         bool allowUnsupported = false,
         uint? functionEntryPoint = null,
-        IReadOnlySet<uint>? knownFunctionEntryPoints = null)
+        IReadOnlySet<uint>? knownFunctionEntryPoints = null,
+        bool allowAdjustedReturns = false)
     {
         var validAddresses = new HashSet<uint>(instructions.Select(i => i.Address));
         var instructionsByAddress = instructions.ToDictionary(i => i.Address);
+        var lrMatchingBctrReturns = ContinuationPlanner.FindLrMatchingBctrReturns(
+            instructions, functionEntryPoint, allowAdjustedReturns);
         var result = new List<LiftedInstruction>(instructions.Count);
         foreach (var ins in instructions)
         {
@@ -27,6 +31,7 @@ public sealed partial class PpcLifter
                 ins,
                 validAddresses,
                 instructionsByAddress,
+                lrMatchingBctrReturns,
                 allowUnsupported,
                 functionEntryPoint,
                 knownFunctionEntryPoints);
@@ -81,6 +86,7 @@ public sealed partial class PpcLifter
         PpcInstruction ins,
         HashSet<uint> validAddresses,
         IReadOnlyDictionary<uint, PpcInstruction> instructionsByAddress,
+        IReadOnlySet<uint> lrMatchingBctrReturns,
         bool allowUnsupported,
         uint? functionEntryPoint,
         IReadOnlySet<uint>? knownFunctionEntryPoints)
@@ -690,10 +696,11 @@ public sealed partial class PpcLifter
                     var rawInstr = ReadRawInstruction(ins);
                     var bo = (int)((rawInstr >> 21) & 0x1F);
                     var bi = (int)((rawInstr >> 16) & 0x1F);
-                    var fallthrough = $"0x{ins.EndAddress:X8}";
-                    var targetLabel = mnemonic == "bcctr"
-                        ? $"indirect_ctr_{ins.Address:X8}"
-                        : $"call_ctr_{ins.Address:X8}_{ins.EndAddress:X8}";
+                    var linked = mnemonic == "bcctrl";
+                    var targetLabel = linked
+                        ? $"call_ctr_{ins.Address:X8}_{ins.EndAddress:X8}"
+                        : $"indirect_ctr_{ins.Address:X8}";
+                    var fallthrough = linked ? LinkedFallthroughLabel(ins) : $"0x{ins.EndAddress:X8}";
 
                     return new[] { new IrBranch("raw", targetLabel, fallthrough, BuildBoConditionExpression(bo, bi, allowCtr: false)) };
                 }
@@ -705,7 +712,15 @@ public sealed partial class PpcLifter
                         .Distinct()
                         .Select(addr => new IrJumpTableCase(addr, $"0x{addr:X8}"))
                         .ToList();
-                    return new IrInstruction[] { new IrJumpTable("ctr", cases) };
+                    return new IrInstruction[] { new IrJumpTable("ctr", cases, ins.JumpTableBoundIsGuessed) };
+                }
+
+                if (lrMatchingBctrReturns.Contains(ins.Address))
+                {
+                    // CTR is statically proven on all reaching paths to equal LR (e.g.
+                    // mflr r12; [addi r12, r12, N; mtlr r12;] mtctr r12; bctr), so this
+                    // bctr is semantically a return rather than an indirect jump.
+                    return new[] { new IrReturn(null) };
                 }
 
                 // bctr (without link) is an indirect JUMP, not a call.
@@ -716,7 +731,8 @@ public sealed partial class PpcLifter
                 return new[] { new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Imm(MaskUimm(ParseImmediate(operands[2]))), "or") };
 
             case "nor" when operands.Count == 3:
-                return new[] { new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Register(operands[2]), "nor") };
+            case "nor." when operands.Count == 3:
+                return BinWithCrFlag(Reg(0), IrValue.Register(Reg(1)), IrValue.Register(Reg(2)), "nor", mnemonic.EndsWith('.'));
 
             case "nand" when operands.Count == 3:
                 return new[] { new IrBinary(operands[0], IrValue.Register(operands[1]), IrValue.Register(operands[2]), "nand") };
@@ -1942,6 +1958,16 @@ public sealed partial class PpcLifter
                     new IrCall(string.Empty, TargetLabel(ins, validAddresses, preferFallthrough: false), blArgs) 
                 };
 
+            case "bltl":
+            case "bgtl":
+            case "beql":
+            case "bsol":
+            case "bgel":
+            case "blel":
+            case "bnel":
+            case "bnsl":
+            case "bdnzl":
+            case "bdzl":
             case "bcl":
                 {
                     var rawInstr = ReadRawInstruction(ins);
@@ -1955,6 +1981,7 @@ public sealed partial class PpcLifter
                     {
                         instructions.Add(new IrBinary("ctr", IrValue.Register("ctr"), IrValue.Imm(-1), "add"));
                     }
+                    instructions.Add(new IrAssign("lr", IrValue.Imm((int)ins.EndAddress)));
                     instructions.Add(new IrBranch("raw", linkedTarget, fallthrough, BuildBoConditionExpression(bo, bi, allowCtr: true)));
                     return instructions;
                 }
@@ -1976,14 +2003,13 @@ public sealed partial class PpcLifter
                     var rawInstr = ReadRawInstruction(ins);
                     var bo = (int)((rawInstr >> 21) & 0x1F);
                     var bi = (int)((rawInstr >> 16) & 0x1F);
-                    var fallthrough = $"0x{ins.EndAddress:X8}";
                     var targetLabel = $"call_lr_{ins.Address:X8}_{ins.EndAddress:X8}";
                     var instructions = new List<IrInstruction>();
                     if ((bo & 0x04) == 0)
                     {
                         instructions.Add(new IrBinary("ctr", IrValue.Register("ctr"), IrValue.Imm(-1), "add"));
                     }
-                    instructions.Add(new IrBranch("raw", targetLabel, fallthrough, BuildBoConditionExpression(bo, bi, allowCtr: true)));
+                    instructions.Add(new IrBranch("raw", targetLabel, LinkedFallthroughLabel(ins), BuildBoConditionExpression(bo, bi, allowCtr: true)));
                     return instructions;
                 }
 
@@ -2002,10 +2028,9 @@ public sealed partial class PpcLifter
                         crField = NormalizeRegister(crOp.Name);
                     }
 
-                    var fallthrough = $"0x{ins.EndAddress:X8}";
                     var targetLabel = $"call_lr_{ins.Address:X8}_{ins.EndAddress:X8}";
                     var cond = mnemonic.Replace("lrl", string.Empty, StringComparison.OrdinalIgnoreCase);
-                    return new[] { new IrBranch(cond, targetLabel, fallthrough, crField) };
+                    return new[] { new IrBranch(cond, targetLabel, LinkedFallthroughLabel(ins), crField) };
                 }
 
             case "bne":
@@ -3030,6 +3055,10 @@ private static string TargetLabel(PpcInstruction ins, HashSet<uint> validAddress
     }
     return $"0x{target:X8}";
 }
+
+    // Not-taken path of a linked conditional branch: LR still receives the return address.
+    private static string LinkedFallthroughLabel(PpcInstruction ins) =>
+        $"link_branch_{ins.EndAddress:X8}_{ins.EndAddress:X8}";
 
     private static string BuildBoConditionExpression(int bo, int bi, bool allowCtr)
     {

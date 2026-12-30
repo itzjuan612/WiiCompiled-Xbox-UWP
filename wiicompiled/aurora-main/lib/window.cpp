@@ -1,14 +1,20 @@
+#include "video.hpp"
 #include "window.hpp"
 
 #ifdef AURORA_ENABLE_GX
 #include "imgui.hpp"
 #include "webgpu/gpu.hpp"
 #endif
-#include "input.hpp"
+#include "gamepad.hpp"
+#include "input/router.hpp"
+#include "input/sdl_input.hpp"
 #include "internal.hpp"
 
 #include <aurora/aurora.h>
 #include <aurora/event.h>
+
+#include <mutex>
+#include <optional>
 #include <aurora/gfx.h>
 #include <aurora/render_size_limits.hpp>
 #include <SDL3/SDL_error.h>
@@ -22,15 +28,10 @@
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_pixels.h>
-// WINAPI_FAMILY_PARTITION (a Windows SDK / mingw-w64 macro) is used below to
-// gate desktop-only code. Include its header explicitly and only where it
-// exists: the UWP/MSVC build gets it from the SDK shared\ dir and the native
-// llvm-mingw build from the mingw-w64 runtime (there it is the identity macro
-// WINAPI_FAMILY_PARTITION(x) x with WINAPI_PARTITION_DESKTOP true on desktop,
-// i.e. the historical native semantics). Without it the macro is undefined on
-// this TU's include path (the windows.h include that used to provide it moved
-// below the first use in commit 1a354e7).
+#include <tracy/Tracy.hpp>
 #if defined(_WIN32)
+// Explicit include: WINAPI_FAMILY_PARTITION (Windows SDK / mingw-w64) is used below to gate
+// desktop-only code.
 #include <winapifamily.h>
 #endif
 
@@ -46,26 +47,40 @@ extern "C" void Android_UnlockActivityMutex(void);
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <deque>
+#include <string>
 #include <vector>
 
+#ifdef AURORA_ENABLE_RMLUI
+#include "rmlui.hpp"
+#endif
+#include "time_internal.hpp"
 #include "dolphin/vi/vi_internal.hpp"
 
 namespace aurora::window {
 namespace {
-Module Log("aurora::window");
+constexpr Module Log{"aurora::window"};
 
 SDL_Window* g_window;
 SDL_Renderer* g_renderer;
 float g_frameBufferScale = 0.f;
-bool g_frameBufferAspectFit = true;
-bool g_presentSurfaceFill = false;
-int g_presentAspectWidth = 0;
-int g_presentAspectHeight = 0;
+std::atomic_bool g_frameBufferAspectFit = true;
+std::atomic_bool g_forceAspect169{false};
+std::atomic_bool g_presentSurfaceFill = false;
+std::atomic<float> g_presentAspect{0.f};
 AuroraWindowSize g_windowSize;
 std::vector<AuroraEvent> g_events;
+std::deque<std::string> g_eventStrings;
 std::atomic_bool g_backgrounded = false;
+std::atomic_bool g_windowShown = false;
 std::atomic_bool g_nativeResizePending = false;
+// Render-target changes requested by window events, applied by the GX producer at frame begin.
+std::mutex g_pendingSurfaceMutex;
+std::optional<AuroraWindowSize> g_pendingSwapchainSize;
+std::atomic_bool g_pendingSurfaceRefresh = false;
 std::atomic<AuroraDisplayMode> g_displayMode{AURORA_DISPLAY_MODE_WINDOWED};
+std::atomic_uint64_t g_refreshPeriodNanos = 0;
 #if defined(SDL_PLATFORM_ANDROID)
 std::atomic_bool g_surfaceReady = false;
 #else
@@ -173,6 +188,66 @@ bool query_native_client_size(uint32_t& width, uint32_t& height) noexcept {
   return false;
 }
 
+void update_mouse_pointer() {
+	gamepad::set_mouse_pointer(0, 0, false);
+	if (g_window == nullptr || SDL_GetMouseFocus() != g_window) {
+		return;
+	}
+
+	const auto size = get_window_size();
+	if (size.width == 0 || size.height == 0 || size.native_fb_width == 0 || size.native_fb_height == 0) {
+		return;
+	}
+
+	float x = 0;
+	float y = 0;
+	SDL_GetMouseState(&x, &y);
+	x *= static_cast<float>(size.native_fb_width) / size.width;
+	y *= static_cast<float>(size.native_fb_height) / size.height;
+
+	float left = 0;
+	float top = 0;
+	float width = static_cast<float>(size.native_fb_width);
+	float height = static_cast<float>(size.native_fb_height);
+#ifdef AURORA_ENABLE_GX
+	const auto& source = webgpu::present_source();
+	const auto viewport = webgpu::calculate_present_viewport(size.native_fb_width, size.native_fb_height,
+		source.size.width, source.size.height);
+	left = viewport.left;
+	top = viewport.top;
+	width = viewport.width;
+	height = viewport.height;
+#endif
+	if (width <= 0 || height <= 0) {
+		return;
+	}
+
+	const bool inside = x >= left && y >= top && x < left + width && y < top + height;
+	gamepad::set_mouse_pointer(2 * (x - left) / width - 1, 2 * (y - top) / height - 1, inside);
+}
+
+
+void retain_event_strings(SDL_Event& event) {
+  switch (event.type) {
+  case SDL_EVENT_DROP_BEGIN:
+  case SDL_EVENT_DROP_FILE:
+  case SDL_EVENT_DROP_TEXT:
+  case SDL_EVENT_DROP_COMPLETE:
+  case SDL_EVENT_DROP_POSITION:
+    break;
+  default:
+    return;
+  }
+  if (event.drop.source != nullptr) {
+    g_eventStrings.emplace_back(event.drop.source);
+    event.drop.source = g_eventStrings.back().c_str();
+  }
+  if (event.drop.data != nullptr) {
+    g_eventStrings.emplace_back(event.drop.data);
+    event.drop.data = g_eventStrings.back().c_str();
+  }
+}
+
 bool operator==(const AuroraWindowSize& lhs, const AuroraWindowSize& rhs) {
   return lhs.width == rhs.width && lhs.height == rhs.height && lhs.fb_width == rhs.fb_width &&
          lhs.fb_height == rhs.fb_height && lhs.native_fb_height == rhs.native_fb_height &&
@@ -188,13 +263,21 @@ Vec2<int> scale_frame_buffer_to_aspect(int w, int h, float scale, float aspect) 
   return {static_cast<int>(size.width), static_cast<int>(size.height)};
 }
 
+void update_refresh_period() noexcept {
+  const SDL_DisplayID display = g_window != nullptr ? SDL_GetDisplayForWindow(g_window) : 0;
+  const SDL_DisplayMode* mode = display != 0 ? SDL_GetCurrentDisplayMode(display) : nullptr;
+  uint64_t period = 0;
+  if (mode != nullptr && mode->refresh_rate_numerator > 0 && mode->refresh_rate_denominator > 0) {
+    period = static_cast<uint64_t>(mode->refresh_rate_denominator) * 1'000'000'000ull /
+             static_cast<uint64_t>(mode->refresh_rate_numerator);
+  } else if (mode != nullptr && mode->refresh_rate > 0.f) {
+    period = static_cast<uint64_t>(1e9 / mode->refresh_rate);
+  }
+  g_refreshPeriodNanos.store(period, std::memory_order_relaxed);
+}
+
 void resize_swapchain() noexcept {
-#if defined(SDL_PLATFORM_ANDROID)
-  SurfaceLock surfaceLock;
-#endif
-  // Consume only requests that preceded this synchronization; a native resize arriving mid-rebuild
-  // stays flagged for the next ordered frame boundary.
-  g_nativeResizePending.exchange(false, std::memory_order_acq_rel);
+  update_refresh_period();
   const auto size = get_window_size();
   if (size == g_windowSize) {
     return;
@@ -211,9 +294,42 @@ void resize_swapchain() noexcept {
     SDL_SetRenderScale(g_renderer, size.scale, size.scale);
   }
 #ifdef AURORA_ENABLE_GX
-  webgpu::resize_swapchain(size.fb_width, size.fb_height, size.native_fb_width, size.native_fb_height);
+  std::lock_guard lock{g_pendingSurfaceMutex};
+  g_pendingSwapchainSize = size;
 #endif
 }
+
+} // namespace
+
+bool on_primary_display() noexcept {
+#if defined(_WIN32) && WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+  if (g_nativeWindowHandle == nullptr) {
+    return false;
+  }
+  const HMONITOR monitor = MonitorFromWindow(g_nativeWindowHandle, MONITOR_DEFAULTTONULL);
+  return monitor != nullptr && monitor == MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+#else
+  return false;
+#endif
+}
+
+void apply_pending_surface_changes() noexcept {
+#ifdef AURORA_ENABLE_GX
+  std::optional<AuroraWindowSize> size;
+  {
+    std::lock_guard lock{g_pendingSurfaceMutex};
+    size.swap(g_pendingSwapchainSize);
+  }
+  if (size) {
+    webgpu::resize_swapchain(size->fb_width, size->fb_height, size->native_fb_width, size->native_fb_height);
+  }
+  if (g_pendingSurfaceRefresh.exchange(false, std::memory_order_acq_rel)) {
+    webgpu::refresh_surface(false);
+  }
+#endif
+}
+
+namespace {
 
 void set_window_icon() noexcept {
   if (g_config.iconRGBA8 == nullptr) {
@@ -223,28 +339,32 @@ void set_window_icon() noexcept {
       SDL_CreateSurfaceFrom(static_cast<int>(g_config.iconWidth), static_cast<int>(g_config.iconHeight),
                             SDL_GetPixelFormatForMasks(32, 0x000000ff, 0x0000ff00, 0x00ff0000, 0xff000000),
                             g_config.iconRGBA8, static_cast<int>(4 * g_config.iconWidth));
-  ASSERT(iconSurface != nullptr, "Failed to create icon surface: {}", SDL_GetError());
+  AURORA_ASSERT(iconSurface != nullptr, "Failed to create icon surface: {}", SDL_GetError());
   TRY_WARN(SDL_SetWindowIcon(g_window, iconSurface), "Failed to set window icon: {}", SDL_GetError());
   SDL_DestroySurface(iconSurface);
 }
 
+bool targets_primary_window(const SDL_Event* event) noexcept {
+  const SDL_Window* eventWindow = SDL_GetWindowFromEvent(event);
+  return eventWindow == nullptr || eventWindow == g_window;
+}
+
 bool SDLCALL lifecycle_event_watch(void*, SDL_Event* event) {
-  switch (event->type) {
-  case SDL_EVENT_WINDOW_RESIZED:
-  case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
-  case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
-    g_nativeResizePending.store(true, std::memory_order_release);
-    break;
+  if (targets_primary_window(event)) {
+    switch (event->type) {
 #if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_APPLE)
-  case SDL_EVENT_WINDOW_MINIMIZED:
-    g_backgrounded.store(true, std::memory_order_relaxed);
-    break;
-  case SDL_EVENT_WINDOW_RESTORED:
-    g_backgrounded.store(false, std::memory_order_relaxed);
-    break;
+    case SDL_EVENT_WINDOW_MINIMIZED:
+      time::internal::set_pause_reason(time::internal::PauseReason::Background, true);
+      g_backgrounded.store(true, std::memory_order_relaxed);
+      break;
+    case SDL_EVENT_WINDOW_RESTORED:
+      g_backgrounded.store(false, std::memory_order_relaxed);
+      time::internal::set_pause_reason(time::internal::PauseReason::Background, false);
+      break;
 #endif
-  default:
-    break;
+    default:
+      break;
+    }
   }
   return true;
 }
@@ -255,6 +375,7 @@ void sync_paused() {
     return;
   }
   g_lastPaused = paused;
+  time::internal::set_pause_reason(time::internal::PauseReason::Window, paused);
   g_events.push_back(AuroraEvent{
       .type = paused ? AURORA_PAUSED : AURORA_UNPAUSED,
   });
@@ -270,9 +391,36 @@ bool is_alt_enter_event(const SDL_Event& event) noexcept {
 }
 
 void process_event(SDL_Event& event) {
+  const bool primaryWindow = targets_primary_window(&event);
+  switch (event.type) {
+  case SDL_EVENT_KEY_DOWN:
+  case SDL_EVENT_KEY_UP:
+  case SDL_EVENT_MOUSE_MOTION:
+  case SDL_EVENT_MOUSE_BUTTON_DOWN:
+  case SDL_EVENT_MOUSE_BUTTON_UP:
+  case SDL_EVENT_MOUSE_WHEEL:
+	if (primaryWindow) {
+		video::notify_input();
+	}
+	break;
+  case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+  case SDL_EVENT_GAMEPAD_BUTTON_UP:
+  case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+	video::notify_input();
+	break;
+  default:
+	break;
+  }
+
+  const bool routed = primaryWindow && input::sdl::is_routed_event(event);
+  if (primaryWindow && !routed) {
 #ifdef AURORA_ENABLE_GX
-  imgui::process_event(event);
+    imgui::process_event(event);
 #endif
+#ifdef AURORA_ENABLE_RMLUI
+    rmlui::handle_window_event(event);
+#endif
+  }
 
   switch (event.type) {
   case SDL_EVENT_KEY_DOWN:
@@ -281,7 +429,18 @@ void process_event(SDL_Event& event) {
       g_nativeResizePending.store(true, std::memory_order_release);
     }
     break;
+  case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+    update_refresh_period();
+    break;
+  case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+    if (primaryWindow) {
+      update_refresh_period();
+    }
+    break;
   case SDL_EVENT_WINDOW_MOVED: {
+    if (!primaryWindow) {
+      break;
+    }
     g_events.push_back(AuroraEvent{
         .type = AURORA_WINDOW_MOVED,
         .windowPos = {.x = event.window.data1, .y = event.window.data2},
@@ -289,6 +448,10 @@ void process_event(SDL_Event& event) {
     break;
   }
   case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: {
+    if (!primaryWindow) {
+      break;
+    }
+    resize_swapchain();
     g_events.push_back(AuroraEvent{
         .type = AURORA_DISPLAY_SCALE_CHANGED,
         .windowSize = get_window_size(),
@@ -297,6 +460,10 @@ void process_event(SDL_Event& event) {
   }
   case SDL_EVENT_WINDOW_RESIZED:
   case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
+    if (!primaryWindow) {
+      break;
+    }
+    resize_swapchain();
     g_events.push_back(AuroraEvent{
         .type = AURORA_WINDOW_RESIZED,
         .windowSize = get_window_size(),
@@ -304,32 +471,51 @@ void process_event(SDL_Event& event) {
     break;
   }
   case SDL_EVENT_GAMEPAD_ADDED: {
-    auto instance = input::add_controller(event.gdevice.which);
+    auto instance = gamepad::add_controller(event.gdevice.which);
+    if (instance != 0 && instance != static_cast<SDL_JoystickID>(-1)) {
+      input::sdl::gamepad_added(instance);
+    }
     g_events.push_back(AuroraEvent{
         .type = AURORA_CONTROLLER_ADDED,
         .controller = instance,
     });
     break;
   }
-  case SDL_EVENT_GAMEPAD_REMAPPED: {
-    if (input::refresh_controller(event.gdevice.which)) {
-      g_events.push_back(AuroraEvent{
-          .type = AURORA_CONTROLLER_ADDED,
-          .controller = event.gdevice.which,
-      });
-    }
-    break;
-  }
   case SDL_EVENT_GAMEPAD_REMOVED: {
-    input::remove_controller(event.gdevice.which);
+    input::sdl::gamepad_removed(event.gdevice.which);
+    gamepad::remove_controller(event.gdevice.which);
     g_events.push_back(AuroraEvent{
         .type = AURORA_CONTROLLER_REMOVED,
         .controller = event.gdevice.which,
     });
     break;
   }
+  case SDL_EVENT_GAMEPAD_REMAPPED:
+    input::sdl::gamepad_remapped(event.gdevice.which);
+    // The default PAD table depends on the gamepad type, which a new mapping can change.
+    if (gamepad::refresh_controller(event.gdevice.which)) {
+      g_events.push_back(AuroraEvent{
+          .type = AURORA_CONTROLLER_ADDED,
+          .controller = event.gdevice.which,
+      });
+    }
+    break;
   case SDL_EVENT_MOUSE_WHEEL:
-    input::set_mouse_scroll(event.wheel.x, event.wheel.y);
+    if (primaryWindow) {
+      gamepad::set_mouse_scroll(event.wheel.x, event.wheel.y);
+    }
+    break;
+  case SDL_EVENT_WINDOW_FOCUS_LOST:
+    if (primaryWindow) {
+      input::detail::focus_lost();
+    }
+    break;
+  case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+    if (primaryWindow) {
+      g_events.push_back(AuroraEvent{
+          .type = AURORA_EXIT,
+      });
+    }
     break;
   case SDL_EVENT_QUIT:
     g_events.push_back(AuroraEvent{
@@ -338,20 +524,26 @@ void process_event(SDL_Event& event) {
     break;
   default:
     if (event.type == g_sdlCustomEventsStart + CustomEvent::FutureResize) {
-      // The request flag is set before this wakeup is queued. Renderer resource mutation belongs to
-      // begin/end_frame_impl, which may be running on the frame worker.
+      // Queue the new size here; the GX producer applies it at the next frame boundary.
+      resize_swapchain();
       g_events.push_back(AuroraEvent{
           .type = AURORA_WINDOW_RESIZED,
           .windowSize = get_window_size(),
       });
     } else if (event.type == g_sdlCustomEventsStart + CustomEvent::RefreshSurface) {
-      // This event only wakes the window loop; the frame worker applies the pending surface
-      // configuration at its next ordered frame boundary.
+      // Refresh surface (vsync changed)
+      g_pendingSurfaceRefresh.store(true, std::memory_order_release);
     }
     break;
   }
 
-  sync_paused();
+  if (routed) {
+    input::sdl::dispatch(event);
+  }
+  if (primaryWindow) {
+    sync_paused();
+  }
+  retain_event_strings(event);
   g_events.push_back(AuroraEvent{
       .type = AURORA_SDL_EVENT,
       .sdl = event,
@@ -360,20 +552,36 @@ void process_event(SDL_Event& event) {
 } // namespace
 
 const AuroraEvent* poll_events() {
+  ZoneScoped;
   g_events.clear();
+  g_eventStrings.clear();
+
   SDL_Event event;
   // Clear out the previous scroll values to prevent ghost input
-  input::set_mouse_scroll(0, 0);
+  gamepad::set_mouse_scroll(0, 0);
   if (is_paused()) {
+    ZoneScopedN("SDL_WaitEvent (paused)");
     if (SDL_WaitEvent(&event)) {
       process_event(event);
     } else {
       Log.warn("SDL_WaitEvent failed: {}", SDL_GetError());
     }
   }
-  while (SDL_PollEvent(&event)) {
-    process_event(event);
+  while (true) {
+    bool hasEvent = false;
+    {
+      ZoneScopedN("SDL_PollEvent");
+      hasEvent = SDL_PollEvent(&event);
+    }
+    if (hasEvent) {
+      process_event(event);
+    } else {
+      break;
+    }
   }
+  input::reconcile();
+  input::sdl::update_cursor();
+  update_mouse_pointer();
   g_events.push_back(AuroraEvent{
       .type = AURORA_NONE,
   });
@@ -384,34 +592,15 @@ bool create_window(AuroraBackend backend) {
   SDL_WindowFlags flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
 #if TARGET_OS_IOS || TARGET_OS_TV
   flags |= SDL_WINDOW_FULLSCREEN;
+  if (g_config.startHidden) {
+    flags |= SDL_WINDOW_HIDDEN;
+  }
 #else
   flags |= SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE;
   if (g_config.startFullscreen) {
     flags |= SDL_WINDOW_FULLSCREEN;
   }
 #endif
-  switch (backend) {
-#ifdef AURORA_ENABLE_GX
-#ifdef DAWN_ENABLE_BACKEND_VULKAN
-  case BACKEND_VULKAN:
-    flags |= SDL_WINDOW_VULKAN;
-    break;
-#endif
-#ifdef DAWN_ENABLE_BACKEND_METAL
-  case BACKEND_METAL:
-    flags |= SDL_WINDOW_METAL;
-    break;
-#endif
-#ifdef DAWN_ENABLE_BACKEND_OPENGL
-  case BACKEND_OPENGL:
-  case BACKEND_OPENGLES:
-    flags |= SDL_WINDOW_OPENGL;
-    break;
-#endif
-#endif
-  default:
-    break;
-  }
   auto width = static_cast<Sint32>(g_config.windowWidth);
   auto height = static_cast<Sint32>(g_config.windowHeight);
   if (width == 0 || height == 0) {
@@ -441,12 +630,16 @@ bool create_window(AuroraBackend backend) {
       SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, SDL_GetError());
   TRY(SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, flags), "Failed to set {}: {}",
       SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_GetError());
+  TRY(SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, backend != BACKEND_NULL),
+      "Failed to set {}: {}", SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, SDL_GetError());
+  g_windowShown.store(false, std::memory_order_release);
   g_window = SDL_CreateWindowWithProperties(props);
   if (g_window == nullptr) {
     Log.error("Failed to create window: {}", SDL_GetError());
     return false;
   }
   SDL_SetWindowMinimumSize(g_window, 640, 480);
+  update_refresh_period();
   g_displayMode.store(g_config.startFullscreen ? AURORA_DISPLAY_MODE_BORDERLESS : AURORA_DISPLAY_MODE_WINDOWED,
                       std::memory_order_release);
 #if defined(_WIN32) && WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
@@ -486,11 +679,13 @@ void destroy_window() {
     SDL_DestroyWindow(g_window);
     g_window = nullptr;
   }
+  g_windowShown.store(false, std::memory_order_release);
 }
 
 void show_window() {
   if (g_window != nullptr) {
     TRY_WARN(SDL_ShowWindow(g_window), "Failed to show window: {}", SDL_GetError());
+    g_windowShown.store(true, std::memory_order_release);
   }
 }
 
@@ -499,6 +694,8 @@ bool initialize() {
   TRY(SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight"), "Error setting {}: {}", SDL_HINT_ORIENTATIONS,
       SDL_GetError());
   TRY(SDL_InitSubSystem(SDL_INIT_EVENTS | SDL_INIT_VIDEO), "Error initializing SDL: {}", SDL_GetError());
+  time::internal::set_pause_reason(time::internal::PauseReason::Surface,
+                                   !g_surfaceReady.load(std::memory_order_acquire));
 
 #if !defined(_WIN32) && !defined(__APPLE__)
   TRY(SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0"), "Error setting {}: {}",
@@ -508,6 +705,11 @@ bool initialize() {
       SDL_HINT_SCREENSAVER_INHIBIT_ACTIVITY_NAME, SDL_GetError());
   TRY(SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_GAMECUBE_RUMBLE_BRAKE, "1"), "Error setting {}: {}",
       SDL_HINT_JOYSTICK_HIDAPI_GAMECUBE_RUMBLE_BRAKE, SDL_GetError());
+  // Treat touch and mouse as separate input sources
+  TRY(SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0"), "Error setting {}: {}", SDL_HINT_TOUCH_MOUSE_EVENTS,
+      SDL_GetError());
+  TRY(SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0"), "Error setting {}: {}", SDL_HINT_MOUSE_TOUCH_EVENTS,
+      SDL_GetError());
 
   TRY(SDL_DisableScreenSaver(), "Error disabling screensaver: {}", SDL_GetError());
   if (g_config.allowJoystickBackgroundEvents) {
@@ -535,14 +737,27 @@ AuroraWindowSize get_window_size() {
   int height = 0;
   int native_fb_w = 0;
   int native_fb_h = 0;
-  ASSERT(SDL_GetWindowSize(g_window, &width, &height), "Failed to get window size: {}", SDL_GetError());
-  ASSERT(SDL_GetWindowSizeInPixels(g_window, &native_fb_w, &native_fb_h), "Failed to get window size in pixels: {}",
+  AURORA_ASSERT(SDL_GetWindowSize(g_window, &width, &height), "Failed to get window size: {}", SDL_GetError());
+  AURORA_ASSERT(SDL_GetWindowSizeInPixels(g_window, &native_fb_w, &native_fb_h), "Failed to get window size in pixels: {}",
          SDL_GetError());
 
   int fb_w = native_fb_w;
   int fb_h = native_fb_h;
   const auto [baseW, baseH] = vi::configured_fb_size();
-  if (g_frameBufferAspectFit && baseW > 0 && baseH > 0) {
+  if (g_forceAspect169.load(std::memory_order_acquire) && native_fb_w > 0 && native_fb_h > 0) {
+    if (g_frameBufferScale > 0.f && baseW > 0 && baseH > 0) {
+      const auto [scaledW, scaledH] =
+          scale_frame_buffer_to_aspect(static_cast<int>(baseW), static_cast<int>(baseH),
+                                       g_frameBufferScale, 16.f / 9.f);
+      fb_w = scaledW;
+      fb_h = scaledH;
+    } else {
+      fb_w = std::min(native_fb_w,
+                      std::max(1, static_cast<int>(std::lround(native_fb_h * (16.f / 9.f)))));
+      fb_h = std::min(native_fb_h,
+                      std::max(1, static_cast<int>(std::lround(native_fb_w * (9.f / 16.f)))));
+    }
+  } else if (g_frameBufferAspectFit.load(std::memory_order_acquire) && baseW > 0 && baseH > 0) {
     float renderScale = g_frameBufferScale > 0.f ? g_frameBufferScale : 1.f;
     if (g_frameBufferScale <= 0.f) {
       renderScale = std::min(static_cast<float>(native_fb_w) / static_cast<float>(baseW),
@@ -583,7 +798,7 @@ bool is_paused() noexcept {
   }
   const auto flags = SDL_GetWindowFlags(g_window);
   if ((flags & SDL_WINDOW_HIDDEN) != 0u) {
-    return true;
+    return !g_config.startHidden;
   }
   // Wait until the window has received focus before respecting pauseOnFocusLost
   if (!g_gotFocus) {
@@ -593,34 +808,17 @@ bool is_paused() noexcept {
   return g_config.pauseOnFocusLost && ((flags & SDL_WINDOW_INPUT_FOCUS) == 0u || (flags & SDL_WINDOW_MINIMIZED) != 0u);
 }
 
+bool is_headless() noexcept { return g_config.startHidden && !g_windowShown.load(std::memory_order_acquire); }
+
 bool is_presentable() noexcept {
   return g_window != nullptr && !g_backgrounded.load(std::memory_order_acquire) &&
          g_surfaceReady.load(std::memory_order_acquire);
 }
 
-void pump_events() noexcept {
-  if (g_window != nullptr) {
-    SDL_SyncWindow(g_window);
-  }
-  SDL_PumpEvents();
+void set_surface_ready(bool ready) noexcept {
+  g_surfaceReady.store(ready, std::memory_order_release);
+  time::internal::set_pause_reason(time::internal::PauseReason::Surface, !ready);
 }
-
-bool native_resize_pending() noexcept { return g_nativeResizePending.load(std::memory_order_acquire); }
-
-bool native_window_size_matches(uint32_t width, uint32_t height) noexcept {
-  if (g_window == nullptr || width == 0 || height == 0) {
-    return true;
-  }
-  uint32_t nativeWidth = 0;
-  uint32_t nativeHeight = 0;
-  if (query_native_client_size(nativeWidth, nativeHeight)) {
-    return nativeWidth == width && nativeHeight == height;
-  }
-  const auto size = get_window_size();
-  return size.native_fb_width == width && size.native_fb_height == height;
-}
-
-void set_surface_ready(bool ready) noexcept { g_surfaceReady.store(ready, std::memory_order_release); }
 
 SurfaceLock::SurfaceLock() noexcept {
 #if defined(SDL_PLATFORM_ANDROID)
@@ -684,7 +882,11 @@ void set_display_mode(AuroraDisplayMode mode) {
     const SDL_DisplayID display = SDL_GetDisplayForWindow(g_window);
     const SDL_DisplayMode* desktop = display != 0 ? SDL_GetDesktopDisplayMode(display) : nullptr;
     const uint32_t interpolationFps = aurora_get_frame_interpolation_fps();
-    const float targetHz = interpolationFps > 60 ? static_cast<float>(interpolationFps) : 60.0f;
+    // The display's own rate is the one it has on the desktop.
+    const float targetHz = interpolationFps == AURORA_INTERPOLATION_DISPLAY_RATE && desktop != nullptr
+                               ? desktop->refresh_rate
+                           : interpolationFps > 60 ? static_cast<float>(interpolationFps)
+                                                   : 60.0f;
     SDL_DisplayMode closest{};
     if (desktop == nullptr ||
         !SDL_GetClosestFullscreenDisplayMode(display, desktop->w, desktop->h, targetHz, true, &closest)) {
@@ -721,6 +923,8 @@ void set_display_mode(AuroraDisplayMode mode) {
 }
 
 AuroraDisplayMode get_display_mode() { return g_displayMode.load(std::memory_order_acquire); }
+
+uint64_t refresh_period_nanos() noexcept { return g_refreshPeriodNanos.load(std::memory_order_relaxed); }
 
 void set_window_size(uint32_t width, uint32_t height) {
   TRY_WARN(SDL_RestoreWindow(g_window), "Failed to un-maximize window: {}", SDL_GetError());
@@ -768,16 +972,23 @@ void set_frame_buffer_scale(float scale) {
 }
 
 void set_frame_buffer_aspect_fit(bool fit) {
-  if (g_frameBufferAspectFit == fit) {
+  if (g_frameBufferAspectFit.exchange(fit, std::memory_order_acq_rel) == fit) {
     return;
   }
 
-  g_frameBufferAspectFit = fit;
+  request_frame_buffer_resize();
+}
+
+void set_force_aspect_16_9(bool force) {
+  if (g_forceAspect169.load(std::memory_order_relaxed) == force) {
+    return;
+  }
+  g_forceAspect169.store(force, std::memory_order_release);
   request_frame_buffer_resize();
 }
 
 void set_present_surface_fill(bool fill) {
-  g_presentSurfaceFill = fill;
+  g_presentSurfaceFill.store(fill, std::memory_order_release);
 }
 
 void lock_present_aspect_ratio(int width, int height) {
@@ -785,20 +996,19 @@ void lock_present_aspect_ratio(int width, int height) {
     unlock_present_aspect_ratio();
     return;
   }
-  if (g_presentAspectWidth == width && g_presentAspectHeight == height) {
-    return;
-  }
-  g_presentAspectWidth = width;
-  g_presentAspectHeight = height;
+  g_presentAspect.store(static_cast<float>(width) / static_cast<float>(height), std::memory_order_release);
 }
 
 void unlock_present_aspect_ratio() {
-  g_presentAspectWidth = 0;
-  g_presentAspectHeight = 0;
+  g_presentAspect.store(0.f, std::memory_order_release);
 }
 
 bool get_present_aspect_ratio(float& aspect) noexcept {
-  if (g_presentSurfaceFill && g_window != nullptr) {
+  if (g_forceAspect169.load(std::memory_order_acquire)) {
+    aspect = 16.f / 9.f;
+    return true;
+  }
+  if (g_presentSurfaceFill.load(std::memory_order_acquire) && g_window != nullptr) {
     // Queried once per presentation snapshot; use the cached native client size
     // instead of re-entering SDL for a value the window procedure already knows.
     uint32_t nativeWidth = 0;
@@ -814,12 +1024,12 @@ bool get_present_aspect_ratio(float& aspect) noexcept {
       return true;
     }
   }
-  if (g_presentAspectWidth <= 0 || g_presentAspectHeight <= 0) {
+  const float lockedAspect = g_presentAspect.load(std::memory_order_acquire);
+  if (lockedAspect <= 0.f) {
     aspect = 0.f;
     return false;
   }
-  aspect = (static_cast<float>(g_presentAspectWidth) / static_cast<float>(g_presentAspectHeight)) *
-           vi::present_aspect_correction();
+  aspect = lockedAspect * vi::present_aspect_correction();
   return aspect > 0.f;
 }
 
@@ -828,8 +1038,8 @@ void set_background_input(bool value) { SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACK
 } // namespace aurora::window
 
 #if defined(SDL_PLATFORM_ANDROID)
-extern "C" JNIEXPORT void JNICALL Java_org_libsdl_app_SDLSurface_auroraNativeSetSurfaceReady(JNIEnv*, jclass,
-                                                                                             jboolean ready) {
+extern "C" JNIEXPORT void JNICALL Java_dev_encounter_aurora_AuroraSurface_nativeSetSurfaceReady(JNIEnv*, jclass,
+                                                                                                jboolean ready) {
   aurora::window::set_surface_ready(ready == JNI_TRUE);
 }
 #endif

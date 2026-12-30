@@ -1,125 +1,171 @@
 #include "pipeline.hpp"
+#include "frame_interpolation.hpp"
 
-#include "../webgpu/gpu.hpp"
+#include "../gfx/encoding.hpp"
+#include "../gfx/recording.hpp"
+#include "../gfx/resources.hpp"
+#include "../gfx/pipeline_cache.hpp"
+#include "../gfx/resource_cache.hpp"
+
 #include "gx_fmt.hpp"
 #include "shader_info.hpp"
-#include "tracy/Tracy.hpp"
 
-#include <condition_variable>
-#include <memory>
-#include <mutex>
-#include <stdexcept>
+#include <cstddef>
+#include <cstring>
+#include <exception>
 
-#include <absl/container/flat_hash_map.h>
+#include <tracy/Tracy.hpp>
 
 namespace aurora::gx {
-static Module Log("aurora::gx");
+namespace {
+constexpr Module Log{"aurora::gx"};
+}
+
+gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout) {
+  ZoneScoped;
+  try {
+    const auto hash = xxh3_hash(layout.key, xxh3_hash(config, static_cast<HashType>(gfx::ShaderType::GX)));
+    const auto create = [&](const PipelineOptions& options, const char* passName) -> wgpu::RenderPipeline {
+      const auto shader = build_shader(config.shaderConfig, layout, options.dstAlphaMode);
+      if (!shader.Get()) {
+        return {};
+      }
+      const auto label = fmt::format("GX Pipeline {:x} {}", hash, passName);
+      return build_pipeline(config, layout, options, {}, shader, label.c_str());
+    };
+
+    PipelineOptions options{
+        .colorUpdate = config.colorUpdate,
+        .alphaUpdate = config.alphaUpdate,
+        .depthUpdate = config.depthUpdate,
+    };
+    gfx::CompiledPipeline pipeline;
+    if (config.alphaUpdate && config.dstAlpha != UINT32_MAX && config.dstAlpha != 0) {
+      const auto usesSourceAlpha = [](GXBlendFactor factor) {
+        return factor == GX_BL_SRCALPHA || factor == GX_BL_INVSRCALPHA;
+      };
+      const bool needsSourceAlpha = config.colorUpdate && config.blendMode == GX_BM_BLEND &&
+                                    (usesSourceAlpha(config.blendFacSrc) || usesSourceAlpha(config.blendFacDst));
+      if (!needsSourceAlpha) {
+        options.dstAlphaMode = DstAlphaMode::Replace;
+      } else if (webgpu::g_dualSourceBlendingSupported && layout.colorAttachmentCount == 1) {
+        options.dstAlphaMode = DstAlphaMode::DualSource;
+      } else {
+        // Write alpha before RGB, no depth write
+        auto alpha = options;
+        alpha.dstAlphaMode = DstAlphaMode::Replace;
+        alpha.colorUpdate = false;
+        alpha.depthUpdate = false;
+        pipeline.prepass = create(alpha, "alpha");
+        if (!pipeline.prepass) {
+          return {};
+        }
+        options.alphaUpdate = false;
+      }
+    }
+    pipeline.main = create(options, "main");
+    if (!pipeline.main) {
+      return {};
+    }
+    return pipeline;
+  } catch (const std::exception& e) {
+    Log.warn("GX pipeline compilation threw (skipping): {}", e.what());
+    return {};
+  } catch (...) {
+    Log.warn("GX pipeline compilation threw an unknown exception (skipping)");
+    return {};
+  }
+}
 
 namespace {
-struct ShaderConfigHash {
-  size_t operator()(const ShaderConfig& config) const noexcept { return static_cast<size_t>(xxh3_hash(config)); }
+// Pass state set by the previous GX draw, so consecutive draws skip redundant encoder calls and the
+// pipeline cache lookup. Only touched by the thread encoding render passes.
+struct EncodeState {
+  gfx::PipelineRef pipelineRef = 0;
+  gfx::CompiledPipeline pipeline;
+  bool hasImmediates = false;
+  DrawImmediateData immediates;
+  uint32_t uniformOffset = UINT32_MAX;
+  WGPUBindGroup textureBindGroup = nullptr;
+  bool indexBufferBound = false;
+  uint32_t dstAlpha = UINT32_MAX;
 };
-
-struct CachedShaderModule {
-  std::condition_variable ready;
-  wgpu::ShaderModule module;
-  bool compiling = true;
-};
-
-std::mutex sShaderModuleCacheMutex;
-absl::flat_hash_map<ShaderConfig, std::shared_ptr<CachedShaderModule>, ShaderConfigHash> sShaderModuleCache;
-
-wgpu::ShaderModule cached_shader_module(const ShaderConfig& config) {
-  std::shared_ptr<CachedShaderModule> entry;
-  {
-    std::unique_lock lock{sShaderModuleCacheMutex};
-    const auto it = sShaderModuleCache.find(config);
-    if (it == sShaderModuleCache.end()) {
-      entry = std::make_shared<CachedShaderModule>();
-      sShaderModuleCache.emplace(config, entry);
-    } else {
-      entry = it->second;
-      entry->ready.wait(lock, [&] { return !entry->compiling; });
-      return entry->module;
-    }
-  }
-
-  // A shader compile can throw (Dawn/DXC failing under the Series S memory ceiling during a busy
-  // Retro WFC race is the common case). Left unhandled that both terminates the compiling thread
-  // and poisons this cache entry (compiling stays true forever), so every other waiter on the same
-  // config would then hang. Reset + wake waiters and drop the failed entry so a later frame can
-  // retry, then rethrow so the caller records the miss.
-  wgpu::ShaderModule module;
-  try {
-    module = build_shader(config);
-    // build_shader is noexcept: under the Series S memory ceiling Dawn's CreateShaderModule now
-    // logs its uncaptured error and returns a null handle instead of aborting. Treat that as a
-    // compile failure so the catch below drops the poisoned entry (a later frame retries) and the
-    // caller records a miss, rather than caching a dead module that every draw would reuse.
-    if (!module.Get()) {
-      throw std::runtime_error("shader module compilation failed (Dawn returned no module)");
-    }
-  } catch (...) {
-    std::lock_guard lock{sShaderModuleCacheMutex};
-    entry->compiling = false;
-    entry->ready.notify_all();
-    sShaderModuleCache.erase(config);
-    throw;
-  }
-  {
-    std::lock_guard lock{sShaderModuleCacheMutex};
-    entry->module = module;
-    entry->compiling = false;
-  }
-  entry->ready.notify_all();
-  return module;
-}
+EncodeState sEncodeState;
 } // namespace
 
-wgpu::RenderPipeline create_pipeline(const PipelineConfig& config) {
-  ZoneScoped;
-  const auto shader = cached_shader_module(config.shaderConfig);
-  auto pipeline = build_pipeline(config, {}, shader, "GX Pipeline");
-  // Same reasoning as cached_shader_module: a null pipeline is a recoverable per-config failure
-  // (Dawn already logged it), not a reason to tear the process down. Throwing lets the compile
-  // site drop this one pipeline so its draw is skipped this frame and retried when memory frees.
-  if (!pipeline.Get()) {
-    throw std::runtime_error("pipeline build failed (Dawn returned no pipeline)");
-  }
-  return pipeline;
-}
+void reset_encode_state() noexcept { sEncodeState = {}; }
 
-void clear_shader_module_cache() {
-  std::lock_guard lock{sShaderModuleCacheMutex};
-  sShaderModuleCache.clear();
-}
-
-void render(const DrawData& data, const wgpu::RenderPassEncoder& pass, DrawEncodeState& state,
-            bool requireReadyPipeline, const gfx::Range* uniformRangeOverride) {
-  if (!gfx::bind_pipeline(data.pipeline, pass, state.currentPipeline, requireReadyPipeline)) {
-    return;
+void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
+  auto& state = sEncodeState;
+  if (!state.pipeline.main || state.pipelineRef != data.pipeline) {
+    state.pipeline = {};
+    if (!gfx::get_pipeline(data.pipeline, state.pipeline)) {
+      return;
+    }
+    state.pipelineRef = data.pipeline;
   }
-
-  // An interpolated presentation slot re-encodes the identical draw with only this range replaced; overriding here avoids copying the whole DrawData per draw per slot.
-  const gfx::Range& uniformRange = uniformRangeOverride != nullptr ? *uniformRangeOverride : data.uniformRange;
-  const std::array offsets{uniformRange.offset};
-  pass.SetBindGroup(1, gfx::g_uniformBindGroup, offsets.size(), offsets.data());
-  // Resolved when the draw was recorded; see GXBindGroups.
-  if (data.bindGroups.resolvedTextureBindGroup != nullptr &&
-      data.bindGroups.resolvedTextureBindGroup != state.boundTextureBindGroup) {
-    wgpuRenderPassEncoderSetBindGroup(pass.Get(), 2, data.bindGroups.resolvedTextureBindGroup, 0, nullptr);
-    state.boundTextureBindGroup = data.bindGroups.resolvedTextureBindGroup;
+  const auto& pipeline = state.pipeline;
+  const auto& resources = gfx::detail::resources();
+  static_assert(offsetof(DrawImmediateData, vtxStart) == 0 && sizeof(DrawImmediateData::vtxStart) == 4);
+  constexpr size_t vtxStartBytes = sizeof(DrawImmediateData::vtxStart);
+  DrawImmediateData immediateData = data.immediateData;
+  const uint32_t blendedBlock =
+      data.blendedDraw < g_blendedBlocks.size() ? g_blendedBlocks[data.blendedDraw] : NoBlendedCopy;
+  const uint32_t blendedVertices =
+      data.blendedDraw < g_blendedVertices.size() ? g_blendedVertices[data.blendedDraw] : NoBlendedCopy;
+  if (blendedVertices != NoBlendedCopy) {
+    immediateData.vtxStart = blendedVertices;
   }
-  if (data.dstAlpha != UINT32_MAX) {
-    const wgpu::Color color{0.f, 0.f, 0.f, data.dstAlpha / 255.f};
-    pass.SetBlendConstant(&color);
+  if (!state.hasImmediates) {
+    pass.SetImmediates(0, &immediateData, sizeof(immediateData));
+    state.immediates = immediateData;
+    state.hasImmediates = true;
+  } else if (std::memcmp(&state.immediates, &immediateData, sizeof(immediateData)) != 0) {
+    // Immediates persist through the pass, so a draw that only moves its vertex range rewrites just that word.
+    const auto* previous = reinterpret_cast<const uint8_t*>(&state.immediates);
+    const auto* next = reinterpret_cast<const uint8_t*>(&immediateData);
+    if (std::memcmp(previous + vtxStartBytes, next + vtxStartBytes, sizeof(immediateData) - vtxStartBytes) == 0) {
+      pass.SetImmediates(0, &immediateData.vtxStart, vtxStartBytes);
+    } else {
+      pass.SetImmediates(0, &immediateData, sizeof(immediateData));
+    }
+    state.immediates = immediateData;
   }
-  if (!state.indexBufferBound) {
-    // Bound once for the pass; draws select their range with firstIndex below.
-    pass.SetIndexBuffer(gfx::g_indexBuffer, wgpu::IndexFormat::Uint16, 0, wgpu::kWholeSize);
+  const uint32_t uniformOffset = blendedBlock != NoBlendedCopy ? blendedBlock : data.uniformRange.offset;
+  if (uniformOffset != state.uniformOffset) {
+    pass.SetBindGroup(1, resources.uniformBindGroup, 1, &uniformOffset);
+    state.uniformOffset = uniformOffset;
+  }
+  const WGPUBindGroup blendedTextures =
+      data.blendedDraw < g_blendedTextures.size() ? g_blendedTextures[data.blendedDraw] : nullptr;
+  const WGPUBindGroup textures = blendedTextures != nullptr ? blendedTextures : data.textureBindGroup;
+  if (textures != nullptr && textures != state.textureBindGroup) {
+    wgpuRenderPassEncoderSetBindGroup(pass.Get(), 2, textures, 0, nullptr);
+    state.textureBindGroup = textures;
+  }
+  if (data.indexCount != 0 && !state.indexBufferBound) {
+    // Bound whole once per pass; each draw selects its range with firstIndex.
+    pass.SetIndexBuffer(resources.indexBuffer, wgpu::IndexFormat::Uint16);
     state.indexBufferBound = true;
   }
-  pass.DrawIndexed(data.indexCount, data.instanceCount,
-                   static_cast<uint32_t>(data.idxRange.offset / sizeof(uint16_t)));
+  if (data.dstAlpha != UINT32_MAX && data.dstAlpha != state.dstAlpha) {
+    const wgpu::Color color{0.f, 0.f, 0.f, data.dstAlpha / 255.f};
+    pass.SetBlendConstant(&color);
+    state.dstAlpha = data.dstAlpha;
+  }
+  const auto draw = [&] {
+    if (data.indexCount == 0) {
+      pass.Draw(data.vtxCount, data.instanceCount);
+    } else {
+      pass.DrawIndexed(data.indexCount, data.instanceCount, data.idxRange.offset / 2); // Uint16 indices
+    }
+  };
+  if (pipeline.prepass) {
+    gfx::bind_pipeline(pipeline.prepass, pass);
+    draw();
+  }
+  gfx::bind_pipeline(pipeline.main, pass);
+  draw();
 }
+
 } // namespace aurora::gx

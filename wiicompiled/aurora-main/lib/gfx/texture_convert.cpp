@@ -5,10 +5,17 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
-#include <limits>
-#include <optional>
-#include <vector>
+#include <cstring>
+
+#include <tracy/Tracy.hpp>
+
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define AURORA_TEXTURE_CONVERT_SSE2 1
+#elif defined(__ARM_NEON) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define AURORA_TEXTURE_CONVERT_NEON 1
+#endif
 
 namespace aurora::gfx {
 static Module Log("aurora::gfx");
@@ -83,28 +90,18 @@ bool arb_mip_check(uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint
     return false;
   }
 
-  const uint32_t maxMips = max_texture_mip_count(width, height);
-  if (mips > maxMips) {
-    Log.warn("arb_mip_check: mip count {} exceeds the {} levels supported by {}x{}", mips, maxMips, width, height);
-    return false;
-  }
-
-  struct MipLevel {
-    const uint8_t* data;
-    uint32_t width;
-    uint32_t height;
-  };
-  std::vector<MipLevel> levels;
-  levels.reserve(mips);
+  std::array<const uint8_t*, 10> levels{};
+  std::array<uint32_t, 10> widths{};
+  std::array<uint32_t, 10> heights{};
+  CHECK(mips <= levels.size(), "arb_mip_check: unsupported mip count {}", mips);
 
   size_t offset = 0;
   for (uint32_t mip = 0; mip < mips; ++mip) {
     const size_t mipSize = calc_size_rgba8(width, height);
-    if (offset > data.size() || mipSize > data.size() - offset) {
-      Log.warn("arb_mip_check: expected at least {} bytes, got {}", offset + mipSize, data.size());
-      return false;
-    }
-    levels.push_back({data.data() + offset, width, height});
+    CHECK(offset + mipSize <= data.size(), "arb_mip_check: expected {} bytes, got {}", offset + mipSize, data.size());
+    levels[mip] = data.data() + offset;
+    widths[mip] = width;
+    heights[mip] = height;
     offset += mipSize;
     width = std::max(width >> 1, 1u);
     height = std::max(height >> 1, 1u);
@@ -113,11 +110,9 @@ bool arb_mip_check(uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint
   ByteBuffer downscaled;
   float totalDiff = 0.0f;
   for (uint32_t mip = 0; mip + 1 < mips; ++mip) {
-    const uint8_t* src = mip == 0 ? levels[mip].data : downscaled.data();
-    downscaled = downscale(src, levels[mip].width, levels[mip].height, levels[mip + 1].width,
-                           levels[mip + 1].height);
-    totalDiff += avg_diff(levels[mip + 1].data, downscaled.data(), levels[mip + 1].width,
-                          levels[mip + 1].height);
+    const uint8_t* src = mip == 0 ? levels[mip] : downscaled.data();
+    downscaled = downscale(src, widths[mip], heights[mip], widths[mip + 1], heights[mip + 1]);
+    totalDiff += avg_diff(levels[mip + 1], downscaled.data(), widths[mip + 1], heights[mip + 1]);
   }
   return (totalDiff / static_cast<float>(mips - 1)) > kArbMipThreshold;
 }
@@ -153,69 +148,6 @@ static size_t ComputeMippedTexelCount(uint32_t w, uint32_t h, uint32_t mips) {
     ret += w * h;
   }
   return ret;
-}
-
-static std::optional<size_t> RequiredTextureDataSize(u32 format, uint32_t width, uint32_t height, uint32_t mips) {
-  if (width == 0 || height == 0 || mips == 0) {
-    return std::nullopt;
-  }
-
-  uint32_t blockWidth = 1;
-  uint32_t blockHeight = 1;
-  uint32_t blockSize = 0;
-  switch (format) {
-    DEFAULT_FATAL("RequiredTextureDataSize: unknown texture format {}", format);
-  case GX_TF_R8_PC:
-    blockSize = 1;
-    break;
-  case GX_TF_RGBA8_PC:
-    blockSize = 4;
-    break;
-  case GX_TF_I4:
-  case GX_TF_C4:
-  case GX_TF_CMPR:
-    blockWidth = 8;
-    blockHeight = 8;
-    blockSize = 32;
-    break;
-  case GX_TF_I8:
-  case GX_TF_IA4:
-  case GX_TF_C8:
-  case GX_TF_Z8:
-    blockWidth = 8;
-    blockHeight = 4;
-    blockSize = 32;
-    break;
-  case GX_TF_IA8:
-  case GX_TF_RGB565:
-  case GX_TF_RGB5A3:
-  case GX_TF_C14X2:
-  case GX_TF_Z16:
-    blockWidth = 4;
-    blockHeight = 4;
-    blockSize = 32;
-    break;
-  case GX_TF_RGBA8:
-  case GX_TF_Z24X8:
-    blockWidth = 4;
-    blockHeight = 4;
-    blockSize = 64;
-    break;
-  }
-
-  size_t total = 0;
-  for (uint32_t mip = 0; mip < mips; ++mip) {
-    const size_t widthBlocks = (static_cast<size_t>(width) + blockWidth - 1) / blockWidth;
-    const size_t heightBlocks = (static_cast<size_t>(height) + blockHeight - 1) / blockHeight;
-    if (widthBlocks > std::numeric_limits<size_t>::max() / heightBlocks ||
-        widthBlocks * heightBlocks > (std::numeric_limits<size_t>::max() - total) / blockSize) {
-      return std::nullopt;
-    }
-    total += widthBlocks * heightBlocks * blockSize;
-    width = std::max(width >> 1, 1u);
-    height = std::max(height >> 1, 1u);
-  }
-  return total;
 }
 
 template <typename T>
@@ -270,11 +202,11 @@ static ByteBuffer DecodeTiled(uint32_t width, uint32_t height, uint32_t mips, Ar
 }
 
 template <TextureDecoder T>
-static ByteBuffer DecodeLinear(uint32_t width, ArrayRef<uint8_t> data) {
-  ByteBuffer buf{width * sizeof(typename T::Target)};
+static ByteBuffer DecodeLinear(uint32_t texelCount, ArrayRef<uint8_t> data) {
+  ByteBuffer buf{texelCount * sizeof(typename T::Target)};
   auto* target = reinterpret_cast<typename T::Target*>(buf.data());
   const auto* in = reinterpret_cast<const typename T::Source*>(data.data());
-  for (uint32_t x = 0; x < width; ++x) {
+  for (uint32_t x = 0; x < texelCount; ++x) {
     T::decode_texel(target, in, x);
   }
   return buf;
@@ -311,6 +243,129 @@ struct TextureDecoderI8 {
     target[x].g = intensity;
     target[x].b = intensity;
     target[x].a = intensity;
+  }
+};
+
+// Writes `count` I8 texels as RGBA8 (each byte repeated four times).
+static void ExpandI8Row(uint8_t* dst, const uint8_t* src, uint32_t count) {
+#if defined(AURORA_TEXTURE_CONVERT_SSE2)
+  if (count == 8) {
+    const __m128i texels = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src));
+    const __m128i pairs = _mm_unpacklo_epi8(texels, texels);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_unpacklo_epi16(pairs, pairs));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16), _mm_unpackhi_epi16(pairs, pairs));
+    return;
+  }
+#elif defined(AURORA_TEXTURE_CONVERT_NEON)
+  if (count == 8) {
+    const uint8x8_t texels = vld1_u8(src);
+    const uint8x8x4_t rgba{{texels, texels, texels, texels}};
+    vst4_u8(dst, rgba);
+    return;
+  }
+#endif
+  for (uint32_t x = 0; x < count; ++x) {
+    std::memset(dst + x * 4, src[x], 4);
+  }
+}
+
+// GX_TF_I8 detiling with the traversal of DecodeTiled<TextureDecoderI8>: 8x4 tiles of 32 bytes, where partial
+// tiles at the right and bottom edges still consume a whole tile of source. Rgba selects RGBA8 output, otherwise
+// one byte per texel (R8). Writes one level with rows `rowPitch` bytes apart and returns the next level's source.
+constexpr uint32_t I8BlockWidth = 8;
+constexpr uint32_t I8BlockHeight = 4;
+
+template <bool Rgba>
+static const uint8_t* DecodeTiledI8Level(uint32_t w, uint32_t h, const uint8_t* in, uint8_t* dst, size_t rowPitch) {
+  constexpr size_t TexelBytes = Rgba ? 4 : 1;
+  const uint32_t bwidth = (w + (I8BlockWidth - 1)) / I8BlockWidth;
+  const uint32_t bheight = (h + (I8BlockHeight - 1)) / I8BlockHeight;
+  for (uint32_t by = 0; by < bheight; ++by) {
+    const uint32_t baseY = by * I8BlockHeight;
+    const uint32_t numRows = std::min(h - baseY, I8BlockHeight);
+    uint32_t bx = 0;
+    if constexpr (!Rgba) {
+      // Interleave two adjacent tiles into four complete 16-byte rows.
+      if (numRows == I8BlockHeight) {
+        for (; bx + 2 <= w / I8BlockWidth; bx += 2, in += 64) {
+          auto* out = dst + static_cast<size_t>(baseY) * rowPitch + bx * I8BlockWidth;
+#if defined(AURORA_TEXTURE_CONVERT_SSE2)
+          for (size_t y = 0; y < 4; y += 2) {
+            const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + y * 8));
+            const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + y * 8 + 32));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + y * rowPitch), _mm_unpacklo_epi64(a, b));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + (y + 1) * rowPitch), _mm_unpackhi_epi64(a, b));
+          }
+#elif defined(AURORA_TEXTURE_CONVERT_NEON)
+          for (size_t y = 0; y < 4; ++y) {
+            vst1q_u8(out + y * rowPitch, vcombine_u8(vld1_u8(in + y * 8), vld1_u8(in + y * 8 + 32)));
+          }
+#else
+          for (size_t y = 0; y < 4; ++y) {
+            std::memcpy(out + y * rowPitch, in + y * 8, 8);
+            std::memcpy(out + y * rowPitch + 8, in + y * 8 + 32, 8);
+          }
+#endif
+        }
+      }
+    }
+    for (; bx < bwidth; ++bx) {
+      const uint32_t baseX = bx * I8BlockWidth;
+      const uint32_t count = std::min(w - baseX, I8BlockWidth);
+      for (uint32_t y = 0; y < numRows; ++y) {
+        uint8_t* target = dst + static_cast<size_t>(baseY + y) * rowPitch + baseX * TexelBytes;
+        const uint8_t* row = in + y * I8BlockWidth;
+        if constexpr (Rgba) {
+          ExpandI8Row(target, row, count);
+        } else {
+          std::memcpy(target, row, count);
+        }
+      }
+      in += I8BlockWidth * I8BlockHeight;
+    }
+  }
+  return in;
+}
+
+template <bool Rgba>
+static ByteBuffer DecodeTiledI8(uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data) {
+  constexpr size_t TexelBytes = Rgba ? 4 : 1;
+  ByteBuffer buf{ComputeMippedTexelCount(width, height, mips) * TexelBytes};
+
+  uint32_t w = width;
+  uint32_t h = height;
+  uint8_t* targetMip = buf.data();
+  const uint8_t* in = data.data();
+  for (uint32_t mip = 0; mip < mips; ++mip) {
+    in = DecodeTiledI8Level<Rgba>(w, h, in, targetMip, static_cast<size_t>(w) * TexelBytes);
+    targetMip += static_cast<size_t>(w) * h * TexelBytes;
+    if (w > 1) {
+      w /= 2;
+    }
+    if (h > 1) {
+      h /= 2;
+    }
+  }
+
+  return buf;
+}
+
+struct TextureDecoderRG8 {
+  struct Source {
+    uint8_t intensity;
+    uint8_t alpha;
+  };
+  using Target = RGBA8;
+
+  static constexpr uint32_t Frac = 1;
+  static constexpr uint32_t BlockWidth = 1;
+  static constexpr uint32_t BlockHeight = 1;
+
+  static void decode_texel(Target* target, const Source* in, const uint32_t x) {
+    target[x].r = in[x].intensity;
+    target[x].g = in[x].intensity;
+    target[x].b = in[x].intensity;
+    target[x].a = in[x].alpha;
   }
 };
 
@@ -437,21 +492,22 @@ static ByteBuffer BuildRGBA8FromGCN(uint32_t width, uint32_t height, uint32_t mi
     const uint32_t bheight = (h + 3) / 4;
     for (uint32_t by = 0; by < bheight; ++by) {
       const uint32_t baseY = by * 4;
+      const uint32_t numRows = std::min(h - baseY, 4u);
       for (uint32_t bx = 0; bx < bwidth; ++bx) {
         const uint32_t baseX = bx * 4;
+        const uint32_t numCols = std::min(w - baseX, 4u);
         for (uint32_t c = 0; c < 2; ++c) {
           for (uint32_t y = 0; y < 4; ++y) {
-            for (size_t x = 0; x < 4; ++x) {
-              if (baseX + x >= w || baseY + y >= h) {
-                continue;
-              }
+            if (y < numRows) {
               RGBA8* target = targetMip + (baseY + y) * w + baseX;
-              if (c != 0) {
-                target[x].g = in[x * 2];
-                target[x].b = in[x * 2 + 1];
-              } else {
-                target[x].a = in[x * 2];
-                target[x].r = in[x * 2 + 1];
+              for (uint32_t x = 0; x < numCols; ++x) {
+                if (c != 0) {
+                  target[x].g = in[x * 2];
+                  target[x].b = in[x * 2 + 1];
+                } else {
+                  target[x].a = in[x * 2];
+                  target[x].r = in[x * 2 + 1];
+                }
               }
             }
             in += 8;
@@ -554,46 +610,123 @@ static ByteBuffer BuildRGBA8FromCMPR(uint32_t width, uint32_t height, uint32_t m
   return buf;
 }
 
+static ByteBuffer BuildRGBA8FromBC1(uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data) {
+  const size_t texelCount = ComputeMippedTexelCount(width, height, mips);
+  ByteBuffer buf{sizeof(RGBA8) * texelCount};
+
+  uint32_t h = height;
+  uint32_t w = width;
+  uint8_t* dst = buf.data();
+  const uint8_t* src = data.data();
+  for (uint32_t mip = 0; mip < mips; ++mip) {
+    for (uint32_t yy = 0; yy < h; yy += 4) {
+      for (uint32_t xx = 0; xx < w; xx += 4) {
+        const uint16_t color1 = *reinterpret_cast<const uint16_t*>(src);
+        const uint16_t color2 = *reinterpret_cast<const uint16_t*>(src + 2);
+        const uint32_t indices = *reinterpret_cast<const uint32_t*>(src + 4);
+        src += 8;
+
+        std::array<uint8_t, 16> colorTable{};
+
+        colorTable[0] = ExpandTo8<5>(static_cast<uint8_t>((color1 >> 11) & 0x1F));
+        colorTable[1] = ExpandTo8<6>(static_cast<uint8_t>((color1 >> 5) & 0x3F));
+        colorTable[2] = ExpandTo8<5>(static_cast<uint8_t>(color1 & 0x1F));
+        colorTable[3] = 0xFF;
+
+        colorTable[4] = ExpandTo8<5>(static_cast<uint8_t>((color2 >> 11) & 0x1F));
+        colorTable[5] = ExpandTo8<6>(static_cast<uint8_t>((color2 >> 5) & 0x3F));
+        colorTable[6] = ExpandTo8<5>(static_cast<uint8_t>(color2 & 0x1F));
+        colorTable[7] = 0xFF;
+        if (color1 > color2) {
+          colorTable[8] = S3TCBlend(colorTable[4], colorTable[0]);
+          colorTable[9] = S3TCBlend(colorTable[5], colorTable[1]);
+          colorTable[10] = S3TCBlend(colorTable[6], colorTable[2]);
+          colorTable[11] = 0xFF;
+
+          colorTable[12] = S3TCBlend(colorTable[0], colorTable[4]);
+          colorTable[13] = S3TCBlend(colorTable[1], colorTable[5]);
+          colorTable[14] = S3TCBlend(colorTable[2], colorTable[6]);
+          colorTable[15] = 0xFF;
+        } else {
+          colorTable[8] = HalfBlend(colorTable[0], colorTable[4]);
+          colorTable[9] = HalfBlend(colorTable[1], colorTable[5]);
+          colorTable[10] = HalfBlend(colorTable[2], colorTable[6]);
+          colorTable[11] = 0xFF;
+
+          colorTable[12] = 0;
+          colorTable[13] = 0;
+          colorTable[14] = 0;
+          colorTable[15] = 0;
+        }
+
+        for (uint32_t y = 0; y < 4; ++y) {
+          for (uint32_t x = 0; x < 4; ++x) {
+            if (xx + x >= w || yy + y >= h) {
+              continue;
+            }
+            const uint32_t index = (indices >> (2 * (y * 4 + x))) & 3;
+            uint8_t* dstOffs = dst + ((yy + y) * w + (xx + x)) * 4;
+            const uint8_t* colorTableOffs = &colorTable[static_cast<size_t>(index) * 4];
+            memcpy(dstOffs, colorTableOffs, 4);
+          }
+        }
+      }
+    }
+    dst += w * h * 4;
+    if (w > 1) {
+      w /= 2;
+    }
+    if (h > 1) {
+      h /= 2;
+    }
+  }
+
+  return buf;
+}
+
 ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data) {
-  const uint32_t maxMips = max_texture_mip_count(width, height);
-  const uint32_t safeMips = std::clamp(mips, 1u, maxMips);
-  if (safeMips != mips) {
-    Log.warn("convert_texture: clamping mip count {} to {} for {}x{} texture", mips, safeMips, width, height);
-    mips = safeMips;
-  }
+  return convert_texture(format, to_wgpu(format), width, height, mips, data);
+}
 
-  const auto requiredDataSize = RequiredTextureDataSize(format, width, height, mips);
-  if (!requiredDataSize) {
-    Log.warn("convert_texture: invalid {}x{} texture with {} mip levels", width, height, mips);
-    return {};
-  }
-  if (*requiredDataSize > data.size()) {
-    Log.warn("convert_texture: invalid data size {} for {}x{} texture with {} mip levels (expected at least {} bytes)",
-             data.size(), width, height, mips, *requiredDataSize);
-    return {};
-  }
-
+ConvertedTexture convert_texture(u32 format, wgpu::TextureFormat targetFormat, uint32_t width, uint32_t height,
+                                 uint32_t mips, ArrayRef<uint8_t> data) {
+  ZoneScoped;
   ByteBuffer converted;
   switch (format) {
     DEFAULT_FATAL("convert_texture: unknown texture format {}", format);
   case GX_TF_R8_PC:
-    converted = DecodeLinear<TextureDecoderI8>(static_cast<uint32_t>(ComputeMippedTexelCount(width, height, mips)),
-                                                data);
-    break;
+    if (!uses_direct_texture_upload(format)) {
+      converted =
+          DecodeLinear<TextureDecoderI8>(static_cast<uint32_t>(ComputeMippedTexelCount(width, height, mips)), data);
+      break;
+    }
+    return {.format = to_wgpu(format), .width = width, .height = height, .mips = mips};
+  case GX_TF_RG8_PC:
+    if (!uses_direct_texture_upload(format)) {
+      converted =
+          DecodeLinear<TextureDecoderRG8>(static_cast<uint32_t>(ComputeMippedTexelCount(width, height, mips)), data);
+      break;
+    }
+    return {.format = to_wgpu(format), .width = width, .height = height, .mips = mips};
   case GX_TF_RGBA8_PC:
-    return {}; // No conversion
+    return {.format = to_wgpu(format), .width = width, .height = height, .mips = mips};
+  case GX_TF_BC1_PC:
+    if (uses_direct_texture_upload(format)) {
+      return {.format = to_wgpu(format), .width = width, .height = height, .mips = mips};
+    }
+    converted = BuildRGBA8FromBC1(width, height, mips, data);
+    break;
   case GX_TF_I4:
     converted = DecodeTiled<TextureDecoderI4>(width, height, mips, data);
     break;
   case GX_TF_I8:
-  case GX_TF_Z8:
-    converted = DecodeTiled<TextureDecoderI8>(width, height, mips, data);
+    converted = targetFormat == wgpu::TextureFormat::R8Unorm ? DecodeTiledI8<false>(width, height, mips, data)
+                                                             : DecodeTiledI8<true>(width, height, mips, data);
     break;
   case GX_TF_IA4:
     converted = DecodeTiled<TextureDecoderIA4>(width, height, mips, data);
     break;
   case GX_TF_IA8:
-  case GX_TF_Z16:
     converted = DecodeTiled<TextureDecoderIA8>(width, height, mips, data);
     break;
   case GX_TF_C4:
@@ -612,20 +745,18 @@ ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, ui
     converted = DecodeTiled<TextureDecoderRGB5A3>(width, height, mips, data);
     break;
   case GX_TF_RGBA8:
-  case GX_TF_Z24X8:
     converted = BuildRGBA8FromGCN(width, height, mips, data);
     break;
   case GX_TF_CMPR:
     converted = BuildRGBA8FromCMPR(width, height, mips, data);
     break;
   }
-  const auto wgpuFormat = to_wgpu(format);
   bool hasArbitraryMips = false;
-  if (wgpuFormat == wgpu::TextureFormat::RGBA8Unorm && mips > 1) {
+  if (!is_pc_texture_format(format) && targetFormat == wgpu::TextureFormat::RGBA8Unorm && mips > 1) {
     hasArbitraryMips = arb_mip_check(width, height, mips, converted);
   }
   return {
-      .format = wgpuFormat,
+      .format = targetFormat,
       .width = width,
       .height = height,
       .mips = mips,
@@ -634,14 +765,22 @@ ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, ui
   };
 }
 
-ConvertedTexture convert_tlut(u32 format, uint32_t width, ArrayRef<uint8_t> data) {
-  const size_t requiredDataSize = static_cast<size_t>(width) * sizeof(uint16_t);
-  if (requiredDataSize > data.size()) {
-    Log.warn("convert_tlut: invalid data size {} for {} entries (expected at least {} bytes)", data.size(), width,
-             requiredDataSize);
-    return {};
-  }
+size_t i8_tiled_size(uint32_t width, uint32_t height) noexcept {
+  const size_t bwidth = (static_cast<size_t>(width) + (I8BlockWidth - 1)) / I8BlockWidth;
+  const size_t bheight = (static_cast<size_t>(height) + (I8BlockHeight - 1)) / I8BlockHeight;
+  return bwidth * bheight * I8BlockWidth * I8BlockHeight;
+}
 
+void decode_i8_level(bool rgba, uint32_t width, uint32_t height, const uint8_t* data, uint8_t* dst,
+                     size_t rowPitch) noexcept {
+  if (rgba) {
+    DecodeTiledI8Level<true>(width, height, data, dst, rowPitch);
+  } else {
+    DecodeTiledI8Level<false>(width, height, data, dst, rowPitch);
+  }
+}
+
+ConvertedTexture convert_tlut(u32 format, uint32_t width, ArrayRef<uint8_t> data) {
   ByteBuffer converted;
   switch (format) {
     DEFAULT_FATAL("convert_tlut: unsupported tlut format {}", format);
@@ -683,7 +822,6 @@ ConvertedTexture convert_texture_palette(u32 textureFormat, uint32_t width, uint
   if (indices.data.empty()) {
     return {};
   }
-  mips = indices.mips;
   const auto palette = convert_tlut(tlut_texture_format(tlutFormat), tlutEntries, tlutData);
   if (palette.data.empty()) {
     return {};
@@ -693,11 +831,11 @@ ConvertedTexture convert_texture_palette(u32 textureFormat, uint32_t width, uint
   pixels.reserve_extra(indices.data.size() / sizeof(u16) * 4);
 
   const auto* indexData = reinterpret_cast<const u16*>(indices.data.data());
-  const uint32_t baseWidth = width;
-  const uint32_t baseHeight = height;
   size_t offset = 0;
+  uint32_t mipWidth = width;
+  uint32_t mipHeight = height;
   for (u32 mip = 0; mip < mips; ++mip) {
-    const size_t pixelCount = static_cast<size_t>(width) * height;
+    const size_t pixelCount = static_cast<size_t>(mipWidth) * mipHeight;
     for (size_t i = 0; i < pixelCount; ++i) {
       const u32 index = indexData[offset + i];
       if (index >= tlutEntries) {
@@ -709,15 +847,15 @@ ConvertedTexture convert_texture_palette(u32 textureFormat, uint32_t width, uint
       pixels.append(palette.data.data() + src, 4);
     }
     offset += pixelCount;
-    width = std::max(width >> 1, 1u);
-    height = std::max(height >> 1, 1u);
+    mipWidth = std::max(mipWidth >> 1, 1u);
+    mipHeight = std::max(mipHeight >> 1, 1u);
   }
 
-  bool hasArbitraryMips = arb_mip_check(baseWidth, baseHeight, mips, pixels);
+  bool hasArbitraryMips = arb_mip_check(width, height, mips, pixels);
   return {
       .format = wgpu::TextureFormat::RGBA8Unorm,
-      .width = baseWidth,
-      .height = baseHeight,
+      .width = width,
+      .height = height,
       .mips = mips,
       .data = std::move(pixels),
       .hasArbitraryMips = hasArbitraryMips,

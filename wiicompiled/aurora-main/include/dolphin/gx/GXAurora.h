@@ -2,67 +2,156 @@
 #define DOLPHIN_GXAURORA_H
 
 #include <dolphin/types.h>
+#include <dolphin/gx/GXEnum.h>
 
 #if __cplusplus
 extern "C" {
 #endif
 
 //
-// Subcommands for GX_LOAD_AURORA.
+// Subcommands for GX_AURORA.
 //
 
 /**
  * Sets the actual render viewport in native framebuffer coordinates.
  * Must be followed by six f32 values: left, top, width, height, nearz, farz.
  */
-#define GX_LOAD_AURORA_VIEWPORT_RENDER 0x0001
+#define GX_AURORA_LOAD_VIEWPORT_RENDER 0x0001
 
 /**
  * Sets the actual render scissor in native framebuffer coordinates.
  * Must be followed by four u32 values: left, top, width, height.
  */
-#define GX_LOAD_AURORA_SCISSOR_RENDER 0x0002
+#define GX_AURORA_LOAD_SCISSOR_RENDER 0x0002
+
+/**
+ * Loads a full 4x4 projection matrix, bypassing GXSetProjection's 6-parameter
+ * hardware encoding. Must be followed by sixteen f32 values in row-major order.
+ */
+#define GX_AURORA_LOAD_PROJECTION_FULL 0x0003
 
 /**
  * Aurora equivalent of CP_REG_ARRAYBASE_ID: sets the base address and size of a vertex array.
  * This command must be followed by a 64-bit memory address, 32-bit size, and 1-byte little-endian flag.
  * The index of the vertex array is given by the lowest 4 bits of the command ID,
- * e.g. writing GX_LOAD_AURORA_ARRAYBASE + 5 will set the vertex array for the sixth vertex attribute.
+ * e.g. writing GX_AURORA_LOAD_ARRAYBASE + 5 will set the vertex array for the sixth vertex attribute.
  * To set strides, use the normal CP_REG_ARRAYSTRIDE_ID register.
  */
-#define GX_LOAD_AURORA_ARRAYBASE 0x0010
+#define GX_AURORA_LOAD_ARRAYBASE 0x0010
 
 /**
  * Pushes a debug group to the backend graphics API. These may show in debugging tools such as RenderDoc.
  * Must be followed by a u16 string length and that many UTF-8 characters (no null terminator required).
  * It is considered an error to have unpopped debug groups at the end of the frame. They will be automatically cleared.
  */
-#define GX_LOAD_AURORA_DEBUG_GROUP_PUSH 0x0020
+#define GX_AURORA_DEBUG_GROUP_PUSH 0x0020
 
 /**
  * Pops a previously pushed debug group.
  * Followed by nothing.
  */
-#define GX_LOAD_AURORA_DEBUG_GROUP_POP 0x0021
+#define GX_AURORA_DEBUG_GROUP_POP 0x0021
 
 /**
  * Sends a debug marker to the backend graphics API.
  * Must be followed by a u16 string length and that many UTF-8 characters (no null terminator required).
  */
-#define GX_LOAD_AURORA_DEBUG_MARKER_INSERT 0x0022
+#define GX_AURORA_DEBUG_MARKER_INSERT 0x0022
 
-#define GX_LOAD_AURORA_TEXOBJ 0x0030
+#define GX_AURORA_LOAD_TEXOBJ 0x0030
 
-#define GX_LOAD_AURORA_TLUT 0x0031
+#define GX_AURORA_LOAD_TLUT 0x0031
 
-#define GX_LOAD_AURORA_DESTROY_TEXOBJ 0x0032
+#define GX_AURORA_DESTROY_TEXOBJ 0x0032
 
-#define GX_LOAD_AURORA_DESTROY_TLUT 0x0033
+#define GX_AURORA_DESTROY_TLUT 0x0033
 
-#define GX_LOAD_AURORA_DESTROY_COPY_TEX 0x0034
+#define GX_AURORA_DESTROY_COPY_TEX 0x0034
 
-#define GX_LOAD_AURORA_INVALIDATE_TEX_ALL 0x0035
+#define GX_AURORA_LOAD_COPY_SRC 0x0035
 
+#define GX_AURORA_LOAD_COPY_DST 0x0036
+
+#define GX_AURORA_LOAD_COPY_DEST 0x0037
+
+#define GX_AURORA_BEGIN_OFFSCREEN 0x0039
+
+#define GX_AURORA_END_OFFSCREEN 0x003A
+
+#define GX_AURORA_LOAD_TEX_POINTER 0x003B
+
+#define GX_AURORA_LOAD_TLUT_POINTER 0x003C
+
+/**
+ * Draw primitives with the vertex count derived from a byte length, as written by
+ * GXBegin(prim, fmt, GX_AUTO). Must be followed by a u8 draw opcode (vtxfmt|prim),
+ * a u32 vertex data byte length, then that many bytes of vertex data. The byte length
+ * must be a whole multiple of the current vertex size or zero (no draw).
+ */
+#define GX_AURORA_DRAW_SIZED 0x0040
+
+/**
+ * Draw pre-merged triangles with a prebuilt index buffer, as written by the display
+ * list optimizer (aurora::gx::dl::optimize). Must be followed by a u8 draw opcode
+ * (vtxfmt | GX_TRIANGLES), a u16 vertex count, a u32 index count, that many u16
+ * indices, then vertex count * vertex size bytes of packed vertex data. Index data
+ * is always host-endian regardless of stream endianness.
+ */
+#define GX_AURORA_DRAW_INDEXED 0x0041
+
+/** Sets whether subsequent draws wait for pipeline compilation. Followed by a u8 boolean. */
+#define GX_AURORA_SET_DRAWS_BLOCKING 0x0042
+
+/** Revalidates cached texture and TLUT sources against guest memory on next use. No payload. */
+#define GX_AURORA_INVALIDATE_TEX_ALL 0x0043
+
+/**
+ * Says where in memory the position matrix in a slot was loaded from. Must be followed by a u8 slot (0-9) and a u64
+ * address, after the load itself. See GXSetPosMtxSource.
+ */
+#define GX_AURORA_MTX_SOURCE 0x0044
+
+/**
+ * Says which object the next quad belongs to. Must be followed by a u64 key. See GXSetVertexOwner.
+ */
+#define GX_AURORA_VERTEX_OWNER 0x0045
+
+/**
+ * Says which object the matrices in the GX_POS_MTX_ARRAY belong to. Must be followed by a u64 object, 0 for unknown.
+ * See GXSetPosMtxArrayObject.
+ */
+#define GX_AURORA_MTX_ARRAY_OBJECT 0x0046
+
+/**
+ * Asynchronous readback of EFB points.
+ *
+ * Command format:
+ *   u64 stream
+ *   u64 sequence
+ *   u32 count
+ *   u8  alphaReadMode            GXAlphaReadMode
+ *   count times:
+ *     u64 key
+ *     u8  kind                   AuroraReadbackPeekKind
+ *     u16 x
+ *     u16 y
+ */
+#define GX_AURORA_READBACK_CAPTURE_PEEKS 0x0050
+
+/**
+ * Asynchronous readback of texture copies.
+ *
+ * Command format:
+ *   u64 stream
+ *   u64 sequence
+ *   u32 count
+ *   count times:
+ *     u64 key
+ *     u64 src                    GXCopyTex dest address
+ */
+#define GX_AURORA_READBACK_CAPTURE_COPIES 0x0051
+
+#define GX2_SET_POLYGON_OFFSET 0x1000
 
 /*
  * Debug marker stuff
@@ -88,6 +177,7 @@ typedef enum _AuroraViewportPolicy {
   AURORA_VIEWPORT_FIT = 0,     // Preserve logical aspect in the content framebuffer
   AURORA_VIEWPORT_STRETCH = 1, // Match content framebuffer aspect to the native surface
   AURORA_VIEWPORT_NATIVE = 2,  // Use active framebuffer pixels directly
+  AURORA_VIEWPORT_16_9 = 3,    // Fixed 16:9 content framebuffer, letterboxed to the surface
 } AuroraViewportPolicy;
 
 /**
@@ -101,8 +191,33 @@ void AuroraSetViewportPolicy(AuroraViewportPolicy policy);
  */
 void AuroraGetRenderSize(u32* width, u32* height);
 
-/** Retrieves the current native presentation-surface size, ignoring the GX sizing policy. */
+/**
+ * Returns the native presentation surface size, independent of the GX framebuffer sizing policy.
+ */
 void AuroraGetSurfaceSize(u32* width, u32* height);
+
+/**
+ * Marks the calling thread as the GX producer when it is not the main thread, so GX resource
+ * destructions it issues stay in command-stream order.
+ */
+void AuroraSetGxProducerThread(void);
+
+/**
+ * Applies a raw BP register write in command-stream order.
+ */
+void GXApplyBPReg(u8 reg, u32 value);
+
+/**
+ * Flush pending GX state and wait for FIFO processing without signaling a draw-done callback.
+ */
+void AuroraGXSync(void);
+
+/**
+ * When true, GX draws block and wait for their pipeline compilation to complete, if not already done.
+ * When false, GX draws are skipped if their pipeline is not yet compiled.
+ * Defaults to false ("async pipelines"). Applies to all future draws.
+ */
+void AuroraSetDrawsBlocking(bool blocking);
 
 /**
  * Sets the actual render viewport in native framebuffer coordinates.
@@ -116,15 +231,36 @@ void GXSetViewportRender(f32 left, f32 top, f32 wd, f32 ht, f32 nearz, f32 farz)
  */
 void GXSetScissorRender(u32 left, u32 top, u32 wd, u32 ht);
 
-/** Maps the logical GX viewport and scissor into a centered safe area, for fixed-aspect UI bridges. */
-void GXSetViewportScissorRenderSafeArea(f32 aspect);
+void GX2SetPolygonOffset(f32 mFrontOffset, f32 mFrontScale, f32 mBackOffset, f32 mBackScale, f32 mClamp);
 
-/** Restores the viewport and scissor from logical GX state after GXSetViewportScissorRenderSafeArea. */
-void GXRestoreViewportScissorRender(void);
+/**
+ * Load an arbitrary 4x4 projection matrix, avoiding the 6-parameter hardware encoding.
+ */
+void GXSetProjectionFull(const void* mtx);
 
-/** Sets the texture-copy source in active render-target coordinates, for bridges that already
- *  resolved VI/window scaling. */
-void GXSetTexCopySrcRender(u16 left, u16 top, u16 wd, u16 ht);
+/**
+ * After GXLoadPosMtxImm: where the guest has the matrix. An object mostly keeps its matrices in one place, so frame
+ * interpolation knows by it which of many alike a draw was in the previous frame. Does nothing without interpolation.
+ */
+void GXSetPosMtxSource(u32 id, const void* source);
+
+/**
+ * object uses 47 bits and index uses 16. larger values leave the source unknown.
+ */
+void GXSetPosMtxObject(u32 id, u64 object, u32 index);
+
+/**
+ * After GXSetArray(GX_POS_MTX_ARRAY, ..): the object that the matrices belong to which are loaded from the array by
+ * their index, or 0. Holds until the next call.
+ */
+void GXSetPosMtxArrayObject(u64 object);
+
+/**
+ * Before GXBegin(GX_QUADS, .., 4): the guest has calculated the four corners itself, for an object that `key` tells
+ * from all others as long as it exists, like a particle. Frame interpolation then moves the corners from where that
+ * object's were in the previous frame. Counts for the next draw only, and does nothing without interpolation.
+ */
+void GXSetVertexOwner(u64 key);
 
 /**
  * Create an offscreen framebuffer and switch rendering to it.
@@ -139,7 +275,112 @@ void GXCreateFrameBuffer(u32 width, u32 height);
  */
 void GXRestoreFrameBuffer(void);
 
-void GXApplyBPReg(u8 reg, u32 value);
+/*
+ * Asynchronous readback APIs
+ *
+ * On original hardware, GXPeekZ and GXPeekARGB read the EFB contents directly, and GXCopyTex writes directly to
+ * CPU-visible memory. On modern hardware, GPU work is broadly asynchronous and attempting to read data back right away
+ * would stall our main thread until the GPU finishes all of its current work and writes the results, leaving the GPU
+ * idle while we finish our current frame.
+ *
+ * Instead of trying to replicate the original behavior, Aurora's readback APIs request data and then allow it to be
+ * read a few frames later, whenever the GPU has finished the work. For most cases, the delay is imperceptible: a
+ * GXPeekZ that determines whether a lens flare is visible will simply have the visibility change delayed by a frame or
+ * two.
+ *
+ * For simplicity's sake, the API is designed for multiple "peeks" or copies to be requested at once, where some games
+ * may call GXPeekZ or GXCopyTex back-to-back for different points or formats/regions. Aurora will dispatch and deliver
+ * the results in one go.
+ *
+ * To use it:
+ * 1. Create a stream for each logical consumer, such as a lens flare probe.
+ * 2. Where the game reads the data, first collect the results of an earlier capture with Get, then
+ *    request a new one with Capture. A capture uses the EFB's contents at that point in the frame.
+ * 3. Expect no results at first. Keep the previous value or use a default.
+ *
+ * Each item has a key that you choose and keep stable across frames, such as an actor ID. Results are
+ * looked up by key. A stream only holds the results (and therefore keys) of its most recent completed capture.
+ *
+ *   // Once:
+ *   AuroraReadbackStream stream = AuroraReadbackCreateStream();
+ *
+ *   // Each frame, where the game used to call GXPeekZ:
+ *   u32 depth[2];
+ *   AuroraReadbackDest results[] = {
+ *       {0, &depth[0], sizeof(u32)},
+ *       {1, &depth[1], sizeof(u32)},
+ *   };
+ *   if (AuroraReadbackGet(stream, results, 2)) {
+ *     for (int i = 0; i < 2; ++i) {
+ *       if (results[i].found) {
+ *         visible[i] = depth[i] == 0xFFFFFF;
+ *       }
+ *     }
+ *   }
+ *   const AuroraReadbackPeekRequest points[] = {
+ *       {0, AURORA_READBACK_PEEK_Z, x[0], y[0]},
+ *       {1, AURORA_READBACK_PEEK_Z, x[1], y[1]},
+ *   };
+ *   AuroraReadbackCapturePeeks(stream, points, 2);
+ */
+
+/** Identifies a readback stream. 0 is never a valid stream. */
+typedef u64 AuroraReadbackStream;
+
+typedef enum _AuroraReadbackPeekKind {
+  AURORA_READBACK_PEEK_Z,    // Depth (GXPeekZ)
+  AURORA_READBACK_PEEK_ARGB, // Color (GXPeekARGB w/ alpha from GXPokeAlphaRead)
+} AuroraReadbackPeekKind;
+
+typedef struct {
+  u64 key;
+  AuroraReadbackPeekKind kind;
+  u16 x;
+  u16 y;
+} AuroraReadbackPeekRequest;
+
+typedef struct {
+  u64 key;
+  const void* src; // dest passed to GXCopyTex (unique identifier; not a real pointer)
+} AuroraReadbackCopySrc;
+
+typedef struct {
+  u64 key;
+  void* dest;   // Written when key found in the latest completed capture
+  u32 size;     // Exact size of the result: sizeof(u32) for a peek, or the copy's size (see GXGetTexBufferSize)
+  GXBool found; // Set to GX_TRUE when found & written
+} AuroraReadbackDest;
+
+/** Creates a stream for one consumer of readback results. */
+AuroraReadbackStream AuroraReadbackCreateStream();
+void AuroraReadbackDestroyStream(AuroraReadbackStream stream);
+
+/**
+ * Requests EFB values at this point in the frame's rendering.
+ * Values are read back asynchronously and can be retrieved later with AuroraReadbackGet.
+ *
+ * Returns GX_TRUE if the capture was accepted. If GX_FALSE, either readback is unavailable (on this GPU, or with MSAA
+ * enabled), or the request was invalid (and logged).
+ */
+GXBool AuroraReadbackCapturePeeks(AuroraReadbackStream stream, const AuroraReadbackPeekRequest* requests, u32 count);
+
+/**
+ * Requests the data of earlier GXCopyTex calls, as the hardware would have written it to main memory.
+ * Texture data is read back asynchronously and can be retrieved later with AuroraReadbackGet.
+ *
+ * Returns GX_TRUE if the capture was accepted. If GX_FALSE, either readback is unavailable (on this GPU, or with MSAA
+ * enabled), or the request was invalid (and logged).
+ */
+GXBool AuroraReadbackCaptureCopies(AuroraReadbackStream stream, const AuroraReadbackCopySrc* srcs, u32 count);
+
+/**
+ * Retrieves results from the stream's most recent completed capture. A peek result is a u32, as GXPeekZ or GXPeekARGB
+ * returns it; a copy result is the texture data as GXCopyTex would have written it to main memory.
+ *
+ * Returns GX_TRUE if any were found. Each destination's `found` allows you to check individual results. A destination
+ * whose size doesn't match its result is not found (and logged).
+ */
+GXBool AuroraReadbackGet(AuroraReadbackStream stream, AuroraReadbackDest* dests, u32 count);
 
 #if __cplusplus
 }

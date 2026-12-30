@@ -6,12 +6,29 @@
 #include <filesystem>
 #include <memory>
 
+#include "../io.hpp"
 #include "../internal.hpp"
 #include "SRAM.hpp"
 
 namespace aurora::card {
+namespace {
+Module Log("aurora::card");
 
-static void NullFileAccess() { fprintf(stderr, "Attempted to access null file\n"); }
+bool is_supported_card_size(const uint16_t sizeMb) {
+  switch (static_cast<ECardSize>(sizeMb)) {
+  case ECardSize::Card59Mb:
+  case ECardSize::Card123Mb:
+  case ECardSize::Card251Mb:
+  case ECardSize::Card507Mb:
+  case ECardSize::Card1019Mb:
+  case ECardSize::Card2043Mb:
+    return true;
+  }
+  return false;
+}
+
+void null_file_access() { fprintf(stderr, "Attempted to access null file\n"); }
+} // namespace
 
 void CardRawFile::CardHeader::_swapEndian() {
   m_formatTime = bswap(m_formatTime);
@@ -100,6 +117,44 @@ ECardResult CardRawFile::_pumpOpen() {
   return ECardResult::READY;
 }
 
+void CardRawFile::_repairCard() {
+  // The old formatter wrote one block at the data-block count offset, leaving the image four blocks short.
+  constexpr uint32_t MissingBlocks = 4;
+
+  const uint16_t sizeMb = bswap(m_ch.m_sizeMb);
+  if (!is_supported_card_size(sizeMb))
+    return;
+
+  const uint32_t expectedBlocks = static_cast<uint32_t>(sizeMb) * MbitToBlocks;
+  const uintmax_t expectedSize = static_cast<uintmax_t>(expectedBlocks) * BlockSize;
+  const uintmax_t legacySize = expectedSize - MissingBlocks * BlockSize;
+  if (m_fileHandle.fileSize() != legacySize)
+    return;
+
+  if (_pumpOpen() != ECardResult::READY || getError() != ECardResult::READY) {
+    Log.warn("Not repairing legacy raw card image with invalid metadata: {}", io::fs_path_to_string(m_filename));
+    return;
+  }
+
+  const BlockAllocationTable& bat = m_bats[m_currentBat];
+  for (uint32_t block = expectedBlocks - MissingBlocks; block < expectedBlocks; ++block) {
+    if (bat.getNextBlock(static_cast<uint16_t>(block)) != 0) {
+      Log.warn("Not repairing legacy raw card image because missing block {} is allocated: {}", block,
+               io::fs_path_to_string(m_filename));
+      return;
+    }
+  }
+
+  std::array<uint8_t, MissingBlocks * BlockSize> missingBlocks;
+  missingBlocks.fill(0xFF);
+  if (!m_fileHandle.fileWrite(missingBlocks.data(), missingBlocks.size(), legacySize)) {
+    Log.error("Failed to repair legacy raw card image: {}", io::fs_path_to_string(m_filename));
+    return;
+  }
+
+  Log.info("Repaired legacy raw card image: {}", io::fs_path_to_string(m_filename));
+}
+
 void CardRawFile::InitCard(const char* game, const char* maker) {
   m_ch.raw.fill(0xFF);
 
@@ -171,7 +226,7 @@ void CardRawFile::_updateChecksum() {
 
 File* CardRawFile::_fileFromHandle(const FileHandle& fh) const {
   if (!fh) {
-    NullFileAccess();
+    null_file_access();
     return nullptr;
   }
   return const_cast<Directory&>(m_dirs[m_currentDir]).getFile(fh.idx);
@@ -184,15 +239,15 @@ ECardResult CardRawFile::createFile(const char* filename, size_t size, FileHandl
 
   handleOut = {};
 
-  if (size <= 0)
+  if (size == 0 || size % BlockSize != 0)
     return ECardResult::FATAL_ERROR;
   if (strlen(filename) > 32)
     return ECardResult::NAMETOOLONG;
   if (m_dirs[m_currentDir].getFile(m_game, m_maker, filename))
     return ECardResult::EXIST;
-  uint16_t neededBlocks = ROUND_UP_8192(size) / BlockSize;
-  if (neededBlocks > m_bats[m_currentBat].numFreeBlocks())
+  if (size / BlockSize > m_bats[m_currentBat].numFreeBlocks())
     return ECardResult::INSSPACE;
+  const auto neededBlocks = static_cast<uint16_t>(size / BlockSize);
   if (!m_dirs[m_currentDir].hasFreeFile())
     return ECardResult::NOENT;
 
@@ -230,7 +285,7 @@ FileHandle CardRawFile::firstFile() {
 
 FileHandle CardRawFile::nextFile(const FileHandle& cur) {
   if (!cur) {
-    NullFileAccess();
+    null_file_access();
     return {};
   }
 
@@ -265,7 +320,7 @@ void CardRawFile::_deleteFile(File& f, BlockAllocationTable& bat) {
 
 void CardRawFile::deleteFile(const FileHandle& fh) {
   if (!fh) {
-    NullFileAccess();
+    null_file_access();
     return;
   }
   Directory dir = m_dirs[m_currentDir];
@@ -322,17 +377,11 @@ ECardResult CardRawFile::renameFile(const char* oldName, const char* newName) {
     return ECardResult::NOFILE;
   }
 
-  if (File* replF = dir.getFile(m_game, m_maker, newName)) {
-    BlockAllocationTable bat = m_bats[m_currentBat];
-    _deleteFile(*replF, bat);
-    std::memset(f->m_filename, 0, 32);
-    std::strncpy(f->m_filename, newName, 32);
-    _updateDirAndBat(dir, bat);
-  } else {
-    std::memset(f->m_filename, 0, 32);
-    std::strncpy(f->m_filename, newName, 32);
-    _updateDirAndBat(dir, m_bats[m_currentBat]);
+  if (dir.getFile(m_game, m_maker, newName)) {
+    return ECardResult::EXIST;
   }
+  std::strncpy(f->m_filename, newName, CARD_FILENAME_MAX);
+  _updateDirAndBat(dir, m_bats[m_currentBat]);
   return ECardResult::READY;
 }
 
@@ -342,12 +391,28 @@ ECardResult CardRawFile::fileWrite(FileHandle& fh, const void* buf, size_t size)
     return openRes;
 
   if (!fh) {
-    NullFileAccess();
+    null_file_access();
     return ECardResult::NOFILE;
   }
   File* file = m_dirs[m_currentDir].getFile(fh.idx);
-  if (!file)
+  if (!file || file->m_game[0] == 0xFF) {
     return ECardResult::NOFILE;
+  }
+  const size_t dataSize = static_cast<size_t>(file->m_blockCount) * BlockSize;
+  if (fh.offset < 0 || static_cast<size_t>(fh.offset) > dataSize || size > dataSize - fh.offset) {
+    return ECardResult::LIMIT;
+  }
+
+  const auto failWrite = [this](ECardResult result) {
+    if (m_dirty) {
+      open(m_filename);
+    }
+    return result;
+  };
+  auto writer = io::open_atomic_file(m_filename, io::AtomicFileMode::UpdateExisting);
+  if (!writer) {
+    return failWrite(ECardResult::IOERROR);
+  }
 
   /* Block handling is a little different from cache handling,
    * since each block can be in an arbitrary location we must
@@ -363,15 +428,17 @@ ECardResult CardRawFile::fileWrite(FileHandle& fh, const void* buf, size_t size)
   uint32_t blockOffset = fh.offset % BlockSize;
   size_t rem = size;
   while (rem) {
-    if (curBlock == 0xFFFF)
-      return ECardResult::NOFILE;
+    if (curBlock < FSTBlocks || curBlock >= m_maxBlock) {
+      return failWrite(ECardResult::BROKEN);
+    }
 
     size_t cacheSize = rem;
     if (cacheSize + blockOffset > BlockSize)
       cacheSize = BlockSize - blockOffset;
     uint32_t offset = (curBlock * BlockSize) + blockOffset;
-    if (!m_fileHandle.fileWrite(tmpBuf, cacheSize, offset))
-      return ECardResult::FATAL_ERROR;
+    if (!io::write_at(writer.get(), offset, tmpBuf, cacheSize)) {
+      return failWrite(ECardResult::IOERROR);
+    }
     tmpBuf += cacheSize;
     rem -= cacheSize;
     blockOffset += cacheSize;
@@ -380,6 +447,10 @@ ECardResult CardRawFile::fileWrite(FileHandle& fh, const void* buf, size_t size)
       blockOffset = 0;
     }
   }
+  if ((m_dirty && !_writeMetadata(writer.get())) || !writer.commit()) {
+    return failWrite(ECardResult::IOERROR);
+  }
+  m_dirty = false;
   fh.offset += size;
 
   return ECardResult::READY;
@@ -391,7 +462,7 @@ ECardResult CardRawFile::fileRead(FileHandle& fh, void* dst, size_t size) {
     return openRes;
 
   if (!fh) {
-    NullFileAccess();
+    null_file_access();
     return ECardResult::NOFILE;
   }
   File* file = m_dirs[m_currentDir].getFile(fh.idx);
@@ -435,7 +506,7 @@ ECardResult CardRawFile::fileRead(FileHandle& fh, void* dst, size_t size) {
 
 void CardRawFile::seek(FileHandle& fh, int32_t pos, SeekOrigin whence) {
   if (!fh) {
-    NullFileAccess();
+    null_file_access();
     return;
   }
   File* file = m_dirs[m_currentDir].getFile(fh.idx);
@@ -516,7 +587,7 @@ bool CardRawFile::canMove(const FileHandle& fh) const {
 
 ECardResult CardRawFile::getStatus(const FileHandle& fh, CardStat& statOut) const {
   if (!fh) {
-    NullFileAccess();
+    null_file_access();
     return ECardResult::NOFILE;
   }
   return getStatus(fh.idx, statOut);
@@ -534,8 +605,8 @@ ECardResult CardRawFile::getStatus(uint32_t fileNo, CardStat& statOut) const {
   std::strncpy(statOut.x0_fileName, file->m_filename, 32);
   statOut.x20_length = file->m_blockCount * BlockSize;
   statOut.x24_time = file->m_modifiedTime;
-  memmove(statOut.x28_gameName.data(), file->m_game, 4);
-  memmove(statOut.x2c_company.data(), file->m_maker, 4);
+  memmove(statOut.x28_gameName.data(), file->m_game, statOut.x28_gameName.size());
+  memmove(statOut.x2c_company.data(), file->m_maker, statOut.x2c_company.size());
 
   statOut.x2e_bannerFormat = file->m_bannerFlags;
   statOut.x30_iconAddr = file->m_iconAddress;
@@ -577,7 +648,7 @@ ECardResult CardRawFile::getStatus(uint32_t fileNo, CardStat& statOut) const {
 
 ECardResult CardRawFile::setStatus(const FileHandle& fh, const CardStat& stat) {
   if (!fh) {
-    NullFileAccess();
+    null_file_access();
     return ECardResult::NOFILE;
   }
   return setStatus(fh.idx, stat);
@@ -602,6 +673,67 @@ ECardResult CardRawFile::setStatus(uint32_t fileNo, const CardStat& stat) {
   _updateDirAndBat(dir, m_bats[m_currentBat]);
   return ECardResult::READY;
 }
+
+#if 0 // TODO: Async-friendly implementations
+bool Card::copyFileTo(FileHandle& fh, Card& dest)
+{
+    if (!canCopy(fh))
+        return false;
+
+    /* Do a self test to avoid adding a file to itself */
+    if (this == &dest)
+        return false;
+
+    /* Now to add fh */
+    File* toCopy = _fileFromHandle(fh);
+    if (!toCopy)
+        return false;
+
+    /* Check to make sure dest does not already contain fh */
+    FileHandle tmpHandle;
+    dest.openFile(toCopy->m_filename, tmpHandle);
+    if (tmpHandle)
+        return false;
+
+    /* Try to allocate a new file */
+    dest.createFile(toCopy->m_filename, toCopy->m_blockCount * BlockSize, tmpHandle);
+    if (!tmpHandle)
+        return false;
+
+    /* Now copy the file information over */
+    File* copyDest = dest._fileFromHandle(tmpHandle);
+    File copyTmp = *copyDest;
+    *copyDest = *toCopy;
+    copyDest->m_firstBlock = copyTmp.m_firstBlock;
+    copyDest->m_copyCounter++;
+
+    /* Finally lets get the data copied over! */
+    uint32_t len = toCopy->m_blockCount * BlockSize;
+    uint32_t oldPos = tell(fh);
+    seek(fh, 0, SeekOrigin::Begin);
+    while (len > 0)
+    {
+        uint8_t tmp[BlockSize];
+        read(fh, tmp, BlockSize);
+        dest.write(tmpHandle, tmp, BlockSize);
+        len -= BlockSize;
+    }
+
+    seek(fh, oldPos, SeekOrigin::Begin);
+    return true;
+}
+
+bool Card::moveFileTo(FileHandle& fh, Card& dest)
+{
+    if (copyFileTo(fh, dest) && canMove(fh))
+    {
+        deleteFile(fh);
+        return true;
+    }
+
+    return false;
+}
+#endif
 
 void CardRawFile::setCurrentGame(const char* game) {
   if (game == nullptr) {
@@ -672,7 +804,7 @@ void CardRawFile::getFreeBlocks(int32_t& bytesNotUsed, int32_t& filesNotUsed) co
 
 void CardRawFile::getEncoding(uint16_t& encoding) const { encoding = m_ch.m_encoding; }
 
-void CardRawFile::format(ECardSlot id, ECardSize size, EEncoding encoding) {
+ECardResult CardRawFile::format(ECardSlot id, ECardSize size, EEncoding encoding) {
   m_ch.raw.fill(0xFF);
 
   uint64_t rand = static_cast<uint64_t>(getGCTime());
@@ -699,34 +831,21 @@ void CardRawFile::format(ECardSlot id, ECardSize size, EEncoding encoding) {
   m_currentDir = 1;
   m_currentBat = 1;
 
-  m_fileHandle = {};
-  m_fileHandle = FileIO(m_filename, true);
-
-  if (m_fileHandle) {
-    const uint32_t blockCount = (static_cast<uint32_t>(size) * MbitToBlocks) - 5;
-
-    m_tmpCh = m_ch;
-    m_tmpCh._swapEndian();
-    m_fileHandle.fileWrite(m_tmpCh.raw.data(), BlockSize, 0);
-    m_tmpDirs[0] = m_dirs[0];
-    m_tmpDirs[0].swapEndian();
-    m_fileHandle.fileWrite(m_tmpDirs[0].raw.data(), BlockSize, BlockSize * 1);
-    m_tmpDirs[1] = m_dirs[1];
-    m_tmpDirs[1].swapEndian();
-    m_fileHandle.fileWrite(m_tmpDirs[1].raw.data(), BlockSize, BlockSize * 2);
-    m_tmpBats[0] = m_bats[0];
-    m_tmpBats[0].swapEndian();
-    m_fileHandle.fileWrite(m_tmpBats[0].raw.data(), BlockSize, BlockSize * 3);
-    m_tmpBats[1] = m_bats[1];
-    m_tmpBats[1].swapEndian();
-    m_fileHandle.fileWrite(m_tmpBats[1].raw.data(), BlockSize, BlockSize * 4);
-
-    std::unique_ptr<uint8_t[]> dummyBlock;
-    dummyBlock.reset(new uint8_t[BlockSize * blockCount]);
-    memset(dummyBlock.get(), 0xFF, BlockSize * blockCount);
-    m_fileHandle.fileWrite(dummyBlock.get(), BlockSize, BlockSize * blockCount);
-    m_dirty = false;
+  m_dirty = false;
+  auto writer = io::open_atomic_file(m_filename);
+  bool ok = writer && _writeMetadata(writer.get());
+  std::array<uint8_t, BlockSize> emptyBlock;
+  emptyBlock.fill(0xFF);
+  for (uint32_t block = FSTBlocks; ok && block < m_maxBlock; ++block) {
+    ok = io::write_at(writer.get(), block * BlockSize, emptyBlock.data(), emptyBlock.size());
   }
+  if (!ok || !writer.commit()) {
+    open(m_filename);
+    return ECardResult::IOERROR;
+  }
+  m_fileHandle = FileIO{m_filename};
+  m_opened = true;
+  return m_fileHandle ? ECardResult::READY : ECardResult::IOERROR;
 }
 
 ProbeResults CardRawFile::probeCardFile(const std::filesystem::path& filename) {
@@ -736,35 +855,142 @@ ProbeResults CardRawFile::probeCardFile(const std::filesystem::path& filename) {
           BlockSize};
 }
 
-void CardRawFile::commit() {
-  if (!m_dirty)
-    return;
-  if (m_fileHandle) {
-    m_tmpCh = m_ch;
-    m_tmpCh._swapEndian();
-    m_fileHandle.fileWrite(&m_tmpCh, BlockSize, 0);
-    m_tmpDirs[0] = m_dirs[0];
-    m_tmpDirs[0].updateChecksum();
-    m_tmpDirs[0].swapEndian();
-    m_fileHandle.fileWrite(m_tmpDirs[0].raw.data(), BlockSize, BlockSize * 1);
-    m_tmpDirs[1] = m_dirs[1];
-    m_tmpDirs[1].updateChecksum();
-    m_tmpDirs[1].swapEndian();
-    m_fileHandle.fileWrite(m_tmpDirs[1].raw.data(), BlockSize, BlockSize * 2);
-    m_tmpBats[0] = m_bats[0];
-    m_tmpBats[0].updateChecksum();
-    m_tmpBats[0].swapEndian();
-    m_fileHandle.fileWrite(m_tmpBats[0].raw.data(), BlockSize, BlockSize * 3);
-    m_tmpBats[1] = m_bats[1];
-    m_tmpBats[1].updateChecksum();
-    m_tmpBats[1].swapEndian();
-    m_fileHandle.fileWrite(m_tmpBats[1].raw.data(), BlockSize, BlockSize * 4);
-    m_dirty = false;
+size_t CardRawFile::extractGci(const char* filename, void* output, const size_t capacity) {
+  if (filename == nullptr) {
+    return 0;
   }
+  FileHandle handle;
+  if (openFile(filename, handle) != ECardResult::READY) {
+    return 0;
+  }
+
+  const File* file = _fileFromHandle(handle);
+  if (file == nullptr) {
+    return 0;
+  }
+  if (m_maxBlock <= FSTBlocks || file->m_blockCount == 0 || file->m_blockCount > m_maxBlock - FSTBlocks) {
+    return 0;
+  }
+  const size_t required = sizeof(File) + static_cast<size_t>(file->m_blockCount) * BlockSize;
+  if (output == nullptr || capacity < required) {
+    return required;
+  }
+
+  File header = *file;
+  header.swapEndian();
+  std::memcpy(output, &header, sizeof(header));
+  seek(handle, 0, SeekOrigin::Begin);
+  if (fileRead(handle, static_cast<uint8_t*>(output) + sizeof(File), required - sizeof(File)) != ECardResult::READY) {
+    return 0;
+  }
+  return required;
+}
+
+bool CardRawFile::insertGci(const void* data, const size_t size, const bool replace) {
+  if (data == nullptr || size < sizeof(File) || (size - sizeof(File)) % BlockSize != 0) {
+    return false;
+  }
+
+  File imported;
+  std::memcpy(&imported, data, sizeof(imported));
+  imported.swapEndian();
+  const size_t blockCount = (size - sizeof(File)) / BlockSize;
+  if (blockCount == 0 || imported.m_blockCount != blockCount ||
+      std::memchr(imported.m_game, '\0', sizeof(imported.m_game)) != nullptr ||
+      std::memchr(imported.m_maker, '\0', sizeof(imported.m_maker)) != nullptr || imported.m_filename[0] == '\0') {
+    return false;
+  }
+
+  char game[5]{};
+  char maker[3]{};
+  char filename[sizeof(imported.m_filename) + 1]{};
+  std::memcpy(game, imported.m_game, sizeof(imported.m_game));
+  std::memcpy(maker, imported.m_maker, sizeof(imported.m_maker));
+  std::memcpy(filename, imported.m_filename, sizeof(imported.m_filename));
+  std::fill(std::begin(m_game), std::end(m_game), '\0');
+  std::fill(std::begin(m_maker), std::end(m_maker), '\0');
+  std::memcpy(m_game, game, sizeof(imported.m_game));
+  std::memcpy(m_maker, maker, sizeof(imported.m_maker));
+
+  FileHandle existing;
+  const auto existingResult = openFile(filename, existing);
+  if (existingResult == ECardResult::READY) {
+    if (!replace) {
+      return false;
+    }
+    const File* existingFile = _fileFromHandle(existing);
+    if (existingFile == nullptr ||
+        blockCount > static_cast<size_t>(m_bats[m_currentBat].numFreeBlocks()) + existingFile->m_blockCount) {
+      return false;
+    }
+    deleteFile(existing);
+  } else if (existingResult != ECardResult::NOFILE) {
+    return false;
+  }
+
+  FileHandle handle;
+  if (createFile(filename, size - sizeof(File), handle) != ECardResult::READY) {
+    open(m_filename);
+    return false;
+  }
+
+  Directory dir = m_dirs[m_currentDir];
+  File* destination = dir.getFile(handle.idx);
+  if (destination == nullptr) {
+    open(m_filename);
+    return false;
+  }
+  const uint16_t firstBlock = destination->m_firstBlock;
+  *destination = imported;
+  destination->m_firstBlock = firstBlock;
+  destination->m_blockCount = static_cast<uint16_t>(blockCount);
+  _updateDirAndBat(dir, m_bats[m_currentBat]);
+
+  if (fileWrite(handle, static_cast<const uint8_t*>(data) + sizeof(File), size - sizeof(File)) != ECardResult::READY) {
+    return false;
+  }
+  return commit() == ECardResult::READY;
+}
+
+bool CardRawFile::_writeMetadata(SDL_IOStream* stream) {
+  m_tmpCh = m_ch;
+  m_tmpCh._swapEndian();
+  if (!io::write_at(stream, 0, m_tmpCh.raw.data(), BlockSize)) {
+    return false;
+  }
+  for (size_t i = 0; i < m_dirs.size(); ++i) {
+    m_tmpDirs[i] = m_dirs[i];
+    m_tmpDirs[i].updateChecksum();
+    m_tmpDirs[i].swapEndian();
+    if (!io::write_at(stream, BlockSize * (1 + i), m_tmpDirs[i].raw.data(), BlockSize)) {
+      return false;
+    }
+    m_tmpBats[i] = m_bats[i];
+    m_tmpBats[i].updateChecksum();
+    m_tmpBats[i].swapEndian();
+    if (!io::write_at(stream, BlockSize * (3 + i), m_tmpBats[i].raw.data(), BlockSize)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+ECardResult CardRawFile::commit() {
+  if (!m_dirty) {
+    return ECardResult::READY;
+  }
+  auto writer = io::open_atomic_file(m_filename, io::AtomicFileMode::UpdateExisting);
+  if (!writer || !_writeMetadata(writer.get()) || !writer.commit()) {
+    open(m_filename);
+    return ECardResult::IOERROR;
+  }
+  m_dirty = false;
+  return ECardResult::READY;
 }
 
 bool CardRawFile::open(const std::filesystem::path& filepath) {
   m_opened = false;
+  m_dirty = false;
   m_filename = filepath;
   m_fileHandle = FileIO(m_filename);
   if (m_fileHandle) {
@@ -778,6 +1004,7 @@ bool CardRawFile::open(const std::filesystem::path& filepath) {
       return false;
     if (!m_fileHandle.fileRead(m_bats[1].raw.data(), BlockSize, BlockSize * 4))
       return false;
+    _repairCard();
     return true;
   }
   return false;
