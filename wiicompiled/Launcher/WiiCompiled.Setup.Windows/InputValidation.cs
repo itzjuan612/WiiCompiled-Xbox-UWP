@@ -37,32 +37,18 @@ internal static class InputValidation
         {
             GameId = info.GameId,
             InternalName = info.Title,
-            Region = RegionFromGameId(info.GameId),
+            Region = GameFilesProblem.RegionName(info.GameId),
             Revision = info.Revision,
         };
     }
-
-    private static string RegionFromGameId(string gameId) => gameId.Length >= 4
-        ? gameId[3] switch
-        {
-            'P' => "PAL",
-            'E' => "NTSC-U",
-            'J' => "NTSC-J",
-            'K' => "Korea",
-            'W' => "Taiwan",
-            _ => gameId[3].ToString(),
-        }
-        : "Unknown";
 
     /// <summary>The supported release this disc is, or a clear rejection naming every supported one.</summary>
     public static GameRelease EnsureCompatibleDisc(DiscHeader header, PayloadManifest manifest) =>
         manifest.SupportedReleases.FirstOrDefault(release =>
             release.GameId.Equals(header.GameId, StringComparison.OrdinalIgnoreCase))
         ?? throw new InvalidDataException(
-            "This build supports Mario Kart Wii " +
-            string.Join(", ", manifest.SupportedReleases.Select(release =>
-                $"{RegionFromGameId(release.GameId)} ({release.GameId})")) +
-            $". The selected image is {header.GameId} ({header.InternalName}, {header.Region}).");
+            GameFilesProblem.WrongDisc(header.GameId, header.InternalName,
+                manifest.SupportedReleases.Select(release => release.GameId)));
 
     // Forwarding wrappers over WiiCompiled.Setup.Common.RetroWfcPayload that require the game id,
     // so no caller here can silently fall back to one region's payload.

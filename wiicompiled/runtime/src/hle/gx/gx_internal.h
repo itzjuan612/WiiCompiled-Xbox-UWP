@@ -341,7 +341,7 @@ static inline bool IsMatrixIndexAttr(GXAttr attr) noexcept {
 }
 
 static inline uint32_t DecodeCpArrayBaseGuestAddress(uint32_t value) noexcept {
-    constexpr uint32_t kWiiCpPhysicalAddressMask = 0x1fffffffu;
+    constexpr uint32_t kWiiCpPhysicalAddressMask = 0x3fffffffu;  // mkw100: extra RAM 2 ends there
     const uint32_t physical = value & kWiiCpPhysicalAddressMask;
     if (physical == 0) {
         return 0;

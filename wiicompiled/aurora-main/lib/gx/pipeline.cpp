@@ -11,6 +11,7 @@
 #include "shader_info.hpp"
 
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 
@@ -91,15 +92,24 @@ struct EncodeState {
   uint32_t dstAlpha = UINT32_MAX;
 };
 EncodeState sEncodeState;
+constexpr Module RacerLog{"aurora::racer"};
+uint32_t sRacerDraws = 0, sRacerSkipped = 0;
 } // namespace
 
-void reset_encode_state() noexcept { sEncodeState = {}; }
+void reset_encode_state() noexcept {
+  static const bool audit = std::getenv("MKW100_TEST_BATCH_AUDIT") != nullptr;
+  if (sRacerSkipped || (audit && sRacerDraws))
+    RacerLog.info("racer draws encoded {}, pipeline misses {}", sRacerDraws, sRacerSkipped);
+  sRacerDraws = sRacerSkipped = 0;
+  sEncodeState = {};
+}
 
 void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   auto& state = sEncodeState;
   if (!state.pipeline.main || state.pipelineRef != data.pipeline) {
     state.pipeline = {};
     if (!gfx::get_pipeline(data.pipeline, state.pipeline)) {
+      if (data.immediateData.instanceBase) ++sRacerSkipped;
       return;
     }
     state.pipelineRef = data.pipeline;
@@ -166,6 +176,7 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   }
   gfx::bind_pipeline(pipeline.main, pass);
   draw();
+  if (data.immediateData.instanceBase) ++sRacerDraws;
 }
 
 } // namespace aurora::gx

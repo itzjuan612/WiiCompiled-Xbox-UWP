@@ -4,6 +4,7 @@
 #include "hle/runtime_parse_helpers.h"
 #include "memory.h"
 #include "runtime_log.h"
+#include "save_state.h"
 #include "wiimote_host.h"
 
 #include <algorithm>
@@ -57,6 +58,12 @@ Device& Dev() {
     return device;
 }
 
+// Save states: the reads the game waits for. The remotes themselves are real and stay as they are.
+HeldRead g_keptEventRead, g_keptAclRead;
+MKW_SAVE_STATE_KEPT(g_keptEventRead, g_keptAclRead);
+MKW_SAVE_STATE_PART("Wii Remotes", nullptr, [] { g_keptEventRead = Dev().eventRead; g_keptAclRead = Dev().aclRead; },
+                    [] { Dev().eventRead = g_keptEventRead; Dev().aclRead = g_keptAclRead; });
+
 uint64_t NowUs() {
     using namespace std::chrono;
     return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
@@ -64,7 +71,7 @@ uint64_t NowUs() {
 
 Bluetooth::Controller& ControllerFor(Device& device) {
     if (!device.controller) {
-        device.controller = std::make_unique<Bluetooth::Controller>(Wiimote::Host());
+        device.controller = std::make_unique<Bluetooth::Controller>(Wiimote::HostWithGamepads());
     }
     return *device.controller;
 }

@@ -8,9 +8,11 @@
 #include "ax_mix_kernels.h"
 #include "isa/big_endian.h"
 #include "memory.h"
+#include "local_vs.h"
 #include "ppc_runtime.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
+#include "save_state.h"
 
 #include <algorithm>
 #include <array>
@@ -128,6 +130,31 @@ public:
             m_mixIdle.wait(lock, [this] { return !m_mixPending && !m_mixBusy; });
         }
         PublishAuxOutputs();
+    }
+
+    // Save states: what a mix leaves for the next one, and the mails. The rest is set up with the sound system.
+    void KeepState() {
+        JoinMix();
+        std::lock_guard<std::mutex> lock(m_mutex);
+        s_kept = {m_mailState, m_toDspBusy, m_cmdListSize, m_cmdList, m_cpuMails, m_lastCpuMail, m_compressorPos, m_deferredResumeCallbacks,
+                  m_bus, m_wmBus, m_lastMainVolume, m_lastAuxVolumes};
+    }
+
+    void PutStateBack() {
+        JoinMix();
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_mailState = s_kept.mailState;
+        m_toDspBusy = s_kept.toDspBusy;
+        m_cmdListSize = s_kept.cmdListSize;
+        m_cmdList = s_kept.cmdList;
+        m_cpuMails = s_kept.cpuMails;
+        m_lastCpuMail = s_kept.lastCpuMail;
+        m_compressorPos = s_kept.compressorPos;
+        m_deferredResumeCallbacks = s_kept.deferredResumeCallbacks;
+        m_bus = s_kept.bus;
+        m_wmBus = s_kept.wmBus;
+        m_lastMainVolume = s_kept.lastMainVolume;
+        m_lastAuxVolumes = s_kept.lastAuxVolumes;
     }
 
     void ShutdownMixWorker() {
@@ -358,6 +385,7 @@ private:
             }
         }
 
+        m_largeRace = LocalVs::LargeField();
         m_mixLayout = layout;
         m_mixCmdListSize = m_cmdListSize;
         if (deferred) {
@@ -1250,9 +1278,17 @@ private:
                                 m_bus[kBusAuxCL].data(), kAxSamplesPerFrame);
         }
         std::array<int16_t, kAxSamplesPerFrame * 2> pcm{};
+        // soften peaks when a crowd triggers many effects on one tick.
+        const auto output = [this](int64_t sample) -> int16_t {
+            constexpr int64_t knee = 24576, headroom = 32767 - knee;
+            if (!m_largeRace || std::abs(sample) <= knee) return ClampS16(sample);
+            const int64_t excess = std::abs(sample) - knee;
+            const int64_t limited = knee + headroom * excess / (headroom + excess);
+            return int16_t(sample < 0 ? -limited : limited);
+        };
         for (uint32_t i = 0; i < kAxSamplesPerFrame; ++i) {
-            const int16_t left = ClampS16((static_cast<int64_t>(m_bus[kBusMainL][i]) * ramp[i]) >> 15);
-            const int16_t right = ClampS16((static_cast<int64_t>(m_bus[kBusMainR][i]) * ramp[i]) >> 15);
+            const int16_t left = output((static_cast<int64_t>(m_bus[kBusMainL][i]) * ramp[i]) >> 15);
+            const int16_t right = output((static_cast<int64_t>(m_bus[kBusMainR][i]) * ramp[i]) >> 15);
             // OUTPUT is destructive on the DSP: the main buses are left holding the ramped,
             // clamped result (not the wide accumulator) so any mixing after it sees that value.
             m_bus[kBusMainL][i] = left;
@@ -1426,6 +1462,25 @@ private:
     uint16_t m_lastMainVolume = 0x8000;
     std::array<uint16_t, 3> m_lastAuxVolumes{};
 
+public:
+    struct Kept {
+        MailState mailState = MailState::WaitingForCmdListSize;
+        bool toDspBusy = false;
+        uint32_t cmdListSize = 0;
+        std::array<uint16_t, 512> cmdList{};
+        std::deque<uint32_t> cpuMails;
+        uint32_t lastCpuMail = 0, compressorPos = 0, deferredResumeCallbacks = 0;
+        std::array<std::array<int, kAxSamplesPerFrame>, kAxRegularBusCount> bus{};
+        std::array<std::array<int, kAxWiimoteSamplesPerFrame>, kAxWiimoteBusCount> wmBus{};
+        uint16_t lastMainVolume = 0;
+        std::array<uint16_t, 3> lastAuxVolumes{};
+        MKW_SAVE_STATE_FIELDS(mailState, toDspBusy, cmdListSize, cmdList, cpuMails, lastCpuMail, compressorPos, deferredResumeCallbacks, bus,
+                              wmBus, lastMainVolume, lastAuxVolumes)
+    };
+    static Kept s_kept;
+
+private:
+
     // Mix worker handshake.
     std::thread m_mixThread;
     mutable std::mutex m_mixMutex;
@@ -1434,6 +1489,7 @@ private:
     bool m_mixStop = false;
     bool m_mixPending = false;
     bool m_mixBusy = false;
+    bool m_largeRace = false;
     bool m_mixWorkerEnabled = false;
     AXCommandLayout m_mixLayout = AXCommandLayout::New;
     uint32_t m_mixCmdListSize = 0;
@@ -1451,10 +1507,15 @@ private:
     std::array<AuxBlock, 24> m_auxIn{};
 };
 
+AXWii::Kept AXWii::s_kept;
+
 AXWii& Instance() {
     static AXWii ax;
     return ax;
 }
+
+MKW_SAVE_STATE_KEPT(AXWii::s_kept);
+MKW_SAVE_STATE_PART("sound mixer", nullptr, [] { Instance().KeepState(); }, [] { Instance().PutStateBack(); });
 
 } // namespace
 

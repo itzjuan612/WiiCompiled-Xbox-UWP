@@ -12,6 +12,8 @@
 #include "hle/gx/gx_internal.h"
 #include "os_host_call.h"
 
+extern thread_local bool g_deferredAxMix;
+
 // ============================================================================
 // Data cache maintenance (DCInvalidate/Flush/Store)
 // These touch hardware on console; on host we fast-path them to avoid huge
@@ -65,7 +67,8 @@ void DcRangeOp(const char* label, uint32_t addr, uint32_t length)
         return;
     }
 
-    GxNotifyGuestRamDmaWrite(range.start, range.size);
+    // ax syncs its own voice and mix buffers. joining the dsp worker already made them coherent.
+    if (!g_deferredAxMix) GxNotifyGuestRamDmaWrite(range.start, range.size);
 }
 } // namespace
 

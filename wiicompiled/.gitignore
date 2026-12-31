@@ -27,7 +27,7 @@ Code.pul
 /build/
 /build-*/
 /native-build/
-/native-build-macos*/
+/native-build-macos/
 /local-products/
 /dist/
 /out/
@@ -91,6 +91,42 @@ output.txt
 /Launcher/uwp-appx/package/RetroRewind.exe
 /Launcher/uwp-appx/package/initial_pipeline_cache.db
 /Launcher/uwp-appx/package/Config.toml
+/Launcher/uwp-appx/package/rank_icons/
+/Launcher/uwp-appx/package/mkw100_assets/
 
 # Operating System
 .DS_Store
+
+/native-build-win/
+/Dependencies/
+/aurora-mkw100/
+/aurora-pinned-*/
+/build-logs/
+/play/
+/UserData/
+/play-rr/
+/play-if/
+/install-options.json
+# MKW100 runtime assets (made by modders, MIT; see runtime/assets/mkw100/README.md)
+!/runtime/assets/**/*.szs
+
+# upstream WiiCompiled
+/native-build-macos*/
+/play-rrif/
+/build-logs-rrif.txt
+/PulsarPacks/
+/play-rrplain/
+/play-base/
+/play-ifplain/
+/play-rr-if/
+/install-rrif.txt
+/build-logs-rrplain.txt
+/build-logs-ifplain.txt
+/play-rr/
+/play-if/
+/perf-results/
+/play-ss8/
+/build-8p-*.log
+/play-*/
+/play-gecko/
+/GeckoCodes/

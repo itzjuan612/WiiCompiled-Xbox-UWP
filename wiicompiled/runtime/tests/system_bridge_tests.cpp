@@ -53,6 +53,7 @@ const std::vector<MemoryReservation>& MemoryReservations() {
     return empty;
 }
 uint32_t CurrentTranslatedExecutionAddress() noexcept { return 0; }
+bool HasGeckoCodes() { return false; }
 }
 namespace RuntimeProduct {
 const Descriptor& Active() noexcept {
@@ -62,6 +63,7 @@ const Descriptor& Active() noexcept {
 }
 extern "C" {
 extern const uint8_t kMkwGuestRegion = 0;
+extern const uint8_t kMkwRetroRewindBuild = 0;
 extern const uint32_t kGuestMapSymbolCount = 2;
 extern const uint32_t kGuestMapSymbolAddresses[] = {0x805C2C60, 0x805E889C};
 extern const char* const kGuestMapSymbolNames[] = {"ControlLoader::Load", "MainLayout::Build"};

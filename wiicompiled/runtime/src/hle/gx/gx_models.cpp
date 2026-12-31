@@ -1,6 +1,7 @@
 // both buffered matrix arrays belong to the same model director.
 #include "gx_internal.h"
 #include "guest_function_imports.h"
+#include "model_lists.h"
 
 #include <aurora/gfx.h>
 
@@ -59,6 +60,6 @@ extern "C" void ModelDirector_Update_8055d23c(CpuContext* ctx) {
     if (aurora_get_frame_interpolation_fps() != 0) {
         NotePlaces(ctx->gpr[3], ctx->gpr[4]);
     }
-    MKW_GUEST_NEXT(8055D23C)(ctx);
+    ModelUpdate_Update(ctx, MKW_GUEST_NEXT(8055D23C));
 }
 REGISTER_NATIVE_WRAPPER_AS(0x8055D23C, ModelDirector_Update_8055d23c, "ModelDirector_Update_8055d23c");

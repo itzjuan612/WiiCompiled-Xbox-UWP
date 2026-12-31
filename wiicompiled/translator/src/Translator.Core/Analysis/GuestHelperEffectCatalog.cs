@@ -98,7 +98,15 @@ public static class GuestHelperEffectCatalog
         "PPC_PsMerge11", "PPC_PsMr", "PPC_PsMsub", "PPC_PsMul", "PPC_PsMuls0", "PPC_PsMuls1",
         "PPC_PsNabs", "PPC_PsNeg", "PPC_PsNmadd", "PPC_PsNmsub", "PPC_PsRes",
         "PPC_PsRsqrte", "PPC_PsSel", "PPC_PsSub", "PPC_PsSum0", "PPC_PsSum1",
-        "PPC_Mftb", "PPC_Mftbu", "PPC_TrapWord"
+        "PPC_Mftb", "PPC_Mftbu", "PPC_TrapWord",
+        // mkw100: touch no CPU state but their result (guest_abi/player_slots.h, array_overflow.h).
+        "MKW100_PlayerSlotOffset", "MKW100_PlayerSlotAddress", "MKW100_IndexScaled", "MKW100_ArrayStep",
+        "MKW100_IndexedBase", "MKW100_IndexedRestore", "MKW100_ObjectArrayAdd", "MKW100_LoadHook",
+        "MKW100_RacerByte", "MKW100_TraceSignedByte", "MKW100_TraceByte", "MKW100_IndexedAdd",
+        "MKW100_WideLoad", "MKW100_WideStore", "MKW100_TraceWide", "MKW100_TraceTrunc",
+        "MKW100_WideTrunc", "MKW100_WideForget", "MKW100_KartScratch", "MKW100_KartScratchBack",
+        // mkw100: reads the guest word at a run-time patch site (Mods.RuntimePatchSites).
+        "MKW100_RuntimeWord", "MKW100_LocalReturn", "MKW100_RuntimeImmS", "MKW100_RuntimeImmU"
     };
 
     private static readonly string[] XerReadWriteHelpers =

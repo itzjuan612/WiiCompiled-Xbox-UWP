@@ -9,6 +9,7 @@
 #include <string_view>
 
 extern "C" const uint8_t kMkwGuestRegion = 0;
+extern "C" const uint8_t kMkwRetroRewindBuild = 0;
 
 namespace {
 thread_local int g_allocationsBeforeFailure = -1;

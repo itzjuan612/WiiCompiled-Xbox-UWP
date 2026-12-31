@@ -7,6 +7,7 @@ if (-not (Test-Path -LiteralPath $PayloadRoot -PathType Container)) { throw "Pay
 
 $forbiddenNames = @(
     'WiiCompiled.exe', 'RetroRewind.exe', 'mkw_recompiled.exe',
+    'RetroRewindItemFever.exe', 'ItemFever.exe', 'SplitScreen8.exe',
     'main.dol', 'StaticR.rel', 'Code.pul', 'base_translation_sources.bin',
     'data_sections_init.cpp', 'data_sections_init_blobs.S', 'mkwii_base_manifest.json',
     'generated_func_aliases.cpp', 'translated_function_decls.h'

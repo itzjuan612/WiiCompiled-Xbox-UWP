@@ -1,6 +1,7 @@
 // OSSleepTicks / OSSleepThread parking plus the host-side sleep-timer table.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "abi_bridge.h"
@@ -15,6 +17,7 @@
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
 #include "fiber_manager.h"
+#include "save_state.h"
 #include "timebase_contract.h"
 #include "runtime_log.h"
 #include "os_internal.h"
@@ -48,6 +51,34 @@ bool SleepTimerIsPending(uint32_t threadPtr)
 // outside this set is ever force-started.
 std::mutex gOutstandingParkMutex;
 std::unordered_set<uint32_t> gOutstandingParks;
+
+// The reconciler's debounce records, see ProcessSleepTimers.
+static std::mutex strandMutex;
+static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> strandFirstSeen;
+
+// Save states: the timers go on with the time they had left.
+static std::vector<std::pair<uint32_t, std::chrono::steady_clock::duration>> keptSleepTimers;
+static void KeepSleepTimers()
+{
+    std::lock_guard<std::mutex> lock(gSleepTimerMutex);
+    keptSleepTimers.clear();
+    const auto now = std::chrono::steady_clock::now();
+    for (const SleepTimerEntry& entry : gSleepTimers) keptSleepTimers.emplace_back(entry.threadPtr, entry.deadline - now);
+}
+static void PutSleepTimersBack()
+{
+    {
+        std::lock_guard<std::mutex> lock(gSleepTimerMutex);
+        gSleepTimers.clear();
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto& [threadPtr, left] : keptSleepTimers) gSleepTimers.push_back({threadPtr, now + left});
+    }
+    std::lock_guard<std::mutex> lock(strandMutex);
+    strandFirstSeen.clear();
+}
+MKW_SAVE_STATE(gOutstandingParks);
+MKW_SAVE_STATE_KEPT(keptSleepTimers);
+MKW_SAVE_STATE_PART("sleeping threads", nullptr, KeepSleepTimers, PutSleepTimersBack);
 
 void MarkParkOutstanding(uint32_t threadPtr)
 {
@@ -173,9 +204,6 @@ bool ProcessSleepTimers(CpuContext* cpu)
                 (now + std::chrono::milliseconds(50)).time_since_epoch().count()),
             std::memory_order_relaxed);
     if (runStrandReconciler) {
-        static std::mutex strandMutex;
-        static std::unordered_map<uint32_t, Clock::time_point> strandFirstSeen;
-
         std::vector<uint32_t> outstanding;
         {
             std::lock_guard<std::mutex> lock(gOutstandingParkMutex);
@@ -184,7 +212,9 @@ bool ProcessSleepTimers(CpuContext* cpu)
         // Decide who to heal under the lock, but resume OUTSIDE it: the resume
         // re-enters the scheduler and thus this function, and holding the lock
         // across it is a guaranteed self-deadlock.
-        std::vector<uint32_t> toHeal;
+        // On the stack: a save state may find this function switched away in the middle of the resuming, and what it owned would be freed twice.
+        std::array<uint32_t, 16> toHeal{};
+        size_t healing = 0;
         {
             std::lock_guard<std::mutex> strandLock(strandMutex);
             // Drop debounce records for threads whose park was satisfied elsewhere.
@@ -224,12 +254,17 @@ bool ProcessSleepTimers(CpuContext* cpu)
                 if (reconcileNow - seen->second < std::chrono::milliseconds(100)) {
                     continue;
                 }
+                if (healing == toHeal.size()) {
+                    break;  // the others in 50 ms
+                }
                 strandFirstSeen.erase(seen);
                 ClearOutstandingPark(threadPtr);
-                toHeal.push_back(threadPtr);
+                toHeal[healing++] = threadPtr;
             }
         }
-        for (const uint32_t threadPtr : toHeal) {
+        std::vector<uint32_t>().swap(outstanding);
+        for (size_t i = 0; i < healing; ++i) {
+            const uint32_t threadPtr = toHeal[i];
             RT_LOG(RT_TAG_OS) << "reconciler: thread 0x" << std::hex << threadPtr
                       << std::dec << " park-shaped with no pending wake timer for 100ms; "
                       << "resuming lost sleeper" << std::endl;
@@ -345,7 +380,7 @@ bool SchedulerCanSwitchAway()
 // A blocking call from a non-switchable region can't park, so the caller's retry loop spins; that's
 // survivable if host-side work (alarm, IOS completion) eventually satisfies the wait, terminal if
 // not. Report once per wait queue and escalate if a site stays wedged long enough to read as a freeze.
-void ReportUnparkableSleep(uint32_t queuePtr, uint32_t thread)
+void ReportUnparkableSleep(uint32_t queuePtr, uint32_t thread, uint32_t stack)
 {
     using Clock = std::chrono::steady_clock;
 
@@ -387,6 +422,19 @@ void ReportUnparkableSleep(uint32_t queuePtr, uint32_t thread)
                   << "s from a non-switchable region. The guest callback that is"
                      " blocking here must not block, or the deferred-callback"
                      " scope around it is wrong." << std::endl;
+        // Who waits: the return addresses up the guest stack (each frame: +0 the frame before, +4 where it goes back to).
+        std::cerr << "[os] waiting from:" << std::hex;
+        for (uint32_t depth = 0, sp = stack; depth < 16 && sp >= 0x80000000u && (sp & 3) == 0; ++depth) {
+            const uint32_t before = ::Memory::Read32(sp);
+            if (before <= sp) break;
+            std::cerr << " " << ::Memory::Read32(before + 4);
+            sp = before;
+        }
+        // What SelectThread looked at: a context that is not the running thread's, or nobody to switch to.
+        std::cerr << "; current " << ::Memory::Read32(kOSCurrentContextAddr) << ", running " << ::Memory::Read32(kOSRunningContextAddr)
+                  << ", thread " << thread << " state " << ::Memory::Read16(thread + kThreadStateOffset) << ", pending "
+                  << ::Memory::Read32(kSchedulerPendingFlagAddr) << ", fiber " << Fiber::GuestFiberManager::GetCurrentGuestThread()
+                  << std::dec << std::endl;
     }
 }
 } // namespace
@@ -398,6 +446,15 @@ extern "C" void OSSleepThread_HLE_801aa9b8(CpuContext* ctx)
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     const uint32_t queuePtr = cpu->gpr[3];
     
+    if (g_pacedDisplayQueue && queuePtr == g_pacedDisplayQueue) {
+        // yield to lower priority guest workers without waiting for another vblank.
+        const CpuContext saved = *cpu;
+        cpu->gpr[3] = 0;
+        cpu->gpr[4] = TimeBaseContract::NanosecondsToTicks(50000);
+        OS__SleepTicks_HLE_801aaca8(cpu);
+        *cpu = saved;
+        return;
+    }
     if (queuePtr == 0) {
         RT_LOG(RT_TAG_OS) << "OSSleepThread: null queue pointer!" << std::endl;
         return;
@@ -434,7 +491,7 @@ extern "C" void OSSleepThread_HLE_801aa9b8(CpuContext* ctx)
         // permitted to switch. Otherwise leave the thread RUNNING and the wait
         // queue untouched and let the caller's retry loop re-test its condition.
         if (!SchedulerCanSwitchAway()) {
-            ReportUnparkableSleep(queuePtr, currentThread);
+            ReportUnparkableSleep(queuePtr, currentThread, cpu->gpr[1]);
             OS__RestoreInterrupts_801a65d4(irqState);
             return;
         }
@@ -484,7 +541,7 @@ extern "C" void OSSleepThread_HLE_801aa9b8(CpuContext* ctx)
                 Fiber::GuestFiberManager::HasFiber(currentThread)) {
                 Fiber::GuestFiberManager::ResumeGuestThread(currentThread);
             }
-            ReportUnparkableSleep(queuePtr, currentThread);
+            ReportUnparkableSleep(queuePtr, currentThread, cpu->gpr[1]);
         }
 
     } catch (const ::Memory::AccessViolation& e) {

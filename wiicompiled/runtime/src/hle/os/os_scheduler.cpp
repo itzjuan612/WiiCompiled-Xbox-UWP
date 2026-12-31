@@ -1,5 +1,8 @@
 // SelectThread scheduler, OSWakeupThread and the OSMutex primitives.
 
+#include "kart_workers.h"
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 
@@ -8,11 +11,40 @@
 #include "hle_stubs.h"
 #include "ppc_runtime.h"
 #include "fiber_manager.h"
+#include "race_recorder.h"
 #include "runtime_log.h"
 #include "os_internal.h"
 #include "guest_function_imports.h"
 
 namespace {
+// Since when the idle loop has gone from one sound block to the next without a look at the retrace.
+std::chrono::steady_clock::time_point g_soundTurnBegan{};
+uint32_t g_soundTurnFrom = 0, g_soundTurns = 0;  // its first block; how many turns were cut short
+
+bool SoundHasTheTurn()
+{
+    // Catching up the most the sound can owe (100 ms) takes about 15 ms with 255 karts.
+    constexpr std::chrono::milliseconds kLongest{50};
+    if (RaceRecorder::SoundFollowsRace()) {
+        return true;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (g_soundTurnBegan == std::chrono::steady_clock::time_point{}) {
+        g_soundTurnBegan = now;
+        g_soundTurnFrom = Audio_HLE_BlocksDelivered();
+    }
+    if (now - g_soundTurnBegan < kLongest) {
+        return true;
+    }
+    ++g_soundTurns;
+    if ((g_soundTurns & (g_soundTurns - 1)) == 0) {
+        RT_LOGF("audio", "the sound held up the race for %lld ms with %u blocks of 3 ms (%u times so far)\n",
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - g_soundTurnBegan).count()),
+                Audio_HLE_BlocksDelivered() - g_soundTurnFrom, g_soundTurns);
+    }
+    return false;
+}
+
 void LinkMutexToThread(uint32_t threadPtr, uint32_t mutexPtr)
 {
     const uint32_t tail = ::Memory::Read32(threadPtr + kThreadMutexTailOffset);
@@ -162,6 +194,7 @@ extern "C" void SelectThread_801a9c08(CpuContext* ctx)
     }
 
     // Check if we have a running thread
+    bool interrupted = false;
     if (runningContext != 0) {
         // Read thread state at offset 0x2C8 (state field)
         const uint16_t threadState = ::Memory::Read16(runningContext + 0x2C8u);
@@ -189,6 +222,7 @@ extern "C" void SelectThread_801a9c08(CpuContext* ctx)
             
             // Mark thread as READY (state = 1)
             ::Memory::Write16(runningContext + 0x2C8u, 1);
+            interrupted = true;
             
             // Add running thread back to its priority queue
             const int32_t prio = static_cast<int32_t>(::Memory::Read32(runningContext + 0x2D0u));
@@ -235,10 +269,13 @@ extern "C" void SelectThread_801a9c08(CpuContext* ctx)
                 // completed 3 ms DMA blocks at VI retrace cadence.  A completed
                 // block wakes SoundThread and sets the scheduler pending mask.
                 Audio_HLE_Poll(cpu);
-                if (::Memory::Read32(kSchedulerPendingFlagAddr) != 0) {
+                // mkw100: a sound block can take longer than the 3 ms it lasts (thousands of karts, a slow PC). Then the next
+                // one is always due, and the race waited for its retrace for good. So the sound holds that up only so long.
+                if (::Memory::Read32(kSchedulerPendingFlagAddr) != 0 && SoundHasTheTurn()) {
                     break;
                 }
-                VI_HLE_PollRetrace(cpu);
+                g_soundTurnBegan = {};
+                VI_HLE_IdlePollRetrace(cpu);
                 if (Fiber::GuestFiberManager::IsInitialized()) {
                     Fiber::GuestFiberManager::ProcessTimerEvents(cpu);
                 }
@@ -361,12 +398,12 @@ extern "C" void SelectThread_801a9c08(CpuContext* ctx)
         // If we still don't have a current guest thread (no running context),
         // we can't do a proper fiber switch. Just return and let the caller handle it.
         if (currentGuestThread == 0) {
-            Fiber::GuestFiberManager::SwitchToThread(nextThread, cpu);
+            Fiber::GuestFiberManager::SwitchToThread(nextThread, cpu, interrupted);
             return;
         }
         
         // Perform the fiber switch!
-        Fiber::GuestFiberManager::SwitchToThread(nextThread, cpu);
+        Fiber::GuestFiberManager::SwitchToThread(nextThread, cpu, interrupted);
         // When we return here, we've been switched back
         return;
     }
@@ -382,6 +419,8 @@ PPC_NATIVE_OVERRIDE_VOID(801A9C08, SelectThread_801a9c08, (CpuContext* ctx), (ct
 // OSWakeupThread HLE - drain a thread queue and mark threads runnable
 // Address: 0x801AAAA4
 // ============================================================================
+static std::atomic<bool> g_wokenInKartLoop{false};  // a kart of a parallel loop woke a thread: the switch is still to come
+
 static void WakeupThreadQueue(CpuContext* ctx, bool allowImmediateReschedule)
 {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
@@ -441,12 +480,28 @@ static void WakeupThreadQueue(CpuContext* ctx, bool allowImmediateReschedule)
                   << std::hex << queueAddr << std::dec << std::endl;
     }
 
-    if (allowImmediateReschedule && resched && !VI_HLE_IsAdvancingRetrace()) {
+    if (allowImmediateReschedule && resched && KartWorkers::CurrentThread() >= 0) {
+        // From a kart of a parallel loop: only the game's own host thread can switch guest threads, and not in the middle of the loop.
+        g_wokenInKartLoop.store(true, std::memory_order_relaxed);
+        if (KartWorkers::CurrentThread() > 0) RT_LOG(RT_TAG_OS) << "thread switch put off to the end of the karts' loop (kart " << KartWorkers::CurrentKart() << ")" << std::endl;
+    } else if (allowImmediateReschedule && resched && !VI_HLE_IsAdvancingRetrace()) {
         cpu->gpr[3] = 0;
         SelectThread_801a9c08(cpu);
     }
 
     OS__RestoreInterrupts_801a65d4(irqState);
+}
+
+// kart_loops.cpp, on the game's thread once all karts are done: the switch put off above, if there was one.
+void OS_HLE_RescheduleAfterKartLoop(CpuContext* cpu)
+{
+    if (!g_wokenInKartLoop.exchange(false, std::memory_order_relaxed) || VI_HLE_IsAdvancingRetrace()) return;
+    const uint32_t savedR3 = cpu->gpr[3];
+    const int32_t irqState = OS__DisableInterrupts_801a65ac();
+    cpu->gpr[3] = 0;
+    SelectThread_801a9c08(cpu);
+    OS__RestoreInterrupts_801a65d4(irqState);
+    cpu->gpr[3] = savedR3;
 }
 
 extern "C" void OSWakeupThread_HLE_801aaaa4(CpuContext* ctx)

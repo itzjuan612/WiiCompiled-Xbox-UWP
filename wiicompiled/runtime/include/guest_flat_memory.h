@@ -17,6 +17,8 @@ enum class Backing {
     Owned,
     Mem1,
     Mem2,
+    Extra,   // mkw100: Memory::kExtraRam*
+    Extra2,  // mkw100: Memory::kExtraRam2*
 };
 
 struct RegionRequest {
@@ -58,6 +60,15 @@ void Initialize(const std::vector<RegionRequest>& regions);
 // outside every mapped region. This is what the page table and
 // Memory::GetPointer hand out.
 uint8_t* HostPointer(uint32_t guestAddress);
+
+// Save states (hle/save_state.cpp): every piece of guest memory once, whatever number of addresses it has, as the host sees it.
+struct BackingStore {
+    uint8_t* host = nullptr;
+    uint64_t size = 0;
+};
+std::vector<BackingStore> BackingStores();
+// One guest address of a place in there, 0 when no region has it.
+uint32_t GuestAddress(const uint8_t* host);
 
 // Deferred (EFB) reads: the covered guest pages are made PAGE_NOACCESS in the
 // guest view so a flat read traps and materializes the copy.

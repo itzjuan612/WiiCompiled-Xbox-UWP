@@ -19,6 +19,7 @@ std::vector<std::pair<uint32_t, uint32_t>> g_deferredWrites;
 
 // Host seams; the runtime parser and Aurora encoder/decoder are linked unchanged.
 extern "C" const uint8_t kMkwGuestRegion = 0;
+extern "C" const uint8_t kMkwRetroRewindBuild = 0;
 GxDisplayListState g_dlRecordState;
 std::atomic_bool g_auroraFrameActive{false};
 std::atomic_bool g_auroraFrameHadWork{false};

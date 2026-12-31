@@ -5,7 +5,10 @@
 #include "audio_backend.h"
 #include "ax_dsp.h"
 #include "music_attenuation.h"
+#include "local_vs.h"
+#include "race_recorder.h"
 #include "runtime_log.h"
+#include "save_state.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -15,7 +18,10 @@
 #include <cstdlib>
 #include <string>
 #include <mutex>
+#include <tuple>
 #include <vector>
+
+thread_local bool g_deferredAxMix = false;
 
 namespace {
 constexpr uint32_t kDefaultSampleRate = 32000u;
@@ -53,6 +59,7 @@ struct AIDmaState {
 };
 
 AIDmaState g_ai{};
+uint32_t g_blocksDelivered = 0;  // guest thread only
 
 // Audio degradation is invisible to the player except as silence, so every
 // notice below reaches stderr unconditionally. The ones that sit on the
@@ -439,6 +446,7 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
         // aux-out shadow.
         AxDspHle::JoinMixWorker();
 
+        RaceRecorder::Sound(startAddr, length);
         if (!EnsureAudioBackend(sampleRate)) {
             std::lock_guard<std::mutex> lock(g_ai.mutex);
             if (!g_ai.loggedBackendFailure) {
@@ -484,6 +492,17 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
             g_ai.bytesLeft = g_ai.length;
         }
 
+        ++g_blocksDelivered;
+        // Tests: MKW100_TEST_SOUND_COST=<microseconds> makes every block cost that much more, as thousands of karts can.
+        static const int extraCost = [] {
+            const char* v = std::getenv("MKW100_TEST_SOUND_COST");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        if (extraCost > 0) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(extraCost);
+            while (std::chrono::steady_clock::now() < until) {
+            }
+        }
         if (++blocksCompleted >= kMaxBlocksPerTick) {
             break;
         }
@@ -507,10 +526,23 @@ namespace {
 // Wall-clock delta since the previous poll, from whichever pump ran it. All
 // pumps live on the guest thread, so the one thread_local cursor is shared and
 // no interval is ever counted twice or dropped between them.
+// mkw100: while a race is recorded its own time decides (RaceRecorder::SoundMicros).
+thread_local std::chrono::steady_clock::time_point lastPoll = std::chrono::steady_clock::now();
+
+// Save states: the DMA goes on from where it was, and the time in between makes no sound.
+auto AiFields()
+{
+    return std::tie(g_ai.startAddr, g_ai.registerStartAddr, g_ai.length, g_ai.callback, g_ai.enabled, g_ai.sampleRate, g_ai.bytesLeft,
+                    g_ai.accumulatorSeconds, g_ai.tickActive);
+}
+std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, bool, uint32_t, uint32_t, double, bool> g_aiKept;
+MKW_SAVE_STATE_KEPT(g_aiKept);
+MKW_SAVE_STATE_PART("sound output", nullptr, [] { g_aiKept = AiFields(); },
+                    [] { AiFields() = g_aiKept; lastPoll = std::chrono::steady_clock::now(); });
+
 int64_t ConsumeAudioPollDeltaMicros()
 {
     using Clock = std::chrono::steady_clock;
-    static thread_local Clock::time_point lastPoll = Clock::now();
 
     // Cap the catch-up interval (kMaxCatchUp); backlog drains via kMaxBlocksPerTick per pass.
     // Never return early on a zero delta: two scheduler passes can land in the same
@@ -519,14 +551,19 @@ int64_t ConsumeAudioPollDeltaMicros()
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - lastPoll);
     if (elapsed.count() < 0 || elapsed > kMaxCatchUp) {
         lastPoll = now;
-        return elapsed.count() < 0 ? 0 : kMaxCatchUp.count();
+        return RaceRecorder::SoundMicros(elapsed.count() < 0 ? 0 : kMaxCatchUp.count());
     }
     // Keep the sub-microsecond remainder for the next poll.
     lastPoll += elapsed;
-    return elapsed.count();
+    return RaceRecorder::SoundMicros(elapsed.count());
 }
 
 } // namespace
+
+uint32_t Audio_HLE_BlocksDelivered()
+{
+    return g_blocksDelivered;
+}
 
 void Audio_HLE_Poll(CpuContext* ctx)
 {
@@ -545,6 +582,14 @@ void Audio_HLE_PollDeferred()
     CpuContext* cpu = interrupt.get();
 
     OS_HLE_BeginDeferredGuestCallbacks();
+    struct RestoreMix {
+        bool previous = g_deferredAxMix;
+        ~RestoreMix() { g_deferredAxMix = previous; }
+    } restore;
+    if (LocalVs::LargeField()) {
+        std::lock_guard<std::mutex> lock(g_ai.mutex);
+        g_deferredAxMix = g_ai.callback == MKW_GADDR(80126898);
+    }
     try {
         Audio_HLE_Tick(cpu, static_cast<uint32_t>(ConsumeAudioPollDeltaMicros()));
     } catch (...) {

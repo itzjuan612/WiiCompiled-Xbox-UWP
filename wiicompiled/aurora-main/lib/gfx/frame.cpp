@@ -6,6 +6,7 @@
 
 #include "pipeline_cache.hpp"
 #include "readback/readback.hpp"
+#include "capture.hpp"
 #include "depth_peek.hpp"
 #include "color_peek.hpp"
 #include "presentation.hpp"
@@ -49,6 +50,7 @@ using webgpu::g_queue;
 
 namespace {
 constexpr Module Log{"aurora::gfx"};
+std::atomic<float> sFrameBufferUse{0.f};
 
 Resources g_resources;
 std::mutex g_progressMutex;
@@ -79,7 +81,7 @@ struct StagingPool {
   // Size of every buffer, the ones in use included.
   size_t totalBytes = 0;
   uint64_t frame = 0;
-  render_worker::FrameSlotPool frameSlots{StagingFrameCount};
+  render_worker::FrameSlotPool frameSlots{StagingBuffersUsed};
 };
 
 std::shared_ptr<StagingPool> g_stagingPool;
@@ -634,6 +636,7 @@ void initialize() {
   createBuffer(g_resources.storageBuffer, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst, DeviceStorageSize,
                "Shared Storage Buffer");
 
+  for (auto& frame : g_framePackets) frame = {};
   g_stagingPool = std::make_shared<StagingPool>();
   for (size_t i = 0; i < StagingWarmChunks; ++i) {
     auto buffer = create_staging_buffer(StagingChunkSize);
@@ -756,6 +759,7 @@ void shutdown() {
 
   shutdown_pipeline_cache();
   color_peek::shutdown();
+  capture::shutdown();
   depth_peek::shutdown();
   readback::shutdown();
   tex_copy_conv::shutdown();
@@ -979,6 +983,10 @@ void end_frame(EndFrameCallback callback) {
       g_resources.stats.lastIndexSize = stats.lastIndexSize;
       g_resources.stats.lastStorageSize = stats.lastStorageSize;
       g_resources.stats.lastTextureUploadSize = stats.lastTextureUploadSize;
+      const auto use = [](uint32_t used, uint64_t size) { return static_cast<float>(used) / static_cast<float>(size); };
+      sFrameBufferUse.store(std::max({use(stats.lastVertSize, VertexBufferSize), use(stats.lastUniformSize, UniformBufferSize),
+                                      use(stats.lastIndexSize, IndexBufferSize), use(stats.lastStorageSize, StorageBufferSize)}),
+                            std::memory_order_relaxed);
 
       if (callback) {
         callback(encoder, std::move(afterSubmitCallbacks), replay);
@@ -1074,5 +1082,7 @@ float calculate_fps() noexcept {
 } // namespace aurora::gfx
 
 const AuroraStats* aurora_get_stats() { return &aurora::gfx::detail::resources().stats; }
+
+float aurora_get_frame_buffer_use() { return aurora::gfx::sFrameBufferUse.load(std::memory_order_relaxed); }
 
 float aurora_get_fps() { return aurora::gfx::calculate_fps(); }

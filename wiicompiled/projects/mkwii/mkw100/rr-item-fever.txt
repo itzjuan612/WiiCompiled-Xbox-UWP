@@ -1,0 +1,437 @@
+# Retro Rewind + Item Fever's items: which of Item Fever's patches to the game the combined module
+# keeps (scripts/mkw100/combine_pul.py, docs/mkw100/rr-item-fever.md). Measured on WheelWizard
+# RetroRewind6 (5061374c...) and Item Fever 1.1.0 (2c6c40ca...); every entry is a game or Retro Rewind
+# address, so it holds for Item Fever 1.1.1 (47816337...) as well. 1.1.1 adds three game patches,
+# left out here like the rest of Item Fever's settings: branches at 0x8082874C and 0x8082884C and a
+# data word at 0x808D9124 (presumably its new Random items rule and Item Box Respawn setting, which
+# are off by default).
+# 1.1.2 (cc8a2cd8...) adds five: Sound3DActor::SetupSound (kept with its keep-func below),
+# Item::SlotData::DecideItem (its Custom Items fix; kept, an own-func), and three left out: its new
+# Frame Rate setting for real Wiis (RaceScene::CreateAndInitInstances / OnReinit -> SetFramerate)
+# and an effects speed-up for real Wiis (Effects::Player::UpdateValues).
+
+if-offset 0xC0000   # Item Fever's module at 0x818C0000
+
+# Pulsar's hook-list dispatchers, patched by both packs: run Retro Rewind's list, then Item Fever's.
+chain 0x80543BB4    # BootHook::Exec        (RootScene::enter)
+chain 0x80554728    # RaceLoadHook::Exec    (RaceScene::CreateAndInitInstances)
+chain 0x8053369C    # RaceFrameHook::Exec   (Raceinfo::Update)
+
+# Retro Rewind's boot-time check that the game's code is unmodified (it raises "Error 148" when
+# another mod has patched one of the instructions it lists). This build patches the game on
+# purpose, with Item Fever's item code, and stays offline.
+stub-rr 0x818656C8 build=5061374c   # Retro Rewind 6.13.5
+stub-rr 0x8186C78C build=7a4085f2   # Retro Rewind 6.14.0 (same function)
+stub-rr 0x8186D638 build=bc19e619   # Retro Rewind 6.14.3 (same function)
+
+# Item Fever's Config.pul has the name Retro Rewind's code also looks for; mount it under another.
+rename-string Binaries/Config.pul Binaries/IFCnfg.pul
+
+# Item Fever's item system (item table expansion after mkw-item-expansion, its item objects, the
+# CPUs' item use): Item Fever owns every game function of it that it patches; Retro Rewind's
+# patches in those functions (its item toggles, item slot tables, item fixes) are left out.
+own-func 0x8065C5E8   # RKNet::ITEMHandler::Update; RR patches it too
+own-func 0x8065E0A0   # RKNet::ITEMHandler::UpdateItemStatusAndSums
+own-func 0x8065F6DC   # RKNet::ItemHandler::GetStoredItemCount
+own-func 0x8072FD38   # (unnamed)
+own-func 0x80733BCC   # (unnamed)
+own-func 0x8076EDE4   # Objects::ItemDropper::DropItem
+own-func 0x80790FB8   # Item::ObjProperties::ComputeCapacities
+own-func 0x80791910   # Item::PlayerObj::UseItem; RR patches it too
+own-func 0x80791CC8   # (unnamed)
+own-func 0x80792C68   # Item::PlayerObj::TrailUpdate
+own-func 0x80795350   # Item::PlayerObj::LoseItem
+own-func 0x80795CCC   # Item::ObjHolder::Init
+own-func 0x80795E04   # Item::ObjHolder::Spawn; RR patches it too
+own-func 0x80796470   # Item::ObjHolder::Update; RR patches it too
+own-func 0x8079698C   # (unnamed)
+own-func 0x80797928   # Item::Player::Update; RR patches it too
+own-func 0x8079824C   # (unnamed)
+own-func 0x80798728   # (unnamed)
+own-func 0x80798A30   # Item::Player::LoseItemFromDmg
+own-func 0x80798B8C   # (unnamed)
+own-func 0x80798C38   # Item::Player::DecideItem
+own-func 0x80798F0C   # Item::Player::GetHeldCount
+own-func 0x807992D8   # Item::Manager::__ct
+own-func 0x80799794   # Item::Manager::Init; RR patches it too
+own-func 0x80799850   # Item::Manager::Update
+own-func 0x80799B2C   # (unnamed)
+own-func 0x80799BE8   # Item::Manager::IsThereCapacityForItem
+own-func 0x80799CAC   # Item::Manager::CheckKartCollision
+own-func 0x80799FBC   # Item::Manager::CreateItemDirect
+own-func 0x8079A298   # Item::Manager::SpawnCloudForLocal
+own-func 0x8079A5F4   # Item::Manager::DoSomethingWithFIBObjTevColors
+own-func 0x8079B4AC   # Item::EVENTBuffer::FillOrExtractShoot; RR patches it too
+own-func 0x8079C960   # Item::Obj::SendOrExtractHitDraggedEVENT; RR patches it too
+own-func 0x8079E550   # Item::Obj::Spawn; RR patches it too
+own-func 0x8079EE30   # Item::Obj::RegisterEntity
+own-func 0x8079F934   # (unnamed)
+own-func 0x807A05D0   # Item::Obj::UpdateModelPosition
+own-func 0x807A05F4   # Item::Obj::UpdateModelPositionNoClip
+own-func 0x807A0A68   # Item::Obj::UpdateShadow
+own-func 0x807A0E28   # Item::Obj::OnObjCollision
+own-func 0x807A139C   # (unnamed)
+own-func 0x807A14D4   # Item::Obj::CheckKartCollision
+own-func 0x807A18FC   # Item::Obj::ProcessOtherCollision; RR patches it too
+own-func 0x807A25B0   # Item::Obj::UpdateWithClipping
+own-func 0x807A2E68   # (unnamed)
+own-func 0x807A2F18   # (unnamed)
+own-func 0x807A2F38   # (unnamed)
+own-func 0x807A3790   # Item::Obj::OnPlayerCollision
+own-func 0x807A3E78   # Item::ObjBanana::Update
+own-func 0x807A4070   # Item::ObjBanana::InitSelf; RR patches it too
+own-func 0x807A40F0   # Item::ObjBanana::SpawnModel
+own-func 0x807A45E0   # (unnamed); RR patches it too
+own-func 0x807A4A18   # Item::ObjBomb::SetInitialPosition
+own-func 0x807A5F6C   # Item::ObjBomb::OnKill
+own-func 0x807A6560   # Item::Obj::KillFromOtherCollision
+own-func 0x807A6614   # Item::Obj::KillFromPlayerCollision
+own-func 0x807A7AC0   # Item::ObjFIB::InitSelf
+own-func 0x807AA87C   # Item::ObjKouraRed::Update
+own-func 0x807AAA5C   # Item::ObjKouraRed::UpdateModelPosition
+own-func 0x807AAAFC   # Item::ObjKouraRed::UpdateModelPositionNoClip
+own-func 0x807AACCC   # (unnamed)
+own-func 0x807AB38C   # Item::ObjKouraRed::InitSelf; RR patches it too
+own-func 0x807AB788   # Item::ObjKouraRed::OnKill
+own-func 0x807AB854   # Item::ObjKouraRed::SpawnModel
+own-func 0x807ABF70   # Item::ObjKouraTogezo::SpawnModel
+own-func 0x807AC008   # Item::ObjKouraTogezo::InitSelf
+own-func 0x807AC1A8   # Item::ObjKouraTogezo::CalcTargetedPlayerId; RR patches it too
+own-func 0x807AC7D4   # Item::ObjKouraTogezo::UpdateModelPosition
+own-func 0x807AC9EC   # Item::ObjKouraTogezo::UpdateModelPositionNoClip
+own-func 0x807AD118   # Item::ObjKouraTogezo::Update
+own-func 0x807AD5A4   # (unnamed)
+own-func 0x807AD5EC   # Item::ObjKouraTogezo::UpdateRouteFlying
+own-func 0x807AD824   # Item::ObjKouraTogezo::UpdateHomeIn
+own-func 0x807AD958   # Item::ObjKouraTogezo::UpdateDiveIn
+own-func 0x807ADC5C   # Item::ObjKouraTogezo::UpdateHover
+own-func 0x807ADFA4   # (unnamed)
+own-func 0x807AE180   # Item::ObjKouraTogezo::807ae180_; RR patches it too
+own-func 0x807AE34C   # Item::ObjKouraTogezo::UpdateExplosion
+own-func 0x807AE414   # Item::ObjKouraTogezo::OnKill
+own-func 0x807AEC64   # Item::ObjKouraGreen::Update
+own-func 0x807AED2C   # Item::ObjKouraGreen::UpdateModelPosition
+own-func 0x807AEDCC   # Item::ObjKouraGreen::UpdateModelPositionNoClip
+own-func 0x807AEFB4   # Item::ObjKouraGreen::InitSelf; RR patches it too
+own-func 0x807AF034   # Item::ObjKouraGreen::OnKill
+own-func 0x807AF100   # Item::ObjKouraGreen::SpawnModel
+own-func 0x807AF200   # Item::ObjKumo::SpawnModel
+own-func 0x807AF234   # (unnamed)
+own-func 0x807AF39C   # Item::ObjKumo::UpdateModelPosition
+own-func 0x807AF534   # Item::ObjKumo::InitSelf; RR patches it too
+own-func 0x807AF5A0   # (unnamed)
+own-func 0x807AF76C   # Item::ObjKumo::Update
+own-func 0x807B123C   # Item::ObjKumo::OnKill
+own-func 0x807B2F54   # (unnamed)
+own-func 0x807B3BAC   # (unnamed)
+own-func 0x807B4D2C   # (unnamed); RR patches it too
+own-func 0x807B54F4   # (unnamed)
+own-func 0x807B62B8   # (unnamed)
+own-func 0x807B64F8   # (unnamed)
+own-func 0x807B6910   # Item::ObjThrowable::OnFinishThrow
+own-func 0x807B6BFC   # KouraGreen_07b6bfc_
+own-func 0x807B7B7C   # Item::Player::UseThunder
+own-func 0x807B9FB0   # Item::PlayerRoulette::DecideItem; RR patches it too
+own-func 0x807BA9D8   # Item::SlotData::ProcessTable
+own-func 0x807BAD20   # Item::SlotData::PostProcessVSTable
+own-func 0x807BAF48   # Item::SlotData::Init; RR patches it too
+own-func 0x807BB42C   # Item::SlotData::DecideItem; RR patches it too
+own-func 0x807BB8D0   # Item::SlotData::DecideRouletteItem; RR patches it too
+own-func 0x807BBB00   # Item::SlotData::SetupBattleModeProbabilities; RR patches it too
+own-func 0x807BBD60   # Item::SlotData::SetupOnlineVSProbabilities; RR patches it too
+own-func 0x807BBEF8   # Item::SlotData::SetupVSProbabilities; RR patches it too
+own-func 0x807BC350   # Item::PlayerInventory::EjectItems
+own-func 0x807BC610   # Item::PlayerInventory::LoseItemFromDmg; RR patches it too
+own-func 0x807BC6E8   # Item::PlayerInventory::Update
+own-func 0x807BC830   # (unnamed)
+own-func 0x807BC908   # (unnamed)
+own-func 0x807BC940   # Item::PlayerInventory::SetItem; RR patches it too
+
+# Lines tagged build=PREFIX hold Retro Rewind module addresses of that Retro Rewind build only
+# (6.13.5 5061374c..., 6.14.0 7a4085f2..., 6.14.3 bc19e619...); every other entry is a game address and holds for both.
+
+# Item Fever patches in item, kart, object and effect functions that Retro Rewind does not patch
+# at all (no clash); Item Fever's item code relies on them (its anim holders, damage kinds, ...).
+keep-func 0x80557340   # ModelTransformator::GetAnmHolderByType
+keep-func 0x805573CC   # ModelTransformator::PlayAnmNoBlend
+keep-func 0x805675DC   # Kart::Damage::SetDamage
+keep-func 0x80567D3C   # Kart::Damage::ApplySpinDamage
+keep-func 0x80568064   # Kart::Damage::ApplyPOWDamage
+keep-func 0x8056865C   # Kart::Damage::ApplyShellFIBDamage
+keep-func 0x80568718   # Kart::Damage::ApplyStarDamage
+keep-func 0x80568CB8   # Kart::Damage::ApplyChompDamage
+keep-func 0x80568FA4   # Kart::Damage::ApplyCarDamage
+keep-func 0x80569024   # Kart::Damage::ApplyBulletDamage
+keep-func 0x805690A0   # Kart::Damage::ApplyLaunchDamage
+keep-func 0x80569774   # Kart::Damage::ApplyThwompDamage
+keep-func 0x80569818   # Kart::Damage::ApplyMegaDamage
+keep-func 0x805698BC   # Kart::Damage::ApplySquishRespawnDamage
+keep-func 0x80569978   # Kart::Damage::ApplyCarSquishDamage
+keep-func 0x8056B218   # Kart::ScaleAnmController::Update
+keep-func 0x80572C20   # Kart::Collision::UpdateCollisions
+keep-func 0x80573190   # Kart::Collision::HandleShellCollision
+keep-func 0x805731B0   # Kart::Collision::HandleBlueShellCollision
+keep-func 0x80575D7C   # Kart::Trick::TryStart
+keep-func 0x80577E00   # Kart::BRRESHandle::LoadKillerModels
+keep-func 0x8057DA5C   # Kart::Movement::Hop
+keep-func 0x8057F7A8   # Kart::Movement::EndTrick
+keep-func 0x8057FD18   # Kart::Movement::TryStartJumpPad
+keep-func 0x80580778   # Kart::Movement::ApplyShockEffect
+keep-func 0x80580B14   # Kart::Movement::ActivateMega
+keep-func 0x8058160C   # Kart::Movement::UpdateScale
+keep-func 0x80581A28   # Kart::Movement::ActivateTC
+keep-func 0x80586FA8   # Kart::Movement::UpdateSlipStream
+keep-func 0x80588350   # Kart::MovementBike::StartWheelie
+keep-func 0x80589480   # Kart::MovementBikeRealLocal::StartWheelie
+keep-func 0x80590650   # Kart::Link::IsLocal
+keep-func 0x805959D4   # Kart::Status::ComputeStartBoost
+keep-func 0x80599690   # WheelPhysics::UpdateCollision
+keep-func 0x8059B658   # Kart::Killer::__ct
+keep-func 0x8059B7B8   # Kart::Killer::Activate
+keep-func 0x8059BE8C   # Kart::Killer::Init
+keep-func 0x8059CC60   # Kart::Killer::UpdateDuration
+keep-func 0x805B5170   # Kart::Physics::Update
+keep-func 0x8068D3F0   # Effects::Items::FadeKouraTailGEffect
+keep-func 0x8068D41C   # Effects::Items::FadeKouraTailREffect
+keep-func 0x8068D448   # Effects::Items::FadeKouraTailBEffect
+keep-func 0x8068D474   # Effects::Items::KillKouraTailGEffect
+keep-func 0x8068D4A0   # Effects::Items::KillKouraTailREffect
+keep-func 0x8068D4CC   # Effects::Items::KillKouraTailBEffect
+keep-func 0x80693D84   # Effects::Player::Update
+keep-func 0x806B5AC8   # Effects::Mgr::CreateOneTimeEffect(pos)
+keep-func 0x806DBA98   # Objects::Kuribo::OnItemCollision
+keep-func 0x806E9CAC   # Objects::HwanwanBall::OnCollision
+keep-func 0x806E9D6C   # Objects::HwanwanBall::OnItemCollision
+keep-func 0x8073CD3C   # AI::ENPTController::CalcNext
+keep-func 0x8076CEFC   # Objects::W_Itembox::Box::OnCollision
+keep-func 0x8076E0BC   # Objects::W_Itemboxline::Box::OnCollision
+keep-func 0x80778C0C   # Objects::Dokan_sfc::OnCollision
+keep-func 0x8078DFE8   # CourseMgr::CreateInstance
+keep-func 0x807C0F00   # KCLController::IsCollidingFromCurCopyPosition
+keep-func 0x807C1DE8   # KCLController::GetTrianglesListReuse
+keep-func 0x807C24C0   # KCLController::Update
+keep-func 0x807C293C   # KCLManager::Update
+keep-func 0x807F1DB4   # RaceBalloons::OnItemObjTargeting
+keep-func 0x807F22BC   # CtrlRaceItemBalloon::OnUpdate
+keep-func 0x807F368C   # CtrlRaceItemBalloon::UpdatePositionForPlayer
+
+# Pulsar's model-file lookup (ModelDirector::BindBRRES*), patched by both packs: Item Fever's version
+# finds its item models; Retro Rewind's bound them to the wrong resource (Fake Item Box crash).
+keep 0x8055B6D8     # ModelDirector::BindBRRESFallback
+keep 0x8055B810     # ModelDirector::BindBRRESImpl
+keep 0x8055B81C     # ModelDirector::BindBRRESImpl
+keep 0x8055B838     # ModelDirector::BindBRRESImpl
+keep 0x8055B854     # ModelDirector::BindBRRESImpl
+keep 0x8055BA24     # ModelDirector::BRRESExists
+
+# Item Fever's writes to game data that its items need (none of them written by Retro Rewind).
+# Vtable slots it points at its own methods:
+keep 0x808D1A58     # Item::ObjBanana::SetInitialPosition
+keep 0x808D1D6C     # Item::ObjFIB::InitSelf
+keep 0x808D1D78     # Item::ObjFIB::SpawnModel
+keep 0x808B2DC8     # Input::AIControllerHolder::CopyCPUInputs (CPU item use)
+keep 0x808B3554     # GMDataCoinBattle::OnKartCollision
+keep 0x808B36C8     # GMDataCoinBattle::OnKartCollision
+keep 0x808B3714     # GMDataBalloonBattle::OnKartCollision
+keep 0x808B4254     # RaceScene::OnExit
+keep 0x808C40B8     # Objects::Itembox::OnCollision
+keep 0x808C41A8     # Objects::Itembox::OnCollision
+keep 0x808D0F90     # Objects::Itembox::OnCollision
+keep 0x808D7AA0     # Objects::Itembox::OnCollision
+keep 0x808D7B90     # Objects::Itembox::OnCollision
+keep 0x808D7C80     # Objects::Itembox::OnCollision
+keep 0x808C59A8     # Objects::HighwayCar::OnCollision
+keep 0x808C5ED0     # Objects::Kuribo::OnCollision
+keep 0x808CFE0C     # Objects::Penguin::OnItemCollision
+keep 0x808D000C     # Objects::Penguin::OnItemCollision
+keep 0x808D0118     # Objects::Penguin::OnItemCollision
+keep 0x808D0314     # Objects::Penguin::OnItemCollision
+keep 0x808D38B8     # CtrlRace2DMapCharacter::OnUpdate (items on the minimap)
+keep 0x808D3974     # LayoutUIControl::Draw (minimap)
+keep 0x808D397C     # CtrlRace2DMap::OnUpdate
+keep 0x808D3E38     # CtrlRaceItemBalloon::OnUpdate (incoming-item warning)
+keep 0x808D3E6C     # LayoutUIControl::Draw (item balloon)
+keep 0x808D3B04     # CtrlRaceBattleTotalPoint::OnUpdate
+# Item properties, sound ids, the Fake Item Box resource names:
+keep-range 0x808D1D20 0x808D1D50
+keep-range 0x80895670 0x80895680
+keep-range 0x80895840 0x80895850
+keep-range 0x808A5770 0x808A5840
+
+# Left out: Item Fever's heap sizes (0x808A13B4: 10 -> 8 MiB, 0x808A1FA8: 6 -> 10 MiB) and its
+# entry in a table of name pointers (0x808B3228); with them the race scene exits before racing.
+
+# The race HUD's item window and incoming-item balloon: Item Fever draws its items' icons (from its
+# PULitem icon bank); Retro Rewind's versions only know the game's 19 items.
+own-func 0x807EEF64   # CtrlRaceItemWindow::OnUpdate; RR patches it too
+own-func 0x807F34EC   # CtrlRaceItemBalloon::UpdateIcon; RR patches it too
+# Item Fever patches in game functions Retro Rewind does not patch, that its items or their HUD use:
+keep-func 0x80860AF0  # GetItemIconPaneName (item id -> icon; the game's table has 19 items)
+keep-func 0x8063E0F0  # LayoutUIControl::SetPicturePane (Item Fever's icon bank)
+keep-func 0x8082B4E0  # ObjectCollisionManager::GetPlayerItemState
+keep-func 0x8055472C  # RaceScene::OnEnterEnd
+keep-func 0x8055C9F0  # ModelDirector::ToggleVisible (Boo)
+keep-func 0x80562444  # ScnMgr::CreateScnGroup (room for more models)
+keep-func 0x805638FC  # ScnMgr::CreateScnGroupEx
+keep-func 0x8078746C  # ClipInfoMgr::CreateInstance
+keep-func 0x807875EC  # ClipInfoMgr::__ct
+
+# Retro Rewind's own item rules on item objects (its custom item toggles, item modes, Battle
+# Royale, its Item Rain's "all items can land"), which Item Fever's item set replaces:
+own-func 0x80790AFC   # Item::InitAllObjProperties (Retro Rewind's ItemBehaviour.cpp, 6 calls)
+own-func 0x80790AD8   # Item::LoadObjProperties (Retro Rewind's AllowDroppedItems)
+# Item-related sites both packs patch, where Item Fever's version goes with its items
+# (24-racer run: a Thunder Cloud without a model after Retro Rewind's Mega TC handled a strike).
+keep 0x80580630       # cloud strike: Item Fever's cloud rework, not Retro Rewind's MegaTC.cpp
+keep 0x80567F84       # Kart::Damage::ApplyBananaDamage (Retro Rewind: Battle Royale item eject)
+keep 0x805967AC       # Kart::Sub::Update: Feather (Item Fever's Feather item, slot 0x1D)
+keep 0x805973B4       # Kart::Player::ApplyPhysics: Feather
+keep 0x805B68DC       # Kart::Collision::UpdateCollisionsInner: Feather
+
+# Sound. Retro Rewind replaces the race's sound heap with a tiny one and loads race sounds into the
+# scene heaps (MiscSound.cpp: its big course and UI archives leave no 10 MiB of contiguous MEM2).
+# Giving the race the game's own 10 MiB sound heap back instead (the lines below) ran a 100-racer
+# race out of memory (TPL panic), so Retro Rewind's scheme stays; the silent countdown is open.
+#drop-rr 0x805542D8    # RaceScene::CreateAndInitInstances: the race sound heap's creation (size)
+#drop-rr 0x806FE024    # Audio::GameHeap::Initialize
+#drop-rr 0x800A2FF0    # nw4r::snd::SoundHeap::Alloc(virtual): to the scene heaps
+#drop-rr 0x800A3060    # nw4r::snd::SoundHeap::Alloc
+# Item Fever's own sound heap at boot (Audio::Manager::Init 0x80717150, InitSelf 0x8071724C: 6 -> 10
+# MiB from MEM2) is left out: with Retro Rewind it stopped the boot (SoundArchivePlayer::Setup).
+# The boot sound heap (Audio::Manager::InitSelf, 6 MiB) could not hold sound group 14 of Item
+# Fever's sound archive next to Retro Rewind's sounds (MKW100_TRACE_SOUND: group 14 failed to load,
+# then the race's sounds did not start: silent countdown and start). 10 MiB, as Item Fever sets it;
+# the passed heap has only about 6 MiB free with both packs, so the runtime takes the audio heaps from
+# the root scene's debug heap then (runtime/src/hle/rr_item_fever.cpp, AudioManagerInitSelf):
+write32 0x80717280 0x3C6000A0   # lis r3, 0xA0: 10 MiB (the game: 6)
+# Item Fever's patches in sound functions Retro Rewind does not patch (item sounds):
+keep-func 0x8070FD10  # Audio::ItemAlterationMgr::Update
+keep-func 0x8070FEC8  # Audio::ItemAlterationMgr::UpdateStatus
+keep-func 0x8071007C  # Audio::ItemAlterationMgr::SetAudioAlteration
+keep-func 0x80710308  # Audio::ItemAlterationMgr::PlayMegaMusic
+keep-func 0x8070BE0C  # Audio::KartActor::SetNonLocalVolumeAndPriority
+keep-func 0x8009C410  # nw4r::snd::Sound3DActor::SetupSound
+keep-func 0x8008EF20  # nw4r::snd::detail::BasicSound::UpdateParam
+
+# Item Fever patches in race functions Retro Rewind also patches, at sites Retro Rewind leaves alone
+# (no clash). Left out at first, which broke items whose code hangs off them (user play test
+# 2026-11-16: the Banzai Bill ran at Bullet Bill speed, never ended and blocked the item slot; the
+# penguin suit was invisible). Not kept: menus, online, heap sizes, file loading, course lighting
+# and fog, battle and team scoring, the start-grid physics. Found with scripts/mkw100/pul_hooks.py.
+keep 0x80554C68   # RaceScene::UpdateRaceInstances
+keep 0x80554CC8   # RaceScene::UpdateRaceInstances
+keep 0x8056271C   # ScnMgr::DrawModelsImpl
+keep 0x80562AC8   # ScnMgr::UpdateScnRoot
+keep 0x8056973C   # 0x805696cc
+keep 0x8056EEB4   # 0x8056ee24
+keep 0x8056F7F0   # Kart::Collision::CheckKartCollision
+keep 0x80570E3C   # 0x80570da8
+keep 0x80570E48   # 0x80570da8
+keep 0x80571958   # 0x805718d4
+keep 0x80571A2C   # 0x805718d4
+keep 0x80571AA0   # 0x805718d4
+keep 0x805725F8   # Kart::Collision::CheckItemCollision
+keep 0x80572614   # Kart::Collision::CheckItemCollision
+keep 0x805727B4   # Kart::Collision::CheckItemCollision
+keep 0x80572B7C   # Kart::Collision::CheckItemCollision
+keep 0x80573280   # Kart::Collision::HandleFibCollision
+keep 0x80578DC0   # Kart::Movement::Update
+keep 0x805792EC   # Kart::Movement::Update
+keep 0x805795D8   # Kart::Movement::Update
+keep 0x80579888   # Kart::Movement::Update
+keep 0x80579890   # Kart::Movement::Update
+keep 0x80579920   # Kart::Movement::Update
+keep 0x80579B58   # 0x80579a50
+keep 0x80579FCC   # 0x80579f6c
+keep 0x8057A13C   # 0x8057a13c
+keep 0x8057DEAC   # Kart::Movement::UpdateManualDrift
+keep 0x80596534   # Kart::Sub::Update
+keep 0x80596DFC   # Kart::Player::ApplyPhysics
+keep 0x80596E08   # Kart::Player::ApplyPhysics
+keep 0x80597188   # Kart::Player::ApplyPhysics
+keep 0x805A21D0   # RaceCamera::Update
+keep 0x805A29A4   # RaceCamera::Update
+keep 0x805A29D4   # RaceCamera::Update
+keep 0x805A34B0   # RaceCamera::UpdateCamValues
+keep 0x805A3908   # RaceCamera::UpdateCamValues
+keep 0x805A3C10   # RaceCamera::UpdateCamValues
+keep 0x805A3D2C   # RaceCamera::UpdateCamValues
+keep 0x805B43F8   # RendererRaceModels::vf_0x1c
+keep 0x805B68B8   # Kart::Collision::UpdateCollisionsInner
+keep 0x805B68D8   # Kart::Collision::UpdateCollisionsInner
+keep 0x805B7024   # Kart::Collision::UpdateWheelCollision
+keep 0x80695C18   # Effects::Player::UpdateNonItemEffects
+keep 0x80698064   # Effects::Player::UpdateKartEffects
+keep 0x80698104   # Effects::Player::UpdateKartEffects
+keep 0x806DC5E0   # 0x806dc5e0
+keep 0x806EB228   # 0x806eb184
+keep 0x806EB23C   # 0x806eb184
+keep 0x80727D10   # 0x80727cf8
+keep 0x80727D68   # 0x80727d50
+keep 0x80727F24   # 0x80727ef4
+keep 0x80728018   # 0x80727f60
+keep 0x80728A30   # 0x80728a18
+keep 0x80728A70   # 0x80728a58
+keep 0x80728CC8   # 0x80728cc8
+keep 0x8073A2A4   # 0x8073a0e8
+keep 0x8073A508   # 0x8073a384
+keep 0x8073A7F8   # 0x8073a674
+keep 0x8073AA24   # 0x8073a994
+keep 0x8075F9E4   # 0x8075f76c
+keep 0x8078D08C   # 0x8078cfa4
+keep 0x807C1CF4   # 0x807c1c8c
+keep 0x807C243C   # 0x807c243c
+keep 0x807CB774   # 0x807cb530
+keep 0x807CD308   # 0x807cc174
+keep 0x807CF8F8   # 0x807cf510
+keep 0x807D04A0   # 0x807cf9f0
+keep 0x807D052C   # 0x807cf9f0
+keep 0x807D07C0   # 0x807d0744
+keep 0x807F2BC8   # 0x807f2b74
+keep 0x807F2BFC   # 0x807f2b74
+keep 0x807F2C48   # 0x807f2b74
+keep 0x807F34C0   # 0x807f2c84
+keep 0x807F4464   # 0x807f3d68
+keep 0x8081FD90   # Object::LoadGraphics
+keep 0x8081FDB4   # Object::LoadGraphics
+keep 0x808274A8   # ObjectsMgr::CreateAllObjects
+keep 0x808274AC   # ObjectsMgr::CreateAllObjects
+keep 0x808278C8   # ObjectsMgr::CreateAllObjects
+keep 0x8082AF68   # ObjectsMgr::HandleItemCollision
+keep 0x8082EDE8   # 0x8082ec9c
+keep 0x8082EE2C   # 0x8082ec9c
+keep 0x8082EF44   # 0x8082ec9c
+keep 0x8082F674   # BackModelMgr::Update
+keep 0x8082F718   # BackModelMgr::Update
+
+# User's RR+IF play test, 2026-11-24 (Chain Chomp, Snowball, Ice Flower and Rock did nothing, no item
+# timer bar or Purple Shell distance meter): Item Fever patches the earlier audit left out.
+# Its file lookups: a kart-archive lookup of "honeBall" (the Snowball) or "ice.brres" (the Ice
+# Flower) that fails is retried in Common. Retro Rewind does not patch these functions.
+keep 0x805411FC   # ArchiveMgr::GetFile
+keep 0x805413C8   # ArchiveMgr::GetKartArchiveFile
+# Its countdown control's update, which also draws its item timer and distance texts ([MKWCI-DIST]).
+keep 0x807EE358   # CtrlRaceCount::OnUpdate
+# Both packs wrap ObjectsMgr::CreateInstance's two calls of ObjectsMgr::CreateAllObjects. Item
+# Fever's wrapper adds its objects (Chain Chomps, Goombas, ...) to the course's, then calls the
+# game's CreateAllObjects through ctr; nested, it calls Retro Rewind's wrapper of that site instead
+# (r4 = 1 at the first call, 0 at the second).
+keep 0x8082A7D4   # ObjectsMgr::CreateInstance+0x50
+keep 0x8082A800   # ObjectsMgr::CreateInstance+0x7C
+nest-ctr 0x51F74 0x51F88 0x4FF0 0x9A04 build=5061374c   # Retro Rewind 6.13.5
+nest-ctr 0x51F74 0x51F88 0x51F0 0xA62C build=7a4085f2   # Retro Rewind 6.14.0 (its wrappers moved)
+nest-ctr 0x51F74 0x51F88 0x529C 0xA6D8 build=bc19e619   # Retro Rewind 6.14.3
+# Both packs wrap Kart::Movement::Update's call of Kart::Boost::Update (Item Fever: the Rock's giga
+# combo); Item Fever's wrapper calls Retro Rewind's.
+keep 0x8057934C   # Kart::Movement::Update+0xA70
+nest-bl 0x17234 0x39C78 build=5061374c   # Retro Rewind 6.13.5
+nest-bl 0x17234 0x3FA74 build=7a4085f2   # Retro Rewind 6.14.0
+nest-bl 0x17234 0x3FDDC build=bc19e619   # Retro Rewind 6.14.3
+# Both packs wrap Kart::Player::ApplyPhysics' call of Kart::Collision::CheckKartCollision. Item Fever's
+# wrapper lets a Boo's ghost through other karts (without it a Boo Mushroom's user bumps off them and
+# never gets close enough to steal) and does the boulder's bumps; it now calls Retro Rewind's, which
+# only turns kart bumps off in some modes.
+keep 0x80596DC8   # Kart::Player::ApplyPhysics+0xCC
+nest-bl 0x709A4 0x11558 build=5061374c   # Retro Rewind 6.13.5
+nest-bl 0x709A4 0x12D8C build=7a4085f2   # Retro Rewind 6.14.0
+nest-bl 0x709A4 0x12E70 build=bc19e619   # Retro Rewind 6.14.3

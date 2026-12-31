@@ -1,4 +1,5 @@
 #include "guest_flat_memory.h"
+#include "memory.h"
 
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -12,7 +13,6 @@
 #include <vector>
 
 namespace GuestFlat {
-bool g_requiresCheckedAccess = false;
 namespace {
 
 struct Store {
@@ -42,6 +42,8 @@ inline uint64_t RoundUp(uint64_t value, uint64_t align) {
 uint64_t Offset(const RegionRequest& r) {
     if (r.backing == Backing::Mem1) return r.base & 0x1fffffffu;
     if (r.backing == Backing::Mem2) return (r.base & 0x1fffffffu) - 0x10000000u;
+    if (r.backing == Backing::Extra) return (r.base & 0x0fffffffu) - Memory::kExtraRamPhysicalBase;
+    if (r.backing == Backing::Extra2) return r.base & 0x1fffffffu;
     return 0;
 }
 
@@ -57,7 +59,6 @@ bool IsActive() { return g_active; }
 void Initialize(const std::vector<RegionRequest>& regions) {
     std::lock_guard lock(g_mutex);
     const uint64_t pageSize = static_cast<uint64_t>(getpagesize());
-    g_requiresCheckedAccess = pageSize > kGuestPageSize;
     if (g_active) {
         if (!Same(g_layout, regions))
             throw std::runtime_error("flat guest layout cannot be remapped");
@@ -156,6 +157,19 @@ void Initialize(const std::vector<RegionRequest>& regions) {
         g_base = nullptr;
         throw;
     }
+}
+
+std::vector<BackingStore> BackingStores() {
+    std::vector<BackingStore> stores;
+    for (const auto& s : g_stores) stores.push_back({s.host, s.size});
+    return stores;
+}
+
+uint32_t GuestAddress(const uint8_t* host) {
+    for (const auto& m : g_mappings) {
+        if (host >= m.host && host < m.host + m.size) return m.base + static_cast<uint32_t>(host - m.host);
+    }
+    return 0;
 }
 
 uint8_t* HostPointer(uint32_t a) {

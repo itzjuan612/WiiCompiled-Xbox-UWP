@@ -13,11 +13,11 @@ source "$workspace_source/Launcher/build-cache.sh"
 
 if [[ ! -d "$workspace" ]]; then
     /usr/bin/ditto "$workspace_source" "$workspace"
-    mkw_sync_record_state "$workspace_source" "$workspace" aurora-main projects runtime Launcher || true
+    mkw_sync_record_state "$workspace_source" "$workspace" aurora-main patches projects runtime Launcher || true
 else
     # A repair must restore missing packaged inputs even when the version has not changed.
     # Assets, the user's Retro Rewind package and native build caches live outside these trees.
-    mkw_sync_tree "$workspace_source" "$workspace" aurora-main projects runtime Launcher
+    mkw_sync_tree "$workspace_source" "$workspace" aurora-main patches projects runtime Launcher
     if [[ ! -f "$workspace/.bundle-version" || "$(<"$workspace_source/.bundle-version")" != "$(<"$workspace/.bundle-version")" ]]; then
         rm -rf "$workspace/translator"
         /usr/bin/ditto "$workspace_source/.bundle-version" "$workspace/.bundle-version"

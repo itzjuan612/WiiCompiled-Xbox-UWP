@@ -4,6 +4,8 @@
 
 #include <deque>
 
+extern "C" const uint8_t kMkwRetroRewindBuild = 0;
+
 namespace TextureBindingTest {
 struct Command {
     std::unique_ptr<std::byte[]> storage;

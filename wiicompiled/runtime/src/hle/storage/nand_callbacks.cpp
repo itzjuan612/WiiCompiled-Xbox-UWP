@@ -1,5 +1,6 @@
 #include "nand_internal.h"
 #include "guest_callback_state.h"
+#include "save_state.h"
 
 // Guest callback dispatch: host NAND work completes synchronously, so an "async" call just
 // queues its guest completion callback here and an HLE pump dispatches it later.
@@ -17,6 +18,12 @@ struct PendingNandCallback {
 
 static std::mutex g_pendingNandCallbackMutex;
 static std::deque<PendingNandCallback> g_pendingNandCallbacks;
+
+MKW_SAVE_STATE(GuestCallbacks::nandDraining);  // the game thread's
+MKW_SAVE_STATE_PART("answers of the console's storage", []() -> const char* {
+    std::lock_guard<std::mutex> lock(g_pendingNandCallbackMutex);
+    return g_pendingNandCallbacks.empty() ? nullptr : "the game waits for its storage";
+}, nullptr, nullptr);
 
 static void DispatchNandCallback(CpuContext* cpu, uint32_t callbackPtr, int32_t result, uint32_t commandBlock) {
     if (callbackPtr == 0) {

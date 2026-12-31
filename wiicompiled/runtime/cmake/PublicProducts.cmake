@@ -141,6 +141,10 @@ if(MKW_SETUP_VERSION)
     set_property(SOURCE "${MKW_RUNTIME_SOURCE_DIR}/game/setup_version.cpp" APPEND PROPERTY
         COMPILE_DEFINITIONS "MKW_SETUP_VERSION=\"${MKW_SETUP_VERSION}\"")
 endif()
+if(MKW100_VERSION)
+    set_property(SOURCE "${MKW_RUNTIME_SOURCE_DIR}/game/setup_version.cpp" APPEND PROPERTY
+        COMPILE_DEFINITIONS "MKW100_VERSION=\"${MKW100_VERSION}\"")
+endif()
 mkw_runtime_link_dependencies(mkw_game_data PRIVATE)
 set_target_properties(mkw_game_data PROPERTIES UNITY_BUILD OFF)
 mkw_apply_common_compile_options(mkw_game_data)
@@ -413,6 +417,18 @@ function(mkw_configure_product target)
     add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${MKW_INITIAL_PIPELINE_CACHE}"
         "$<TARGET_FILE_DIR:${target}>/initial_pipeline_cache.db" VERBATIM)
+
+    # mkw100 position icons: the glyphs places past 12th are drawn from (runtime/src/hle/rank_icons.cpp;
+    # credits in the README).
+    add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${MKW_RUNTIME_SOURCE_DIR}/assets/rank_icons"
+        "$<TARGET_FILE_DIR:${target}>/rank_icons" VERBATIM)
+
+    # mkw100 runtime assets, mounted over the disc (hud_speedometer.cpp). Without the folder the game
+    # stops at startup with "ARCInitHandle: bad archive format". Install-MKW100.ps1 copies it to play\.
+    add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${MKW_RUNTIME_SOURCE_DIR}/assets/mkw100/MKW100"
+        "$<TARGET_FILE_DIR:${target}>/mkw100_assets/MKW100" VERBATIM)
 
     # Non-Windows TLS (runtime/src/hle/net/network_ssl.cpp's mbed TLS path) needs a trusted root
     # CA bundle to verify server certificates against - Windows gets this for free from the OS via

@@ -22,7 +22,7 @@ struct GuestRamAlias {
     uint32_t guestBase = 0;
 };
 
-std::array<GuestRamAlias, 2> g_aliases{};
+std::array<GuestRamAlias, 4> g_aliases{};  // MEM1, MEM2, mkw100's extra RAM
 
 bool HostToGuest(const void* hostPtr, size_t size, uint32_t& outAddr) noexcept {
     for (const auto& alias : g_aliases) {
@@ -68,6 +68,8 @@ GuestRamAlias ResolveAlias(uint32_t guestBase, size_t size) noexcept {
 void InstallAuroraHooks() {
     g_aliases[0] = ResolveAlias(Memory::kMem1CachedBase, Memory::kMem1Size);
     g_aliases[1] = ResolveAlias(Memory::kMem2CachedBase, Memory::kMem2Size);
+    g_aliases[2] = ResolveAlias(Memory::kExtraRamCachedBase, Memory::kExtraRamSize);  // unset: digested each time
+    if (Memory::HasExtraRam2()) g_aliases[3] = ResolveAlias(Memory::kExtraRam2CachedBase, Memory::kExtraRam2Size);
     if (g_aliases[0].hostBase == nullptr || g_aliases[1].hostBase == nullptr) {
         // Without both banks a host pointer cannot be classified, so leaving the
         // hooks uninstalled is the only safe answer: aurora then digests every

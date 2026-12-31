@@ -49,6 +49,9 @@ auto fmt::formatter<AuroraLogLevel>::format(AuroraLogLevel level, format_context
 
 // --- GPU resources (default-constructed, not used in tests) ---
 namespace aurora::gfx::detail {
+void racer_config(const gx::PipelineConfig&) {}
+bool capturing_racer() { return false; }
+void racer_model(uint32_t, uint32_t, const float*) {}
 Resources& resources() noexcept {
   static Resources resources;
   return resources;

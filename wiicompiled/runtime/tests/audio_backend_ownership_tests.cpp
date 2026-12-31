@@ -50,6 +50,7 @@ extern "C" bool SDL_SetAudioStreamGain(SDL_AudioStream*, float value) {
     gain = value;
     return !failGain;
 }
+extern "C" bool SDL_SetAudioStreamFrequencyRatio(SDL_AudioStream*, float) { return true; }
 extern "C" int SDL_GetAudioStreamQueued(SDL_AudioStream*) { return 0; }
 extern "C" bool SDL_PutAudioStreamData(SDL_AudioStream*, const void*, int) { return true; }
 

@@ -216,6 +216,24 @@ TEST_F(RuntimeTextureBindingTest, ProducerBacklogUsesExecutedBytes) {
     ExpectFast(kObject, 2);
 }
 
+TEST_F(RuntimeTextureBindingTest, RaceAnimationReadsCurrentGuestLodWithoutDrainingWorker) {
+    Init();
+    Warm();
+    GxWorker::detail::g_active = true;
+    GX__InitTexObjLOD_80170a4c(kObject, GX_NEAR, GX_LINEAR, 0, 0, -0.5f, 1, 0, GX_ANISO_2);
+    ASSERT_FALSE(TextureBindingTest::commands.empty());
+    gFastRaceSceneTasks = true;
+    GX__GetTexObjLODAll_80170cbc(kObject, kOtherObject, kOtherObject + 4, 0, 0, kOtherObject + 8, 0, 0, 0);
+    gFastRaceSceneTasks = false;
+    EXPECT_FALSE(TextureBindingTest::commands.empty());
+    EXPECT_EQ(Memory::Read32(kOtherObject), uint32_t(GX_NEAR));
+    EXPECT_EQ(Memory::Read32(kOtherObject + 4), uint32_t(GX_LINEAR));
+    EXPECT_EQ(Memory::Read32(kOtherObject + 8), std::bit_cast<uint32_t>(-0.5f));
+    GX__GetTexObjLODAll_80170cbc(kObject, 0, 0, 0, 0, kOtherObject + 12, 0, 0, 0);
+    EXPECT_TRUE(TextureBindingTest::commands.empty());
+    EXPECT_EQ(Memory::Read32(kOtherObject + 12), Memory::Read32(kOtherObject + 8));
+}
+
 TEST_F(RuntimeTextureBindingTest, MetadataAndHostWritersRequireFullLoad) {
     Init();
     Warm();

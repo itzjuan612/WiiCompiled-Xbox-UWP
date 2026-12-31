@@ -9,6 +9,9 @@
 .serena/
 msvc-junctions/
 
+# UWP build output at the clone root (experiment workspace layout)
+/native-build-uwp*/
+
 # Personal runtime configuration (console paths, controller bindings)
 /Config.toml
 

@@ -160,8 +160,8 @@ void TestRanges() {
     }
 
     Require(MemoryInline::ResolveStackRangeHost(0x80010000u, 16) ==
-                (GuestFlat::RequiresCheckedAccess() ? nullptr : MKW_FLAT_GUEST_BASE + 0x80010000u),
-            "stack range did not follow host page policy");
+                MKW_FLAT_GUEST_BASE + 0x80010000u,
+            "stack range in plain memory failed");
     Require(!MemoryInline::ResolveStackRangeHost(0u, 0) && !MemoryInline::ResolveStackRangeHost(0u, 0x10001),
             "stack range exceeded the displacement window");
     Require(MemoryInline::ResolveStackRangeHost(kTopBase, 0x10000) ==
@@ -251,6 +251,23 @@ void TestWritableRanges() {
             "sparse writable range entered an executable page");
     Require(!MemoryInline::TryGetWritablePointerFast(executable - 1, SIZE_MAX, pointer),
             "sparse writable lookup accepted an overflowing length");
+    if (GuestFlat::RequiresCheckedAccess()) {
+        const uint32_t page = executable & ~MemoryInline::kPageMask;
+        Require(MemoryInline::ResolveRangeHost(page, 0, 4, false, true) == nullptr &&
+                    MemoryInline::ResolveRangeHost(page, 0, 4, true, true) == nullptr,
+                "resolved write entered a page with code");
+        Require(MemoryInline::ResolveRangeHost(page, 0, 4, true, false) == MKW_FLAT_GUEST_BASE + page,
+                "resolved read of a page with code failed");
+        Require(MemoryInline::ResolveRangeHost(page + MemoryInline::kPageSize, -4, 8, false, true) == nullptr &&
+                    MemoryInline::ResolveRangeHost(page + MemoryInline::kPageSize, 0, 8, false, true) ==
+                        MKW_FLAT_GUEST_BASE + page + MemoryInline::kPageSize,
+                "resolved write did not stop at the page with code");
+        // A store beside the code takes the checked path and still arrives.
+        MemoryInline::FlatWrite32(executable - 8, 0x01020304u);
+        MemoryInline::FlatWriteFloat32(executable - 4, 1.0);
+        Require(Memory::Read32(executable - 8) == 0x01020304u && Memory::Read32(executable - 4) == 0x3F800000u,
+                "store beside code was lost");
+    }
     RecompMod::g_executableWriteGuardPages[executable >> 12].store(0);
     RecompMod::g_executableWriteGuardCoarsePages[executable >> 20].store(0);
     Memory::RefreshWritableFastPathsForExecutableRanges();
@@ -473,6 +490,45 @@ void TestByteLoopPrefix() {
     Memory::ClearDeferredReads();
 }
 
+// Hosts with pages over 4 KiB: what the page tables call plain memory is accessed directly.
+void TestCheckedDirectAccess() {
+    if (!GuestFlat::RequiresCheckedAccess()) return;
+    constexpr uint32_t plain = 0x80100000u;
+    uint8_t* const host = MemoryInline::ResolveRangeHost(plain + 0x100, -0x10, 0x40, true, true);
+    Require(host == MKW_FLAT_GUEST_BASE + plain + 0xF0, "resolved range of plain memory failed");
+    MemoryInline::WriteResolved32(host, 0x10, plain + 0x100, 0xA1B2C3D4u);
+    Require(Memory::Read32(plain + 0x100) == 0xA1B2C3D4u, "direct store is not what the checked read sees");
+    // Saved registers on the stack.
+    uint8_t* const slots = MemoryInline::ResolveStackRangeHost(plain + 0x200, 32);
+    Require(slots == MKW_FLAT_GUEST_BASE + plain + 0x200, "stack range of plain memory failed");
+    MemoryInline::WriteStackGprs(slots, MemoryInline::StackGprBlock<8>{{1, 2, 3, 4, 5, 6, 7, 0xA1B2C3D4u}});
+    for (uint32_t i = 0; i < 8; ++i) {
+        Require(Memory::Read32(plain + 0x200 + 4 * i) == (i < 7 ? i + 1 : 0xA1B2C3D4u), "saved registers are not what the checked read sees");
+    }
+    Memory::Write32(plain + 0x204, 0x01020304u);
+    const auto quad = MemoryInline::ReadStackGprs(slots);
+    Require(quad.words[0] == 1 && quad.words[1] == 0x01020304u && quad.words[3] == 4, "restored registers are not what the checked store wrote");
+    MemoryInline::FlatWrite16(plain + 0x102, 0x1122);
+    MemoryInline::FlatWrite8(plain + 0x100, 0x33);
+    Require(MemoryInline::ReadResolved32(host, 0x10, plain + 0x100) == 0x33B21122u, "direct read missed a store");
+    MemoryInline::FlatWriteFloat64(plain + 0x108, -2.5);
+    Require(Memory::ReadFloat64(plain + 0x108) == -2.5, "direct double store failed");
+    Require(MemoryInline::ResolveRangeHost(kSmallBase, 0, 4, true, false) == nullptr &&
+                MemoryInline::ResolveRangeHost(0x70000000u, 0, 4, true, false) == nullptr &&
+                MemoryInline::ResolveRangeHost(0xCC000000u, 0, 4, true, true) == nullptr,
+            "resolved range of small, unmapped or MMIO memory left the checked path");
+
+    unsigned calls = 0;
+    Require(Memory::RegisterDeferredRead(plain + 0x200, 4, CountRead, &calls) != 0, "deferred registration failed");
+    Require(MemoryInline::ResolveRangeHost(plain, 0, 4, true, false) == nullptr &&
+                MemoryInline::ResolveRangeHost(plain, -4, 8, true, false) == nullptr,
+            "resolved read of a page with a deferred read left the checked path");
+    (void)MemoryInline::ReadResolved32(nullptr, 0, plain + 0x200);
+    Require(calls == 1 && MemoryInline::ResolveRangeHost(plain, 0, 4, true, false) != nullptr,
+            "page did not become direct after its deferred read");
+    Memory::ClearDeferredReads();
+}
+
 void TestDeferredRanges() {
     unsigned calls = 0;
     Require(Memory::RegisterDeferredRead(0x80000001u, SIZE_MAX, CountRead, &calls) == 0,
@@ -500,6 +556,14 @@ void TestDeferredRanges() {
             "overlapping resolution did not consume the deferred read once");
     Require(MemoryInline::ResolveDeferredReads(0x80000100u, 4) && calls == 1,
             "materialized deferred read fired twice");
+    // A range that starts in a 1 MiB page without any and ends in one with a read.
+    unsigned across = 0;
+    Require(Memory::RegisterDeferredRead(0x80100000u, 4, CountRead, &across) != 0,
+            "deferred registration at a page start failed");
+    Require(MemoryInline::ResolveDeferredReads(0x800FFFF0u, 0x10) && across == 0,
+            "resolution of the page before consumed a deferred read");
+    Require(MemoryInline::ResolveDeferredReads(0x800FFFF0u, 0x20) && across == 1,
+            "resolution across pages missed a deferred read");
     Require(Memory::RegisterDeferredRead(UINT32_MAX, 1, CountRead, &calls) != 0,
             "deferred range ending at 4 GiB failed");
     Require(MemoryInline::ResolveDeferredReads(UINT32_MAX, 1) && calls == 2,
@@ -727,8 +791,6 @@ bool OldSpanNeedsPolicy(uint32_t address, uint32_t length) {
 
 uint8_t* OldResolveRangeHost(uint32_t start, uint32_t length, bool needsWrite) {
     if (length == 0 || length > MemoryInline::kPageSize || start > UINT32_MAX - (length - 1)) return nullptr;
-    // Hosts with pages larger than 4 KiB keep every resolved access on the checked path.
-    if (GuestFlat::RequiresCheckedAccess()) return nullptr;
     if (needsWrite && (MemoryInline::FlatWriteNeedsPolicy(start) ||
                        MemoryInline::FlatWriteNeedsPolicy(start + (length - 1))))
         return nullptr;
@@ -737,6 +799,8 @@ uint8_t* OldResolveRangeHost(uint32_t start, uint32_t length, bool needsWrite) {
 
 void CheckSpanAndRange(uint32_t address, uint32_t length, uint64_t& mismatches) {
     mismatches += MemoryInline::FlatWriteSpanNeedsPolicy(address, length) != OldSpanNeedsPolicy(address, length);
+    // Hosts with large pages ask the page tables instead, which TestCheckedDirectAccess tests.
+    if (GuestFlat::RequiresCheckedAccess()) return;
     for (bool needsWrite : {false, true}) {
         mismatches += MemoryInline::ResolveRangeHost(address, 0, length, true, needsWrite) !=
                       OldResolveRangeHost(address, length, needsWrite);
@@ -1221,6 +1285,7 @@ int main(int argc, char** argv) {
             TestByteLoopPrefix();
             TestStackGuardProbe();
             TestFlatZero32();
+            TestCheckedDirectAccess();
             TestDeferredRanges();
             TestInvalidConfig();
         }

@@ -1,5 +1,6 @@
 ﻿// gx_texture.cpp - Texture Object and TLUT Functions
 #include "gx_internal.h"
+#include "../kart_view.h"
 #include "runtime_log.h"
 
 // Aurora's source layout supplies the identity carried by GXLoadTexObj.
@@ -76,7 +77,9 @@ static void WriteGuestTexObj(uint32_t addr, uint32_t dataAddr, uint16_t width, u
         ((width - 1u) & 0x3FFu) |
         (((height - 1u) & 0x3FFu) << 10) |
         ((format & 0xFu) << 20);
-    const uint32_t word3 = (dataAddr >> 5) & 0x00FFFFFFu;
+    // The hardware's 24 bits, and mkw100's 25th for the extra RAM above MEM2 (Memory::kExtraRam2*):
+    // the register number the top byte is for is written by GXLoadTexObj, which is native here.
+    const uint32_t word3 = (dataAddr >> 5) & 0x01FFFFFFu;
     const uint32_t blocksX = (static_cast<uint32_t>(width) + ((1u << blockShiftX) - 1u)) >> blockShiftX;
     const uint32_t blocksY = (static_cast<uint32_t>(height) + ((1u << blockShiftY) - 1u)) >> blockShiftY;
     const uint16_t blockCount = static_cast<uint16_t>((blocksX * blocksY) & 0x7FFFu);
@@ -734,11 +737,20 @@ PPC_NATIVE_OVERRIDE_VOID(80170dc8, GX__LoadTexObjPreLoaded_80170dc8, (uint32_t o
 // Texture Object Getters
 // ============================================================================
 
-extern "C" void GX__GetTexObjAll_80170bf8(uint32_t oa, uint32_t dp, uint32_t wp, uint32_t hp, uint32_t fp, uint32_t wsp, uint32_t wtp, uint32_t mp) {
+static bool ReadTextureForAnimation(uint32_t oa, TexObjMeta& meta) {
+    // inittexobjsplit writes the sdk bytes immediately, before the worker gets the host copy.
+    if (gFastRaceSceneTasks && GxWorker::ShouldDefer()) {
+        meta = ExtractTexObjMetaFromGuest(oa);
+        if (meta.width && meta.height && meta.dataAddr) return true;
+    }
     GX_SYNC_INLINE();
     std::lock_guard<std::mutex> guard(g_texObjMutex);
+    return TryGetOrExtractTexObjMeta(oa, meta);
+}
+
+extern "C" void GX__GetTexObjAll_80170bf8(uint32_t oa, uint32_t dp, uint32_t wp, uint32_t hp, uint32_t fp, uint32_t wsp, uint32_t wtp, uint32_t mp) {
     TexObjMeta meta;
-    if (!TryGetOrExtractTexObjMeta(oa, meta)) {
+    if (!ReadTextureForAnimation(oa, meta)) {
         RT_LOGF(RT_TAG_GX, "GXGetTexObjAll: failed to get metadata for GXTexObj @0x%08X\n", oa);
         // Return zeros on failure
         if (dp) Memory::Write32(dp, 0); if (wp) Memory::Write16(wp, 0); if (hp) Memory::Write16(hp, 0); 
@@ -750,10 +762,8 @@ extern "C" void GX__GetTexObjAll_80170bf8(uint32_t oa, uint32_t dp, uint32_t wp,
 PPC_NATIVE_OVERRIDE_VOID(80170bf8, GX__GetTexObjAll_80170bf8, (uint32_t oa, uint32_t dp, uint32_t wp, uint32_t hp, uint32_t fp, uint32_t wsp, uint32_t wtp, uint32_t mp), (oa, dp, wp, hp, fp, wsp, wtp, mp));
 
 extern "C" void GX__GetTexObjLODAll_80170cbc(uint32_t oa, uint32_t mifp, uint32_t mafp, uint32_t milp, uint32_t malp, uint32_t lbp, uint32_t bcp, uint32_t elp, uint32_t map) {
-    GX_SYNC_INLINE();
-    std::lock_guard<std::mutex> guard(g_texObjMutex);
     TexObjMeta meta;
-    if (!TryGetOrExtractTexObjMeta(oa, meta)) {
+    if (!ReadTextureForAnimation(oa, meta)) {
         RT_LOGF(RT_TAG_GX, "GXGetTexObjLODAll: failed to get metadata for GXTexObj @0x%08X\n", oa);
         // Return zeros on failure
         if (mifp) Memory::Write32(mifp, 0); if (mafp) Memory::Write32(mafp, 0); if (milp) Memory::WriteFloat32(milp, 0.0f);
@@ -770,12 +780,14 @@ PPC_NATIVE_OVERRIDE_VOID(80170cbc, GX__GetTexObjLODAll_80170cbc, (uint32_t oa, u
 // ============================================================================
 
 static constexpr uint32_t kTlutLoadRegister = 0x64000000u;
+// the hardware's 24 bits and mkw100's 25th for extra ram 2, as in WriteGuestTexObj
+static constexpr uint32_t kTlutAddressMask = 0x01ffffffu;
 
 extern "C" void GX__InitTlutObj_80170f80(uint32_t object, uint32_t data, uint32_t format, uint32_t entries) {
     // nw4r copies and compares these words before loading a palette
     try {
         Memory::Write32(object, (format & 3u) << 10);
-        Memory::Write32(object + 4, kTlutLoadRegister | ((data >> 5) & 0x00ffffffu));
+        Memory::Write32(object + 4, kTlutLoadRegister | ((data >> 5) & kTlutAddressMask));
         Memory::Write16(object + 8, static_cast<uint16_t>(entries));
         GxWorker::Run([object] {
             std::lock_guard guard(g_tlutObjMutex);
@@ -812,13 +824,13 @@ extern "C" void GX__LoadTlut_80170fa8(uint32_t object, uint32_t slot) {
     try {
         // the guest may reuse this descriptor before the worker gets to it
         const uint32_t source = Memory::Read32(object + 4);
-        if ((source & 0xff000000u) != kTlutLoadRegister) return;
+        if ((source & ~kTlutAddressMask) != kTlutLoadRegister) return;
         // default gx regions start at 0xc0000 and 0xe0000, in 512-byte units above 0x80000
         const uint32_t region = slot < 16 ? 0x200u + slot * 16 : 0x300u + (slot - 16) * 64;
         const uint32_t control = Memory::Read32(object);
         Memory::Write32(object, (control & ~0x3ffu) | region);
         const TlutObjMeta palette{
-            .dataAddr = (source & 0x00ffffffu) << 5,
+            .dataAddr = (source & kTlutAddressMask) << 5,
             .entries = Memory::Read16(object + 8),
             .format = (control >> 10) & 3u,
             .dirty = false,

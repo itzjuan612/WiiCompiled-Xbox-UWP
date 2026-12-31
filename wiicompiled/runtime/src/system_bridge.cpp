@@ -627,7 +627,7 @@ void SystemBridge::WriteGuestMemorySnapshot(std::ostream& os, const std::filesys
         writeRegion("MEM1", kMem1Base, kMem1Size, mem1Path);
     }
     constexpr uint32_t kMem2Base = 0x90000000u;
-    for (uint32_t mem2Size : {0x08000000u, 0x04000000u}) {
+    for (uint32_t mem2Size : {0x10000000u, 0x08000000u, 0x04000000u}) {
         if (!Memory::Contains(kMem2Base, mem2Size)) {
             continue;
         }

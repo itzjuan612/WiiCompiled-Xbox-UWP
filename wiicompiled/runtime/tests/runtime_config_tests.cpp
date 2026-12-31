@@ -4,6 +4,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 bool Require(bool value, const char* message) {
@@ -124,6 +125,18 @@ int main() {
         if (!Require(!config.metalFxSpatialUpscaling, "invalid MetalFX setting was accepted")) return 1;
     }
     {
+        std::istringstream input("[controller]\na = \"south\"\n\n[controller.gamecube2]\na = \"east,left_shoulder\"\n\n"
+                                 "[controller.wii4]\nzl = \"left_trigger@30\"\n\n[controller.wii_accel_offsets]\nx = 0.1\n"
+                                 "\n[controller.player1]\na = \"west\"\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "rows.toml");
+        if (!Require(config.controllerButtons[0] == std::optional<std::string>{"south"} &&
+                         config.controllerRowButtons[0].empty() &&
+                         config.controllerRowButtons[1].at("a") == "east,left_shoulder" &&
+                         config.controllerRowButtons[7].at("zl") == "left_trigger@30" &&
+                         config.controllerRowButtons[7].size() == 1,
+                     "per-row controller bindings were not loaded")) return 1;
+    }
+    {
         std::istringstream input("[video]\nwidescreen = false\nforce_16_9 = true\n");
         const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "legacy.toml");
         if (!Require(config.forceAspect == std::optional<bool>{true} &&
@@ -201,6 +214,22 @@ int main() {
                                                        "x", "0.5"),
                  "a scalar was replaced by a table")) return 1;
     {
+        const auto removed = RuntimeConfigFile::RemoveTableText(
+            "[controller]\nrumble = true\n\n[controller.wii1]\na = \"south\" # mine\n\n[controller.wii2]\na = \"east\"\n",
+            "controller.wii1");
+        const auto document = removed ? std::optional(toml::parse_str<toml::ordered_type_config>(*removed)) : std::nullopt;
+        if (!Require(document && !document->at("controller").contains("wii1") &&
+                         document->at("controller").at("wii2").at("a").as_string() == "east" &&
+                         document->at("controller").at("rumble").as_boolean(),
+                     "a row table was not removed on its own")) return 1;
+        const std::string original = "[controller]\nrumble = true\n";
+        const auto unchanged = RuntimeConfigFile::RemoveTableText(original, "controller.wii3");
+        if (!Require(unchanged && toml::parse_str<toml::ordered_type_config>(*unchanged).at("controller").at("rumble").as_boolean(),
+                     "a missing row table changed the document")) return 1;
+        if (!Require(!RuntimeConfigFile::RemoveTableText("[controller\n", "controller.wii1"),
+                     "an unparseable document was rewritten")) return 1;
+    }
+    {
         const auto document = Update("[video.advanced]\nfoo = 1\n", "video", "show_fps", "true");
         if (!Require(document && document->at("video").at("show_fps").as_boolean() &&
                          document->at("video").at("advanced").at("foo").as_integer() == 1,
@@ -234,5 +263,31 @@ int main() {
                      RuntimeConfigFile::PortControllerButtonKey(4, 0).empty() &&
                      RuntimeConfigFile::PortControllerButtonKey(0, 12).empty(),
                  "per-port button key layout is wrong")) return 1;
+    {
+        // Changed defaults: old defaults go once, choices and everything else stay.
+        std::vector<std::string> changed;
+        const auto text = RuntimeConfigFile::CarryOverText("[local_vs]\nplayers = 150\nscoring = \"classic_spread\"\ncrowd = \"push\"\n"
+                                                           "[chaos]\nall_land = 0\nitem_rain = 10\n", &changed);
+        if (!Require(text && changed == std::vector<std::string>{"local_vs.scoring", "chaos.all_land"}, "old defaults were not taken out")) return 1;
+        const auto root = toml::parse_str<toml::ordered_type_config>(*text);
+        const auto& vs = root.at("local_vs").as_table();
+        const auto& chaos = root.at("chaos").as_table();
+        if (!Require(!vs.contains("scoring") && vs.at("players").as_integer() == 150 && vs.at("crowd").as_string() == "push" &&
+                         !chaos.contains("all_land") && chaos.at("item_rain").as_integer() == 10,
+                     "carrying settings over changed something else")) return 1;
+        if (!Require(!RuntimeConfigFile::CarryOverText(*text), "settings were carried over twice")) return 1;
+        const auto again = RuntimeConfigFile::UpdateSettingText(*text, "local_vs", "scoring", "\"classic_spread\"");
+        if (!Require(again && !RuntimeConfigFile::CarryOverText(*again), "an old value picked again did not stay")) return 1;
+        changed.clear();
+        const auto pictures = RuntimeConfigFile::CarryOverText("[local_vs]\ndefaults_seen = 1\nscoring = \"classic_spread\"\n"
+                                                               "half_pictures_from = 512\nadaptive_30fps = true\n", &changed);
+        if (!Require(pictures && changed == std::vector<std::string>{"local_vs.half_pictures_from", "local_vs.adaptive_30fps"},
+                     "a file from 1.2.0-beta1 did not follow the new picture defaults")) return 1;
+        changed.clear();
+        if (!Require(RuntimeConfigFile::CarryOverText("[local_vs]\ndefaults_seen = 1\nhalf_pictures_from = 300\nadaptive_30fps = false\n", &changed) &&
+                         changed.empty(), "a chosen picture setting did not stay")) return 1;
+        if (!Require(RuntimeConfigFile::CarryOverText("").has_value(), "a file without settings got no mark")) return 1;
+        if (!Require(!RuntimeConfigFile::CarryOverText("[local_vs\n"), "a broken file was not left alone")) return 1;
+    }
     return 0;
 }

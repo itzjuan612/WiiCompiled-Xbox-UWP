@@ -11,7 +11,8 @@ namespace controller_mapping_wizard {
 void LoadPersistedMappings();
 void HandleSdlEvent(const SDL_Event& event);
 
-// Lists devices that need setup inside the controller settings menu.
+// Lists devices that need setup in the F10 menu's Controls, and whether there are any.
+bool NeedsSetup();
 void DrawSetupList();
 // Draws the wizard window when active; call once per overlay frame.
 void Draw();

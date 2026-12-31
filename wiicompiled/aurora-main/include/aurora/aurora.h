@@ -190,6 +190,11 @@ void aurora_set_present_schedule(uint64_t baseNanos, uint64_t intervalNanos);
 // diagnostics. Only paced presents may report.
 void aurora_report_producer_paced(bool paced);
 
+// mkw100: the per-frame geometry buffers' sizes in bytes (0 keeps one), and how many staging buffers
+// hold all of them together (2 to 5, 5 unless set): fewer take less memory, and the producer waits for
+// the GPU sooner. Once, before aurora_initialize.
+void aurora_set_frame_buffers(uint64_t vertex, uint64_t uniform, uint64_t index, uint64_t storage,
+                              uint32_t stagingBuffers);
 void aurora_set_log_level(AuroraLogLevel level);
 void aurora_set_pause_on_focus_lost(bool value);
 void aurora_set_background_input(bool value);

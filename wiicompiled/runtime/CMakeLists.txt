@@ -168,6 +168,12 @@ endif()
 
 option(MKW_BUILD_PRODUCTS "Build translated WiiCompiled product targets" ON)
 option(MKW_BUILD_PSQ_TESTS "Build focused PSQ ISA tests" OFF)
+# mkw100 analysis build: record which code touches a watched guest range (access_trace.h).
+# Costs a range compare per guest access, so use a separate build directory.
+option(MKW100_ACCESS_TRACE "Trace guest accesses to a watched range (analysis builds only)" OFF)
+if(MKW100_ACCESS_TRACE)
+    add_compile_definitions(MKW100_ACCESS_TRACE=1)
+endif()
 option(MKW_BUILD_AURORA_TESTS "Build integrated Aurora regression tests" OFF)
 set(MKW_X86_CPU_PROFILE "v3" CACHE STRING
     "Minimum x86-64 CPU profile for translated products (v2 or v3)")
@@ -198,6 +204,11 @@ else()
     set(MKW_HOST_GUARD_X86_PROFILE "${MKW_X86_CPU_PROFILE}")
 endif()
 
+# The number in VERSION.txt, with day and commit of the checkout if git knows them, e.g. 1.1.0+2026-12-28-1a2b3c4 (Build-MKW100.ps1).
+set(MKW100_VERSION "" CACHE STRING "MKW100 version recorded in the runtime log and shown in F10")
+if(NOT MKW100_VERSION AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION.txt")
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION.txt" MKW100_VERSION LIMIT_COUNT 1)
+endif()
 set(MKW_SETUP_VERSION "" CACHE STRING "WiiCompiled version recorded in the runtime log")
 
 option(MKW_PLATFORM_TESTS_ONLY "Build host-platform tests without graphics dependencies or game assets" OFF)
@@ -354,6 +365,31 @@ set_source_files_properties(${MKW_PPC_SEMANTIC_RUNTIME_SOURCES} PROPERTIES
     SKIP_UNITY_BUILD_INCLUSION ON
     SKIP_PRECOMPILE_HEADERS ON
     COMPILE_OPTIONS "${MKW_TRANSLATED_PPC_FP_OPTIONS}")
+# The start grid of big races has to come out the same to the last bit with every compiler, system and processor: fast-math rounds
+# differently on Windows and Mac, and two of 255 start places that differ by one bit make it another race. The same goes for
+# race_oracle.cpp: its shortcut for the lap progress of big fields has to give what the game's own function gives.
+set_source_files_properties(
+    "${CMAKE_CURRENT_LIST_DIR}/src/hle/start_grid.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/hle/race_oracle.cpp" PROPERTIES
+    SKIP_UNITY_BUILD_INCLUSION ON
+    SKIP_PRECOMPILE_HEADERS ON
+    COMPILE_OPTIONS "${MKW_TRANSLATED_PPC_FP_OPTIONS}")
+# netplay.cpp includes winsock2.h, which must come before any windows.h in its translation unit.
+set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/hle/netplay.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/hle/netplay_lobby.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/hle/netplay_relay.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/hle/netplay_wfc.cpp" PROPERTIES
+    SKIP_UNITY_BUILD_INCLUSION ON
+    SKIP_PRECOMPILE_HEADERS ON)
+# race_video_file.cpp includes initguid.h, which must come before any windows.h.
+set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/race_video_file.cpp" PROPERTIES
+    SKIP_UNITY_BUILD_INCLUSION ON
+    SKIP_PRECOMPILE_HEADERS ON)
+# An id of the source this build was made from (Build-MKW100.ps1; empty for a changed checkout): netplay
+# matches games built on different PCs by it.
+set(MKW100_SOURCE_ID "" CACHE STRING "id of an unchanged MKW100 checkout's source, for netplay")
+set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/hle/netplay.cpp" APPEND PROPERTY
+    COMPILE_DEFINITIONS "MKW100_SOURCE_ID=\"${MKW100_SOURCE_ID}\"")
 # Match the optimization policy of the translated callers as well as their FP policy.
 if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$")
     set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/src/ppc_quantized.cpp" APPEND PROPERTY

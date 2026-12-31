@@ -1086,8 +1086,8 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
   // Load points for line/point expansion
   std::string_view vidxAttr = "vidx"sv;
 
+  vtxInAttrs += ",\n    @builtin(instance_index) iidx: u32";
   if (config.lineMode != 0) {
-    vtxInAttrs += ",\n    @builtin(instance_index) iidx: u32";
     uniBufAttrs +=
         "\n    line_width: f32,"
         "\n    line_aspect_y: f32,"
@@ -1167,7 +1167,13 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
 
   if (config.lineMode == 0) {
     vtxXfrAttrsPre += fmt::format(
-        "\n    let mv_pos = vec4f({}, 1.0) * ubuf.postex_mtx[in_pnmtxidx];"
+        "\n    var mv_pos = vec4f({}, 1.0) * ubuf.postex_mtx[in_pnmtxidx];"
+        "\n    var racer: mat3x4f;"
+        "\n    if (imm.instance_base != 0u) {{"
+        "\n        let base = imm.instance_base - 1u + iidx * 12u;"
+        "\n        racer = mat3x4f(racer_row(base), racer_row(base + 4u), racer_row(base + 8u));"
+        "\n        mv_pos = vec4f(mv_pos, 1.0) * racer;"
+        "\n    }}"
         "\n    out.pos = vec4f(mv_pos, 1.0) * ubuf.proj;",
         vtx_attr(config, GX_VA_POS));
   } else if (config.lineMode == 3) {
@@ -1200,9 +1206,12 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
   }
 
   vtxXfrAttrsPre += fmt::format(
-      "\n    let nrm_tmp = vec4f({}, 0.0) * ubuf.nrm_mtx[in_pnmtxidx];"
-      "\n    let mv_nrm = select(nrm_tmp, normalize(nrm_tmp), dot(nrm_tmp, nrm_tmp) > 1e-10);",
+      "\n    var nrm_tmp = vec4f({}, 0.0) * ubuf.nrm_mtx[in_pnmtxidx];",
       vtx_attr(config, GX_VA_NRM));
+  if (config.lineMode == 0) {
+    vtxXfrAttrsPre += "\n    if (imm.instance_base != 0u) { nrm_tmp = vec4f(nrm_tmp, 0.0) * racer; }";
+  }
+  vtxXfrAttrsPre += "\n    let mv_nrm = select(nrm_tmp, normalize(nrm_tmp), dot(nrm_tmp, nrm_tmp) > 1e-10);";
   const bool useNormalTarget = normalAttachment != UINT32_MAX && config.attrs[GX_VA_NRM].attrType != GX_NONE;
   if ((useNormalTarget && !info.lightingEnabled) || EnableNormalVisualization) {
     vtxOutAttrs += fmt::format("\n    @location({}) mv_nrm: vec3f,", vtxOutIdx++);
@@ -2270,7 +2279,7 @@ struct Immediate {{
     vtx_start: u32,
     current_pnmtx: u32,
     fog_range_base: u32,
-    _pad: u32,
+    instance_base: u32,
     array_start0: vec4u,
     array_start1: vec4u,
     array_start2: vec4u,
@@ -2285,6 +2294,10 @@ struct Uniform {{
 var<storage, read> vbuf: array<u32>;
 @group(0) @binding(1)
 var<storage, read> abuf: array<u32>;
+
+fn racer_row(i: u32) -> vec4f {{
+    return bitcast<vec4f>(vec4u(abuf[i], abuf[i+1u], abuf[i+2u], abuf[i+3u]));
+}}
 @group(1) @binding(0)
 var<uniform> ubuf: Uniform;{1}
 

@@ -3,6 +3,12 @@ get_filename_component(MKW_TEST_RUNTIME_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOL
 # Keep these independent from Aurora's BUILD_TESTING option: they validate the
 # project's host-platform contracts, not Aurora's third-party test suite.
 enable_testing()
+# The bundled shader list has to be of the version the code reads; the game skips other entries without a word.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME mkw_pipeline_seed_tests COMMAND "${Python3_EXECUTABLE}"
+        "${MKW_TEST_RUNTIME_DIR}/../scripts/mkw100/test_pipeline_seed.py")
+endif()
 if(MKW_BUILD_PSQ_TESTS)
     add_executable(mkw_psq_helpers_tests
         "${MKW_TEST_RUNTIME_DIR}/tests/psq_helpers_tests.cpp"
@@ -198,7 +204,7 @@ add_executable(mkw_indirect_dispatch_registry_tests
     "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
 target_include_directories(mkw_indirect_dispatch_registry_tests PRIVATE
     "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
-target_compile_features(mkw_indirect_dispatch_registry_tests PRIVATE cxx_std_17)
+target_compile_features(mkw_indirect_dispatch_registry_tests PRIVATE cxx_std_20)
 set_target_properties(mkw_indirect_dispatch_registry_tests PROPERTIES UNITY_BUILD OFF)
 add_test(NAME mkw_indirect_dispatch_registry_tests COMMAND mkw_indirect_dispatch_registry_tests)
 add_executable(mkw_indirect_dispatch_registry_crosscheck_tests
@@ -206,7 +212,7 @@ add_executable(mkw_indirect_dispatch_registry_crosscheck_tests
     "${MKW_TEST_RUNTIME_DIR}/src/abi_bridge.cpp")
 target_include_directories(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE
     "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src")
-target_compile_features(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE cxx_std_17)
+target_compile_features(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE cxx_std_20)
 target_compile_definitions(mkw_indirect_dispatch_registry_crosscheck_tests PRIVATE MKW_INDIRECT_DISPATCH_CROSSCHECK)
 set_target_properties(mkw_indirect_dispatch_registry_crosscheck_tests PROPERTIES UNITY_BUILD OFF)
 add_test(NAME mkw_indirect_dispatch_registry_crosscheck_tests COMMAND mkw_indirect_dispatch_registry_crosscheck_tests)
@@ -237,7 +243,7 @@ if(TARGET SDL3::SDL3)
     add_executable(mkw_pad_trigger_tests "${MKW_TEST_RUNTIME_DIR}/tests/pad_trigger_tests.cpp")
     target_include_directories(mkw_pad_trigger_tests PRIVATE
         "${MKW_TEST_RUNTIME_DIR}/tests/pad_trigger_support"
-        "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_AURORA_DIR}/include")
+        "${MKW_TEST_RUNTIME_DIR}/include" "${MKW_TEST_RUNTIME_DIR}/src" "${MKW_AURORA_DIR}/include")
     target_compile_definitions(mkw_pad_trigger_tests PRIVATE TARGET_PC=1 AURORA)
     target_compile_features(mkw_pad_trigger_tests PRIVATE cxx_std_20)
     target_link_libraries(mkw_pad_trigger_tests PRIVATE SDL3::SDL3)
@@ -275,15 +281,18 @@ if(TARGET gx_fifo_tests)
 
     add_executable(mkw_gx_texture_binding_tests
         "${MKW_TEST_RUNTIME_DIR}/tests/gx_texture_binding_tests.cpp"
+        "${MKW_TEST_RUNTIME_DIR}/src/kart_workers.cpp"
         "${MKW_AURORA_DIR}/tests/gx_test_stubs.cpp"
         ${_mkw_gx_encoder_sources})
     add_executable(mkw_gx_sync_tests
         "${MKW_TEST_RUNTIME_DIR}/tests/gx_worker_tests.cpp"
         "${MKW_TEST_RUNTIME_DIR}/tests/gx_copy_tests.cpp"
+        "${MKW_TEST_RUNTIME_DIR}/src/kart_workers.cpp"
         "${MKW_AURORA_DIR}/tests/gx_test_stubs.cpp"
         ${_mkw_gx_encoder_sources})
     target_compile_definitions(mkw_gx_sync_tests PRIVATE MKW_GX_COPY_TESTING=1)
     add_executable(mkw_gx_pure_native_tests
+        "${MKW_TEST_RUNTIME_DIR}/src/kart_workers.cpp"
         "${MKW_TEST_RUNTIME_DIR}/tests/gx_pure_native_tests.cpp"
         "${MKW_AURORA_DIR}/tests/gx_test_stubs.cpp"
         ${_mkw_gx_encoder_sources})
@@ -429,6 +438,17 @@ target_include_directories(mkw_bluetooth_controller_tests PRIVATE "${MKW_TEST_RU
 target_compile_features(mkw_bluetooth_controller_tests PRIVATE cxx_std_20)
 add_test(NAME mkw_bluetooth_controller_tests COMMAND mkw_bluetooth_controller_tests)
 
+add_executable(mkw_gamepad_remote_tests
+    "${MKW_TEST_RUNTIME_DIR}/tests/gamepad_remote_tests.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/wiimote/gamepad_remote.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/wiimote/wiimote_ext_crypto.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/hle/bluetooth/bt_controller.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/hle/bluetooth/bt_remote_link.cpp"
+    "${MKW_TEST_RUNTIME_DIR}/src/hle/bluetooth/bt_sdp.cpp")
+target_include_directories(mkw_gamepad_remote_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+target_compile_features(mkw_gamepad_remote_tests PRIVATE cxx_std_20)
+add_test(NAME mkw_gamepad_remote_tests COMMAND mkw_gamepad_remote_tests)
+
 # HostContext deliberately keeps the platform-specific context primitive out
 # of fiber_manager.cpp. Exercise the Linux libco handoff directly so future
 # refactors cannot silently remove its headers, implementation, or link edge.
@@ -488,6 +508,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
     if((NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR) AND MKW_HOST_SUPPORTS_X86_V3)
         mkw_add_ax_mix_test(mkw_ax_mix_kernels_v3_tests)
         target_compile_options(mkw_ax_mix_kernels_v3_tests PRIVATE -march=x86-64-v3)
+        add_executable(mkw_cold_leaf_tests "${MKW_TEST_RUNTIME_DIR}/tests/cold_leaf_tests.cpp")
+        target_include_directories(mkw_cold_leaf_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
+        target_compile_features(mkw_cold_leaf_tests PRIVATE cxx_std_17)
+        target_compile_options(mkw_cold_leaf_tests PRIVATE -O2 -march=x86-64-v3)
+        add_test(NAME mkw_cold_leaf_tests COMMAND mkw_cold_leaf_tests)
     endif()
 
     # Compile the same oracle cases for both paths. The v2 binary proves the

@@ -10,6 +10,8 @@
 #include <memory>
 #include <string>
 
+namespace aurora::gx { struct PipelineConfig; }
+
 namespace aurora::gfx::detail {
 
 struct FramePacket;
@@ -24,6 +26,9 @@ void begin_recording(FramePacket& packet, size_t frameSlot);
 RecordedFrame end_recording();
 void shutdown_recording();
 void increment_merged_draw_count() noexcept;
+bool capturing_racer();
+void racer_config(const gx::PipelineConfig& config);
+void racer_model(uint32_t action, uint32_t key, const float* view);
 
 // A region of the frame that was recorded last.
 class StagedRegion final : public StagedBytes {

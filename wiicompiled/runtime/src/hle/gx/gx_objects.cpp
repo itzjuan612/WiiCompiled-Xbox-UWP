@@ -1,8 +1,11 @@
 #include "gx_internal.h"
+#include "kart_workers.h"
 #include "runtime_log.h"
 
 #include <cstddef>
 #include <limits>
+#include <utility>
+#include <vector>
 
 // --- Texture and TLUT Objects ---
 
@@ -174,7 +177,7 @@ TexObjMeta ExtractTexObjMetaFromGuest(uint32_t addr) {
         meta.wrapT = (word0 >> 2) & 0x3;
         meta.width = (word2 & 0x3FF) + 1;
         meta.height = ((word2 >> 10) & 0x3FF) + 1;
-        meta.dataAddr = CanonicalizeGxMainRamAddress((word3 & 0xFFFFFF) << 5);
+        meta.dataAddr = CanonicalizeGxMainRamAddress((word3 & ((word3 >> 24) == 1 ? 0x1FFFFFF : 0xFFFFFF)) << 5);  // WriteGuestTexObj
         meta.userData = word4;
         meta.mipmap = (flags & 1) != 0;
 
@@ -716,12 +719,33 @@ void MarkTexObjsDirtyForRange(uint32_t addr, uint32_t size) {
 // Defined in gx_dl.cpp.
 extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t addr, uint32_t size);
 
+// Karts updated on several threads (kart_workers.h) send these too: a kart with a star recolours its models every frame
+// (Kart::StarAnmMgr 0x8056BE20). The worker's queue takes one writer, so each thread keeps its own until the loop is done.
+static std::vector<std::pair<uint32_t, uint32_t>> g_kartDmaWrites[KartWorkers::kMaxThreads];
+
+void GxSendKartDmaWrites() {
+    for (auto& writes : g_kartDmaWrites) {
+        for (const auto& [addr, size] : writes) {
+            GxWorker::Run([addr, size] {
+                MarkTexObjsDirtyForRange(addr, size);
+                MarkTlutObjsDirtyForRange(addr, size);
+            });
+        }
+        writes.clear();
+    }
+}
+
 // Single entry point for DMA-class host writes into guest RAM (DVD reads, DCZeroRange, locked
 // cache stores) that the SDK brackets with DCInvalidateRange rather than a flush, so the normal
 // DC flush/store interceptors never see them. Without this call, GX caches keyed on guest bytes
 // keep serving stale contents and a reloaded track reuses old texture pixels at the same address.
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size) {
     if (size == 0) {
+        return;
+    }
+    if (const int thread = KartWorkers::CurrentThread(); thread >= 0) {
+        g_kartDmaWrites[thread].emplace_back(addr, size);
+        GxNotifyDisplayListMemoryWrite(addr, size);
         return;
     }
     // Ordered with recorded GX work: retiring EFB copy textures emits aurora commands.

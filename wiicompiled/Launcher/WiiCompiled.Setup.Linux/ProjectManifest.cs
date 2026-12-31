@@ -81,7 +81,4 @@ internal sealed class ProjectManifest
             throw new InvalidOperationException($"No projects/*/recomp.yml was found under {workspace}.");
         return projects;
     }
-
-    public static string Describe(IEnumerable<ProjectManifest> projects) =>
-        string.Join(", ", projects.Select(project => $"{project.GameId} (region {project.Region})"));
 }

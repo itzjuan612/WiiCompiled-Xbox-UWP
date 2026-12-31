@@ -52,7 +52,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, macos-15, macos-15-intel]
+        # Apple silicon runs these tests in macos_substrate: GitHub is often short of those machines
+        # and drops a job that gets none, which fails the whole build.
+        runner: [ubuntu-24.04, macos-15-intel]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
@@ -75,7 +77,7 @@ jobs:
           ctest --test-dir build-platform --output-on-failure
 
   macos_substrate:
-    name: macOS arm64 (configure + substrate tests)
+    name: macOS arm64 (host platform + substrate tests)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -135,6 +137,7 @@ jobs:
             mkw_input_expr_tests \
             mkw_motion_trick_tests \
             mkw_bluetooth_controller_tests \
+            mkw_gamepad_remote_tests \
             mkw_late_tick_start_tests \
             mkw_macos_native_compile \
             mkw_macos_context_abi_tests \
@@ -162,3 +165,17 @@ jobs:
             runtime/tests/ax_mix_kernels_tests.cpp -o build-macos/ax-mix-sanitized
           build-macos/ax-mix-sanitized
           build-macos/mkw_ax_mix_kernels_tests --benchmark 20000
+
+      # The platform_tests job's steps, even when a step above failed.
+      - name: Configure without graphics dependencies or game assets
+        if: ${{ !cancelled() }}
+        run: >-
+          cmake -S runtime -B build-platform -G Ninja
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          -DMKW_BUILD_PRODUCTS=OFF -DMKW_PLATFORM_TESTS_ONLY=ON
+
+      - name: Build and run host-platform tests
+        if: ${{ !cancelled() }}
+        run: |
+          cmake --build build-platform --parallel 3
+          ctest --test-dir build-platform --output-on-failure

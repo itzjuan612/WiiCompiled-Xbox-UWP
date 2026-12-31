@@ -11,9 +11,11 @@
 #include "abi_bridge.h"
 #include "memory.h"
 #include "hle_stubs.h"
+#include "kart_workers.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
 #include "os_internal.h"
+#include "save_state.h"
 
 extern "C" uint32_t SetInterruptMask_801a66e0(uint32_t mask, uint32_t enable);
 
@@ -21,6 +23,7 @@ namespace OsHleInternal {
 // Keep the game thread's frequent stores off the AX worker's ARAM generation cache line.
 alignas(64) std::atomic<bool> g_interrupts_enabled{true};
 std::atomic<uint32_t> g_interrupt_mask{0};
+MKW_SAVE_STATE(g_interrupts_enabled, g_interrupt_mask);
 } // namespace OsHleInternal
 
 namespace {
@@ -61,8 +64,10 @@ inline void UpdateCurrentContextInterruptFlag(bool enabled)
 } // namespace
 
 // Minimal, host-side replacements for early OS interrupt/exception helpers.
+// On a helper thread of a kart loop (kart_loops.cpp) both do nothing: the flag is the game thread's, and nothing interrupts a helper.
 extern "C" int32_t OS__DisableInterrupts_801a65ac()
 {
+    if (KartWorkers::CurrentThread() > 0) return 1;
     const bool previous = SwapInterruptsEnabled(false);
     UpdateCurrentContextInterruptFlag(false);
     return previous ? 1 : 0;
@@ -70,6 +75,7 @@ extern "C" int32_t OS__DisableInterrupts_801a65ac()
 
 extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level)
 {
+    if (KartWorkers::CurrentThread() > 0) return 1;
     const bool prev = SwapInterruptsEnabled(level != 0);
     UpdateCurrentContextInterruptFlag(level != 0);
     return prev ? 1 : 0;

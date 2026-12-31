@@ -22,6 +22,10 @@
 
 // Forward declarations
 struct CpuContext;
+namespace HostContext {
+struct Place;
+struct Move;
+}
 
 // GuestFiberManager: each guest OSThread maps to a host context. A scheduler context picks
 // which guest fiber runs; a real timer thread queues VI retraces at the VI cadence. Guest
@@ -47,7 +51,10 @@ struct GuestFiber {
     ThreadState state = ThreadState::READY;
     bool isSchedulerFiber = false;      // True for the main scheduler fiber
     bool terminated = false;            // Thread has exited
+    bool interrupted = false;           // Lost its last turn in the middle of its work, not by waiting for something
 };
+
+struct GuestThreadsKept;  // fiber_state.h
 
 class GuestFiberManager {
 public:
@@ -78,7 +85,8 @@ public:
     
     // Switch to a specific guest thread's fiber (called from OSLoadContext)
     // This saves the current fiber's state and switches to the target
-    static void SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu);
+    // `interrupted`: the current one still ran and only made way (save states ask).
+    static void SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu, bool interrupted = false);
     
     // Get the currently running guest thread address (0 if in scheduler)
     static uint32_t GetCurrentGuestThread();
@@ -99,6 +107,29 @@ public:
     // May be captured before the default thread is registered as a fiber.
     static uint64_t GetThreadGeneration(uint32_t guestThreadAddr);
 
+    // Save states (hle/save_state.cpp), on the main guest thread. Why the guest's threads cannot be kept or put back at this moment, or
+    // null: none may have been interrupted in the middle of its work. One that has been woken since it began to wait is fine.
+    static const char* SaveStateBusy();
+    // Changes when a guest thread is made or ends: a state from before that cannot be put back.
+    static uint64_t SaveStateThreads() { return s_threadChanges; }
+    // Runs `work` on a stack of its own, so that it can copy this one and put it back. After a load the call that kept the state returns
+    // once more.
+    static bool SaveStateBeside(void (*work)());
+    // Within that work. `mainTop`: the main thread's stack is kept up to there; what lies above belongs to the host's main().
+    static bool SaveStateTake(const void* mainTop);
+    static void SaveStatePut();
+    static void SaveStateDrop();
+    // The same for a file. Within that work: all threads, and where their stacks are.
+    static bool SaveStateTakeOut(const void* mainTop, GuestThreadsKept& out, std::vector<HostContext::Place>& places);
+    // Before that work, in another run: makes a context for each thread and adds where their stacks are now. Null, or why it cannot be
+    // done; then nothing has changed.
+    static const char* SaveStateMakeRoom(const GuestThreadsKept& kept, const void* mainTop, std::vector<HostContext::Place>& places);
+    // Within it, for the main thread: whether its stack can be put back too. SaveStateDropRoom: it is not done after all.
+    static bool SaveStateFitsMain(const GuestThreadsKept& kept, const void* mainTop);
+    static void SaveStateDropRoom();
+    // Within it, after both.
+    static void SaveStatePutIn(const GuestThreadsKept& kept, const void* mainTop, const std::vector<HostContext::Move>& moves);
+
 private:
     // The fiber entry point wrapper
 #if defined(_WIN32)
@@ -118,8 +149,10 @@ private:
     // The scheduler's own host context. Its opaque handle is supplied by the
     // active HostContext backend, so one field serves every supported host.
     static void* s_schedulerFiber;
+    static void* s_besideFiber;  // SaveStateBeside's
     static uint32_t s_currentGuestThread;
     static bool s_initialized;
+    static uint64_t s_threadChanges;
     static void PurgePendingFibers();
 };
 

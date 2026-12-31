@@ -1,5 +1,9 @@
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 #include "gx_worker.h"
 
+#include "kart_workers.h"
 #include "perf_stats.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
@@ -333,6 +337,14 @@ void WorkerMain() {
 }
 } // namespace
 
+// The ring takes one writer. Karts updated on several threads take turns, in the game's order.
+// FIFO writes are not gated: karts do not draw.
+static void WaitForKartTurn() {
+    if (KartWorkers::CurrentThread() >= 0) {
+        KartWorkers::WaitForEarlier("GxWorker");
+    }
+}
+
 namespace detail {
 [[gnu::noinline]] static uint8_t* ReserveSpaceSlow(size_t total) {
     if (total > kCapacity) {
@@ -371,7 +383,8 @@ void Commit() {
 
 [[gnu::noinline]] void RunBeforeNextRecord() {
     // Inline work has already caught up; the callback waits for the next deferred record.
-    if (t_inlineDepth != 0) {
+    // It begins the frame, so a kart's helper thread leaves it to the game thread.
+    if (t_inlineDepth != 0 || KartWorkers::CurrentThread() > 0) {
         return;
     }
     if (auto* callback = std::exchange(g_beforeNextRecord, nullptr)) {
@@ -405,6 +418,7 @@ static void BeginFifo(size_t bytes) {
 }
 
 void* Reserve(size_t payloadSize, void (*run)(void*)) {
+    WaitForKartTurn();
     if (g_beforeNextRecord != nullptr) [[unlikely]] {
         RunBeforeNextRecord();
     }
@@ -458,6 +472,7 @@ void Sync(PerfStats::WaitSite site) {
     if (!Active() || detail::t_onWorker) {
         return;
     }
+    WaitForKartTurn();
     // Guest callbacks serviced while waiting can record more work.
     do {
         detail::FlushFifo();
@@ -467,12 +482,27 @@ void Sync(PerfStats::WaitSite site) {
 
 void SetWaitCallback(void (*callback)()) { g_waitCallback = callback; }
 
+// The worker's native thread handle (the test profiler samples it), or null when it is not running.
+void* NativeThreadHandle() {
+#if defined(_WIN32)
+    return g_thread != nullptr && Active() ? g_thread->native_handle() : nullptr;
+#elif defined(__APPLE__)
+    // A Mach port name, not a pthread_t: what thread_suspend and thread_get_state take.
+    return g_thread != nullptr && Active()
+        ? reinterpret_cast<void*>(static_cast<uintptr_t>(pthread_mach_thread_np(g_thread->native_handle())))
+        : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
 void SetBeforeNextRecord(void (*callback)()) { detail::g_beforeNextRecord = callback; }
 
 void Kick() {
     if (!Active() || detail::t_onWorker) {
         return;
     }
+    WaitForKartTurn();
     detail::FlushFifo();
     Publish();
 }

@@ -46,6 +46,7 @@ void Audio_HLE_PollDeferred() {}
 extern "C" void OS_HLE_ProcessAlarmsDeferred(int) {}
 bool Fiber::GuestFiberManager::IsInitialized() { return false; }
 void NandCommit::WaitForPendingCommits() noexcept {}
+void RaceRecorder::Finish() {}
 void FriendCodeKeyboard::HandleEvents(const AuroraEvent*) noexcept {}
 void SteamInputLayout::HandleEvents(const AuroraEvent*) {}
 void SteamInputLayout::Release() noexcept {}

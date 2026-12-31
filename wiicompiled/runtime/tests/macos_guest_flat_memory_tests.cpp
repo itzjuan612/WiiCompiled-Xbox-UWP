@@ -49,6 +49,23 @@ int main() {
         std::cerr << "guest writes were not visible through host aliases\n";
         return 1;
     }
+    // Save states: each memory once, though it has two addresses, and an address for every place in it.
+    const auto stores = GuestFlat::BackingStores();
+    if (stores.size() != 2 || stores[0].host[7] != 0x5a || stores[1].host[9] != 0xa5) {
+        std::cerr << "backing stores are not the two memories\n";
+        return 1;
+    }
+    for (const auto& store : stores) {
+        const uint32_t address = GuestFlat::GuestAddress(store.host + 0x3fff);
+        if (store.size < 0x4000 || address == 0 || GuestFlat::HostPointer(address) != store.host + 0x3fff) {
+            std::cerr << "a place in guest memory has no address\n";
+            return 1;
+        }
+    }
+    if (GuestFlat::GuestAddress(reinterpret_cast<const uint8_t*>(&stores)) != 0) {
+        std::cerr << "host memory has a guest address\n";
+        return 1;
+    }
 
     GuestFlat::Initialize({
         {0x00000000u, 0x4000u, GuestFlat::Backing::Mem1},

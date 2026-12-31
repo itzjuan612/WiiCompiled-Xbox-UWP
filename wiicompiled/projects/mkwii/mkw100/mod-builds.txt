@@ -1,0 +1,17 @@
+# Mod builds MKW100's pack-specific fixes were measured on: `profile sha1 # note`.
+#
+# The sha1 is of the region's Kamek code chunk in Code.pul, the same digest the mod loader writes
+# to 0x800017B0 (translate-mod prints it). Sites tagged `profile=NAME` in array-sites.txt and
+# player-slot-sites.txt hold addresses inside exactly these builds. When translate-mod runs a
+# profile listed here on a Code.pul whose digest is not listed, it leaves those sites out and warns
+# instead of failing on the first moved instruction; the runtime then caps that mod at 12 racers
+# (runtime/src/hle/mod_build.cpp keeps the same digests). A profile not listed here is not checked.
+#
+# After a pack update: measure the sites again on the new Code.pul (docs/mkw100/UPDATING.md), then
+# replace its line here and in mod_build.cpp. Retro Rewind keeps one line per supported build
+# (runtime guest_abi/rr_versions.inc; its sites carry `build=SHA1PREFIX`).
+retro-rewind  5061374c937b8ebe70fa67bef7f35b16f6e9228b  # Retro Rewind 6.13.5 (Code.pul SHA-256 d68778e9...)
+retro-rewind  7a4085f280c4260890efc853b6e7aa2036fa4b5f  # Retro Rewind 6.14.0 (Code.pul SHA-256 880e5286...)
+retro-rewind  bc19e619de7b793f2e8d3132ef93c645a5b7b037  # Retro Rewind 6.14.3 (Code.pul SHA-256 3a0549dd...)
+item-fever    cc8a2cd8872579824e32bd11f55da637a239c9c3  # Item Fever 1.1.2 (Code.pul SHA-256 bfc111b5...)
+splitscreen8  bd6f6a10a2c07f3bd60de9cc039a6812b8b6b7ff  # MKWii 8P Splitscreen 1.2.0, payload/mkw/Code.pul (SHA-256 68c01d03...)

@@ -1,22 +1,34 @@
 #include "settings_overlay.h"
+#include "local_vs.h"
+#include "netplay_panel.h"
+#include "hle/mod_build.h"
 #include "settings_scale.h"
 #include "gx_worker.h"
 #include "audio_backend.h"
 #include "aurora_events.h"
 #include "controller_button_names.h"
 #include "controller_mapping_wizard.h"
+#include "far_cpu.h"
 #include "input_bindings.h"
 #include "motion_trick.h"
 #include "game_graphics_options.h"
 #include "hle_stubs.h"
 #include "music_attenuation.h"
+#include "race_recorder.h"
+#include "hle/chaos.h"
+#include "hle/knockout.h"
+#include "hle/race_display.h"
+#include "hle/race_studio.h"
 #include "perf_stats.h"
 #include "pacing_warning.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
+#include "save_state.h"
+#include "settings_menu.h"
 #include "wiimote_host.h"
 
 #include <imgui.h>
+#include <SDL3/SDL_dialog.h>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_keyboard.h>
@@ -33,10 +45,15 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <functional>
+#include <mutex>
 #include <limits>
 #include <iostream>
 #include <string>
+#include <cstdlib>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -47,6 +64,11 @@
 #endif
 
 #include <dolphin/pad.h>
+// patches/aurora/0002-splitscreen8-ports.patch adds 8 assignable ports for the 8P Splitscreen
+// build. Against stock aurora (CI's aurora-main) only the 4 controller ports exist.
+#ifndef PAD_MAX_ASSIGNABLE_PORTS
+#define PAD_MAX_ASSIGNABLE_PORTS PAD_MAX_CONTROLLERS
+#endif
 
 extern "C" void PAD_HLE_SetRumbleEnabled(bool enabled);
 #include <dolphin/vi.h>
@@ -60,6 +82,8 @@ extern "C" int g_gxFrameCount;
 namespace AxDspHle {
 void SetMixWorkerEnabled(bool enabled);
 }
+
+extern const char* const kMkw100Version;  // game/setup_version.cpp
 
 namespace settings_overlay {
 namespace {
@@ -112,6 +136,8 @@ bool g_skipUnreadyPipelines = RuntimeConfigFile::SkipUnreadyPipelines(true);
 bool g_vsync = RuntimeConfigFile::Vsync();
 bool g_disableCopyFilter = RuntimeConfigFile::DisableCopyFilter(true);
 bool g_showFps = RuntimeConfigFile::ShowFps(true);
+bool g_lowDetailCpus = RuntimeConfigFile::LowDetailCpus(true);
+bool g_lowDetailCourse = RuntimeConfigFile::LowDetailCourse(false);
 // The debug overlay is a hidden option: only `[video] debug_options = true` shows it, and without
 // that it stays off even if debug_overlay was saved as true earlier.
 const bool g_debugOptions = RuntimeConfigFile::DebugOptions(false);
@@ -123,8 +149,8 @@ bool g_widescreen = RuntimeConfigFile::WidescreenEnabled(true);
 bool g_metalFxSpatialUpscaling = RuntimeConfigFile::MetalFxSpatialUpscaling(false);
 #endif
 uint32_t g_disabledPostProcessingPaths = RuntimeConfigFile::DisabledPostProcessingPaths(0);
-std::array<int32_t, PAD_MAX_CONTROLLERS> g_configuredControllerIndices = [] {
-    std::array<int32_t, PAD_MAX_CONTROLLERS> indices{};
+std::array<int32_t, PAD_MAX_ASSIGNABLE_PORTS> g_configuredControllerIndices = [] {
+    std::array<int32_t, PAD_MAX_ASSIGNABLE_PORTS> indices{};
     indices.fill(std::numeric_limits<int32_t>::min());
     return indices;
 }();
@@ -132,31 +158,8 @@ std::array<int32_t, PAD_MAX_CONTROLLERS> g_configuredControllerIndices = [] {
 using ControllerNames::kNativeButtons;
 using ControllerNames::NativeButtonItem;
 constexpr const auto& kControllerButtons = ControllerNames::kGameCubeButtons;
-// Per-port bindings persist as [controller] "<key>_<port + 1>"; keep the config side's port
-// count honest against the pad layer's channel count.
-static_assert(RuntimeConfigFile::kControllerPortCount == PAD_MAX_CONTROLLERS);
-
-// Classic Controller Pro layout, indexed like kControllerButtons: the SNES-style
-// diamond (A right, B bottom, X top, Y left) with digital bumpers driving the GC
-// triggers and Z on Back/Select (the same home the NSO GC default gives it).
-constexpr std::array<const char*, PAD_BUTTON_COUNT> kClassicProPreset = {
-    "east",           // A
-    "south",          // B
-    "north",          // X
-    "west",           // Y
-    "start",          // Start
-    "back",           // Z
-    "left_shoulder",  // L
-    "right_shoulder", // R
-    "dpad_up", "dpad_down", "dpad_left", "dpad_right",
-};
-
-// PlayStation layout: bumpers drive the GC triggers, Z moves to Create/Share.
-constexpr std::array<const char*, PAD_BUTTON_COUNT> kPlayStationPreset = {
-    "south", "east", "west", "north", "start", "back",
-    "left_shoulder", "right_shoulder",
-    "dpad_up", "dpad_down", "dpad_left", "dpad_right",
-};
+using ControllerNames::kClassicButtons;
+using ControllerNames::kControllerPresets;
 
 struct ResolutionItem {
     const char* label;
@@ -238,31 +241,137 @@ std::string NativeBindingConfig(uint32_t binding) {
     return value;
 }
 
+std::string NativeBindingConfig(uint32_t primary, uint32_t alternate) {
+    std::string value = NativeBindingConfig(primary);
+    if (alternate != PAD_NATIVE_BUTTON_INVALID) value += ',' + NativeBindingConfig(alternate);
+    return value;
+}
+
+struct ConfiguredBinding {
+    std::optional<uint32_t> primary;
+    uint32_t alternate = PAD_NATIVE_BUTTON_INVALID;
+};
+
+// A Config.toml binding's inputs; an unknown name is left out, and logged when loading
+// (the Classic page parses every frame).
+ConfiguredBinding ParseBinding(const std::string& value, std::string_view key, bool log) {
+    const ControllerBindingPair binding = SplitControllerBinding(value);
+    ConfiguredBinding parsed;
+    if (const NativeButtonItem* native = FindNativeButton(binding.primary)) {
+        parsed.primary = ConfiguredNativeButton(*native, binding.primary);
+    } else if (log) {
+        RT_LOG(RT_TAG_CONFIG) << "Unknown controller." << key << " button '" << binding.primary << "'" << std::endl;
+    }
+    if (!binding.secondary.empty()) {
+        if (const NativeButtonItem* native = FindNativeButton(binding.secondary)) {
+            parsed.alternate = ConfiguredNativeButton(*native, binding.secondary);
+        } else if (log) {
+            RT_LOG(RT_TAG_CONFIG) << "Unknown controller." << key << " secondary button '" << binding.secondary
+                                  << "'" << std::endl;
+        }
+    }
+    return parsed;
+}
+
+bool IsWiiUPro(int32_t controllerIndex) {
+    const char* name = PADGetNameForControllerIndex(static_cast<uint32_t>(controllerIndex));
+    return name != nullptr && std::string_view(name).find("Wii U Pro") != std::string_view::npos;
+}
+
 
 void SetTopBarVisible(bool visible) {
     if (g_topBarVisible == visible) {
         return;
     }
     g_topBarVisible = visible;
+    if (!visible) SettingsMenu::Leave();  // keeps what was typed last
+}
+
+// The preset for the type of the controller on a row, if it has one (a Wii U Pro keeps its own).
+const ControllerNames::ControllerPreset* TypePreset(uint32_t port) {
+    const int32_t index = PADGetIndexForPort(port);
+    SDL_Gamepad* pad = index < 0 || IsWiiUPro(index) ? nullptr : PADGetSDLGamepadForIndex(static_cast<uint32_t>(index));
+    return pad == nullptr ? nullptr
+                          : ControllerNames::AutoPreset(SDL_GetGamepadType(pad), SDL_GetGamepadVendor(pad),
+                                                        SDL_GetGamepadProduct(pad));
+}
+
+// GameCube rows with the shared [controller] button keys play those instead of a preset.
+bool SharedLayout(uint32_t port) {
+    for (size_t i = 0; port < PAD_MAX_CONTROLLERS && i < kControllerButtons.size(); ++i) {
+        if (RuntimeConfigFile::ControllerButton(i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The preset a row plays with while it has no table of its own.
+const ControllerNames::ControllerPreset* RowAutoPreset(uint32_t port) {
+    return RuntimeConfigFile::Get().controllerRowButtons[port].empty() && !SharedLayout(port) ? TypePreset(port)
+                                                                                              : nullptr;
+}
+
+// Writes a preset as the row's own table; the row applies it on the next frame.
+void WriteRowPreset(uint32_t port, const ControllerNames::ControllerPreset& preset) {
+    if (port >= PAD_MAX_CONTROLLERS) {
+        for (size_t i = 0; i < kClassicButtons.size(); ++i) {
+            RuntimeConfigFile::SetControllerRowButton(port, kClassicButtons[i].configKey, preset.classic[i]);
+        }
+    } else {
+        for (size_t i = 0; i < kControllerButtons.size(); ++i) {
+            RuntimeConfigFile::SetControllerRowButton(port, kControllerButtons[i].configKey, preset.gamecube[i]);
+        }
+    }
+    g_configuredControllerIndices[port] = std::numeric_limits<int32_t>::min();
+}
+
+// A row customized for the first time keeps its preset's other buttons.
+void KeepRowPreset(uint32_t port) {
+    if (const ControllerNames::ControllerPreset* preset = RowAutoPreset(port)) {
+        WriteRowPreset(port, *preset);
+    }
+}
+
+// A Wii Remote row's Classic Controller layout: its [controller.wiiN] keys, else its controller's
+// preset, else by position.
+ControllerNames::ClassicBindings ConfiguredClassicBindings(uint32_t port, bool log) {
+    const ControllerNames::ControllerPreset* preset = RowAutoPreset(port);
+    ControllerNames::ClassicBindings bindings{};
+    for (size_t i = 0; i < kClassicButtons.size(); ++i) {
+        bindings[i] = {kClassicButtons[i].nativeButton, PAD_NATIVE_BUTTON_INVALID};
+        const auto configured = preset != nullptr
+                                    ? std::optional<std::string>(preset->classic[i])
+                                    : RuntimeConfigFile::ControllerRowButton(port, kClassicButtons[i].configKey);
+        if (configured) {
+            const ConfiguredBinding binding = ParseBinding(*configured, kClassicButtons[i].configKey, log);
+            bindings[i] = {binding.primary.value_or(bindings[i][0]), binding.alternate};
+        }
+    }
+    return bindings;
 }
 
 void ApplyConfiguredMappings() {
-    for (uint32_t port = 0; port < PAD_MAX_CONTROLLERS; ++port) {
+    const auto& rows = RuntimeConfigFile::Get().controllerRowButtons;
+    const bool perRow = std::any_of(rows.begin(), rows.begin() + PAD_MAX_CONTROLLERS,
+                                       [](const auto& row) { return !row.empty(); });
+    for (uint32_t port = 0; port < PAD_MAX_ASSIGNABLE_PORTS; ++port) {
         const int32_t controllerIndex = PADGetIndexForPort(port);
         if (controllerIndex == g_configuredControllerIndices[port]) {
             continue;
         }
         g_configuredControllerIndices[port] = controllerIndex;
+        // A Wii Remote row's preset follows the pad on it.
+        if (port >= PAD_MAX_CONTROLLERS) {
+            Wiimote::SetClassicBindings(port - PAD_MAX_CONTROLLERS, ConfiguredClassicBindings(port, true));
+            continue;
+        }
         if (controllerIndex < 0) {
             continue;
         }
-        // The [controller] bindings are positional and describe whatever pad the
-        // user set them up with (usually an Xbox layout: a = south), so they are
-        // per-port overrides over a shared fallback. A Wii U Pro Controller has a
-        // fixed, known layout (A on the east position) that aurora already maps
-        // by name; applying configured bindings on top swaps A/B and X/Y.
-        if (const char* name = PADGetNameForControllerIndex(static_cast<uint32_t>(controllerIndex));
-            name != nullptr && std::string_view(name).find("Wii U Pro") != std::string_view::npos) {
+        // Row bindings, else the shared [controller] ones, are positional; a Wii U Pro is already
+        // mapped by name, and they would swap its A/B and X/Y.
+        if (IsWiiUPro(controllerIndex)) {
             continue;
         }
 
@@ -270,43 +379,44 @@ void ApplyConfiguredMappings() {
         if (PADGetButtonMappings(port, &count) == nullptr || count != PAD_BUTTON_COUNT) {
             continue;
         }
+        // The layout aurora saved for this pad's model may be another row's (two pads of one model
+        // share it), so with per-row tables or a preset a pad starts from its defaults.
+        const ControllerNames::ControllerPreset* preset = RowAutoPreset(port);
+        if (perRow || preset != nullptr) {
+            PADRestoreDefaultMapping(port);
+        }
         for (size_t i = 0; i < kControllerButtons.size(); ++i) {
-            const auto& configured = RuntimeConfigFile::PortControllerButton(port, i);
+            auto configured = preset != nullptr
+                                  ? std::optional<std::string>(preset->gamecube[i])
+                                  : RuntimeConfigFile::ControllerRowButton(port, kControllerButtons[i].configKey);
+            if (!configured) {
+                // Upstream 0.9.5's per-port [controller] "<key>_<port + 1>", else the shared binding.
+                configured = RuntimeConfigFile::PortControllerButton(port, i);
+            }
             if (!configured) {
                 continue;
             }
-            const ControllerBindingPair binding = SplitControllerBinding(*configured);
-            if (const NativeButtonItem* native = FindNativeButton(binding.primary)) {
-                PADSetButtonMapping(port, PADButtonMapping{ConfiguredNativeButton(*native, binding.primary), kControllerButtons[i].padButton});
-            } else {
-                RT_LOG(RT_TAG_CONFIG) << "Unknown controller." << kControllerButtons[i].configKey
-                          << " button '" << binding.primary << "'" << std::endl;
+            const ConfiguredBinding binding = ParseBinding(*configured, kControllerButtons[i].configKey, true);
+            if (binding.primary) {
+                PADSetButtonMapping(port, PADButtonMapping{*binding.primary, kControllerButtons[i].padButton});
             }
-            uint32_t altNative = PAD_NATIVE_BUTTON_INVALID;
-            if (!binding.secondary.empty()) {
-                if (const NativeButtonItem* native = FindNativeButton(binding.secondary)) {
-                    altNative = ConfiguredNativeButton(*native, binding.secondary);
-                } else {
-                    RT_LOG(RT_TAG_CONFIG) << "Unknown controller." << kControllerButtons[i].configKey
-                              << " secondary button '" << binding.secondary << "'" << std::endl;
-                }
-            }
-            PADSetAltButtonMapping(port, PADButtonMapping{altNative, kControllerButtons[i].padButton});
+            PADSetAltButtonMapping(port, PADButtonMapping{binding.alternate, kControllerButtons[i].padButton});
         }
     }
+}
+
+void WriteClassicBinding(uint32_t port, size_t index, const std::array<uint32_t, 2>& binding) {
+    RuntimeConfigFile::SetControllerRowButton(port, kClassicButtons[index].configKey,
+                                              NativeBindingConfig(binding[0], binding[1]));
+    Wiimote::SetClassicBindings(port - PAD_MAX_CONTROLLERS, ConfiguredClassicBindings(port, false));
 }
 
 bool g_wiiRemotesEnabled = RuntimeConfigFile::WiiRemotesEnabled();
 const bool g_wiiRemotesAtLaunch = g_wiiRemotesEnabled;
 bool g_wiiRemotesSaveFailed = false;
-bool g_wiiAutoPair = RuntimeConfigFile::WiiAutoPairEnabled(true);
+bool g_wiiAutoPair = RuntimeConfigFile::WiiAutoPairEnabled();
 bool g_wiiSensorBarAbove = RuntimeConfigFile::WiiSensorBarAbove(false);
 int g_wiiIrSensitivity = RuntimeConfigFile::WiiIrSensitivity(3);
-
-
-float Scaled(float size) {
-    return size * ImGui::GetIO().FontGlobalScale;
-}
 
 void CenterPrompt() {
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
@@ -326,10 +436,6 @@ std::string WiiRemoteLabel(const Wiimote::SlotInfo& info) {
 
 // Pairing, the console's Wii Remote settings and the driver switch; applies to every remote.
 void DrawWiiRemoteSetup() {
-    if (!ImGui::CollapsingHeader("Wii Remote setup (Bluetooth)")) {
-        return;
-    }
-    ImGui::Indent();
     PushMenuTextWrap();
     const std::string notice = Wiimote::PlatformNotice();
     if (!notice.empty()) {
@@ -368,7 +474,7 @@ void DrawWiiRemoteSetup() {
         ImGui::SetTooltip("While no Wii Remote is connected, keep searching for one in pairing mode.\n"
                           "Searching can briefly disturb Bluetooth headphones.");
     }
-    ImGui::SetNextItemWidth(Scaled(160.0f));
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10.0f);
     int sensorBar = g_wiiSensorBarAbove ? 1 : 0;
     if (ImGui::Combo("Sensor bar", &sensorBar, "Below TV\0Above TV\0")) {
         g_wiiSensorBarAbove = sensorBar == 1;
@@ -377,7 +483,7 @@ void DrawWiiRemoteSetup() {
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Takes effect the next time the game starts.");
     }
-    ImGui::SetNextItemWidth(Scaled(160.0f));
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10.0f);
     if (ImGui::SliderInt("Pointer sensitivity", &g_wiiIrSensitivity, 1, 5, "%d", ImGuiSliderFlags_AlwaysClamp)) {
         RuntimeConfigFile::SetWiiIrSensitivity(g_wiiIrSensitivity);
     }
@@ -390,15 +496,14 @@ void DrawWiiRemoteSetup() {
         g_restartPromptOpen = g_wiiRemotesEnabled != g_wiiRemotesAtLaunch && !g_wiiRemotesSaveFailed;
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Takes effect after restarting the game. Turn this off to use a Wii U Pro Controller as a gamepad.");
+        ImGui::SetTooltip("Needs a restart of the game. Turn this off to use a Wii U Pro Controller as a gamepad.");
     }
     if (g_wiiRemotesSaveFailed) {
         ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "Could not save this setting to Config.toml.");
     }
     if (g_wiiRemotesEnabled != g_wiiRemotesAtLaunch) {
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f), "Restart the game to apply this change.");
+        SettingsMenu::Warning("Restart the game to use this change.");
     }
-    ImGui::Unindent();
 }
 
 // The Wii Remote the game has on this player's channel.
@@ -488,6 +593,16 @@ void CompleteRebind(uint32_t value) {
             g_rebind.active = false;
             return;
         }
+        // On a Wii Remote row the target is a kClassicButtons index.
+        if (capture.port >= PAD_MAX_CONTROLLERS) {
+            auto binding = ConfiguredClassicBindings(capture.port, false)[capture.target];
+            binding[capture.secondary ? 1 : 0] = value;
+            KeepRowPreset(capture.port);
+            WriteClassicBinding(capture.port, capture.target, binding);
+            g_rebind.active = false;
+            return;
+        }
+        KeepRowPreset(capture.port);
         if (capture.secondary) PADSetAltButtonMapping(capture.port, {value, capture.target});
         else PADSetButtonMapping(capture.port, {value, capture.target});
         uint32_t count = 0, altCount = 0;
@@ -498,11 +613,10 @@ void CompleteRebind(uint32_t value) {
             if (primary[i].padButton == capture.target) primaryValue = primary[i].nativeButton;
         for (uint32_t i = 0; i < altCount; ++i)
             if (alternate[i].padButton == capture.target) alternateValue = alternate[i].nativeButton;
-        std::string config = NativeBindingConfig(primaryValue);
-        if (alternateValue != PAD_NATIVE_BUTTON_INVALID) config += ',' + NativeBindingConfig(alternateValue);
+        const std::string config = NativeBindingConfig(primaryValue, alternateValue);
         for (size_t i = 0; i < kControllerButtons.size(); ++i)
             if (kControllerButtons[i].padButton == capture.target)
-                RuntimeConfigFile::SetPortControllerButton(capture.port, i, config);
+                RuntimeConfigFile::SetControllerRowButton(capture.port, kControllerButtons[i].configKey, config);
     } else if (capture.kind == RebindKind::MuteHotkey) {
         g_muteHotkey = static_cast<int32_t>(value);
         RuntimeConfigFile::SetMuteHotkey(g_muteHotkey);
@@ -518,6 +632,8 @@ void CompleteRebind(uint32_t value) {
 }
 
 void DrawRebindPrompt() {
+    if (!g_rebind.active && !ImGui::IsPopupOpen("Rebind input")) return;
+    const SettingsMenu::Look look;
     if (g_rebind.openPopup) {
         ImGui::OpenPopup("Rebind input");
         g_rebind.openPopup = false;
@@ -579,13 +695,14 @@ void DrawRebindPrompt() {
     ImGui::EndPopup();
 }
 
-void DrawKeyBinding(const char* label, int scancode, RebindKind kind, uint16_t target,
-                    float width = Scaled(220.0f)) {
+void DrawKeyButton(const char* label, int scancode, RebindKind kind, uint16_t target, float width) {
     const std::string caption = std::string(KeyBindingName(scancode)) + "##binding";
     if (ImGui::Button(caption.c_str(), ImVec2(width, 0.0f))) BeginRebind(kind, target, label);
+}
+void DrawKeyBinding(const char* label, int scancode, RebindKind kind, uint16_t target) {
+    DrawKeyButton(label, scancode, kind, target, ImGui::GetFontSize() * 14.0f);
     ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
     ImGui::TextUnformatted(label);
-
 }
 
 void ApplyKeyboardPreset(uint32_t port) {
@@ -666,7 +783,7 @@ int ExpressionResizeCallback(ImGuiInputTextCallbackData* data) {
 }
 
 void DrawExpressionSettings() {
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + Scaled(440.0f));
+    PushMenuTextWrap();
     ImGui::TextDisabled(
         "Optional. An expression overrides nothing: its result is combined with the "
         "button mapping above. Operators ! & | ^ and functions if, min, max, clamp, "
@@ -712,7 +829,7 @@ void DrawExpressionSettings() {
     for (size_t i = 0; i < InputBindings::kControls.size(); ++i) {
         ImGui::PushID(static_cast<int>(i) + 2000);
         std::string& text = buffers[i];
-        ImGui::SetNextItemWidth(Scaled(300.0f));
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 18.0f);
         if (ImGui::InputText(InputBindings::kControls[i].label, text.data(), text.capacity() + 1,
                              ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackResize,
                              ExpressionResizeCallback, &text)) {
@@ -730,23 +847,21 @@ void DrawExpressionSettings() {
     }
 }
 
-void DrawRumbleSettings() {
-    ImGui::Separator();
-    if (ImGui::Checkbox("Controller vibration", &g_rumbleEnabled)) {
-        PAD_HLE_SetRumbleEnabled(g_rumbleEnabled);
-        RuntimeConfigFile::SetRumbleEnabled(g_rumbleEnabled);
-        if (!g_rumbleEnabled) {
-            // Stop whatever is already running: the game will not send another
-            // motor command until its own state machine decides to.
-            constexpr std::array<uint32_t, PAD_MAX_CONTROLLERS> stopAll{
-                PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD,
-            };
-            PADControlAllMotors(stopAll.data());
-        }
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Applies to every port.");
-    }
+// The help line, then the binding buttons' width and the column they start at.
+std::pair<float, float> DrawBindingHeader() {
+    ImGui::TextDisabled("Click a binding, then press the input to use. Triggers: LT/L2, RT/R2.");
+    const float width = ImGui::CalcTextSize("Right shoulder (RB / R1)").x + ImGui::GetFrameHeight() +
+                        ImGui::GetStyle().FramePadding.x * 2.0f;
+    const float x = ImGui::GetCursorPosX() + ImGui::CalcTextSize("D-pad Right").x + ImGui::GetStyle().ItemSpacing.x * 2.0f;
+    return {width, x};
+}
+
+// The second binding goes beside the first, or under it where there is no room.
+void BesideBinding(float x, float width) {
+    ImGui::SameLine();
+    if (ImGui::GetContentRegionAvail().x >= width) return;
+    ImGui::NewLine();
+    ImGui::SetCursorPosX(x);
 }
 
 const char* TrickDirectionLabel(MotionTrick::Direction direction) {
@@ -785,7 +900,7 @@ void DrawMotionTrickSettings(uint32_t port) {
 
     ImGui::Indent();
     int sensitivity = MotionTrick::Sensitivity();
-    ImGui::SetNextItemWidth(Scaled(160.0f));
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10.0f);
     if (ImGui::SliderInt("Sensitivity##motion", &sensitivity, MotionTrick::kMinSensitivity,
                          MotionTrick::kMaxSensitivity, "%d", ImGuiSliderFlags_AlwaysClamp)) {
         MotionTrick::SetSensitivity(sensitivity);
@@ -796,7 +911,7 @@ void DrawMotionTrickSettings(uint32_t port) {
 
     constexpr float kMeterScale = 1.5f;
     const ImVec2 meterPos = ImGui::GetCursorScreenPos();
-    const ImVec2 meterSize(Scaled(160.0f), ImGui::GetFrameHeight() * 0.6f);
+    const ImVec2 meterSize(ImGui::GetFontSize() * 10.0f, ImGui::GetFrameHeight() * 0.6f);
     ImGui::ProgressBar(std::min(status.intensity / kMeterScale, 1.0f), meterSize, "");
     const float thresholdX = meterPos.x + meterSize.x / kMeterScale;
     ImGui::GetWindowDrawList()->AddLine(ImVec2(thresholdX, meterPos.y), ImVec2(thresholdX, meterPos.y + meterSize.y),
@@ -823,12 +938,9 @@ void DrawGamepadMapping(uint32_t port) {
     PADButtonMapping* altMappings = PADGetAltButtonMappings(port, &altMappingCount);
 
     const auto writeBinding = [port](size_t index, uint32_t primaryNative, uint32_t altNative) {
-        std::string value = NativeBindingConfig(primaryNative);
-        if (altNative != PAD_NATIVE_BUTTON_INVALID) {
-            value += ',';
-            value += NativeBindingConfig(altNative);
-        }
-        RuntimeConfigFile::SetPortControllerButton(port, index, value);
+        KeepRowPreset(port);
+        RuntimeConfigFile::SetControllerRowButton(port, kControllerButtons[index].configKey,
+                                                  NativeBindingConfig(primaryNative, altNative));
     };
 
     // Which rows show the second-binding button without one being bound yet;
@@ -840,53 +952,9 @@ void DrawGamepadMapping(uint32_t port) {
         altRowExpanded.fill(false);
     }
 
-    ImGui::TextUnformatted("Layout:");
-    ImGui::SameLine();
-    if (ImGui::SmallButton("GameCube")) {
-        PADRestoreDefaultMapping(port);
-        uint32_t restoredCount = 0;
-        if (PADButtonMapping* restored = PADGetButtonMappings(port, &restoredCount)) {
-            for (size_t i = 0; i < kControllerButtons.size(); ++i) {
-                const auto it = std::find_if(restored, restored + restoredCount, [&](const PADButtonMapping& mapping) {
-                    return mapping.padButton == kControllerButtons[i].padButton;
-                });
-                if (it != restored + restoredCount) {
-                    RuntimeConfigFile::SetPortControllerButton(port, i, NativeButtonForValue(it->nativeButton).configName);
-                }
-            }
-        }
-        altRowExpanded.fill(false);
-        PADSerializeMappings();
-        mappings = PADGetButtonMappings(port, &mappingCount);
-    }
-    const auto applyPreset = [&](const std::array<const char*, PAD_BUTTON_COUNT>& preset) {
-        for (size_t i = 0; i < kControllerButtons.size(); ++i) {
-            if (const NativeButtonItem* native = FindNativeButton(preset[i])) {
-                PADSetButtonMapping(port, PADButtonMapping{native->nativeButton, kControllerButtons[i].padButton});
-                PADSetAltButtonMapping(port,
-                                       PADButtonMapping{PAD_NATIVE_BUTTON_INVALID, kControllerButtons[i].padButton});
-                RuntimeConfigFile::SetPortControllerButton(port, i, preset[i]);
-            }
-        }
-        altRowExpanded.fill(false);
-        PADSerializeMappings();
-        mappings = PADGetButtonMappings(port, &mappingCount);
-    };
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Classic Controller Pro")) {
-        applyPreset(kClassicProPreset);
-    }
-    ImGui::SameLine();
-    if (ImGui::SmallButton("PlayStation")) {
-        applyPreset(kPlayStationPreset);
-    }
-
-    ImGui::TextDisabled("Click a binding, then press the input to use. Triggers: LT/L2, RT/R2.");
-    ImGui::TextDisabled("Bindings are saved for this port; ports never rebound use the shared mapping.");
-    const float bindingWidth = ImGui::CalcTextSize("Right shoulder (RB / R1)").x +
-                               ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.x * 2.0f;
-    const float bindingX = ImGui::GetCursorPosX() + ImGui::CalcTextSize("D-pad Right").x +
-                           ImGui::GetStyle().ItemSpacing.x * 2.0f;
+    const std::pair<float, float> columns = DrawBindingHeader();
+    const float bindingWidth = columns.first;
+    const float bindingX = columns.second;
     for (size_t i = 0; i < kControllerButtons.size(); ++i) {
         auto mappingIt = std::find_if(mappings, mappings + mappingCount, [&](const PADButtonMapping& mapping) {
             return mapping.padButton == kControllerButtons[i].padButton;
@@ -947,7 +1015,7 @@ void DrawGamepadMapping(uint32_t port) {
                     ImGui::SetTooltip("Add a second binding; pressing either one works");
                 }
             } else {
-                ImGui::SameLine();
+                BesideBinding(bindingX, bindingWidth + ImGui::CalcTextSize("or").x + ImGui::GetStyle().ItemSpacing.x);
                 ImGui::TextUnformatted("or");
                 ImGui::SameLine();
                 ImGui::BeginGroup();
@@ -964,31 +1032,67 @@ void DrawGamepadMapping(uint32_t port) {
     }
 }
 
+void DrawClassicMapping(uint32_t port) {
+    const ControllerNames::ClassicBindings bindings = ConfiguredClassicBindings(port, false);
+    const std::pair<float, float> columns = DrawBindingHeader();
+    for (size_t i = 0; i < kClassicButtons.size(); ++i) {
+        ImGui::PushID(static_cast<int>(i));
+        const auto drawBinding = [&](size_t which) {
+            const uint32_t native = bindings[i][which];
+            const char* label = native == PAD_NATIVE_BUTTON_INVALID ? "None" : NativeButtonForValue(native).label;
+            const std::string caption = std::string(label) + (which == 0 ? "##primary" : "##alt");
+            if (ImGui::Button(caption.c_str(), ImVec2(columns.first, 0.0f))) {
+                BeginRebind(RebindKind::Controller, static_cast<uint16_t>(i), kClassicButtons[i].label, which == 1);
+            }
+        };
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(kClassicButtons[i].label);
+        ImGui::SameLine(columns.second);
+        drawBinding(0);
+        BesideBinding(columns.second, columns.first + ImGui::CalcTextSize("or").x + ImGui::GetStyle().ItemSpacing.x);
+        ImGui::TextUnformatted("or");
+        ImGui::SameLine();
+        drawBinding(1);
+        ImGui::PopID();
+    }
+}
+
 std::string ControllerLabel(uint32_t index) {
     const char* name = PADGetNameForControllerIndex(index);
     return name != nullptr ? name : "Unknown controller";
 }
 
-// One row per player: the device combo replaces separate assign/unassign/keyboard controls.
+// A row is the game's GameCube port or Wii Remote channel; which player it plays is join order.
+std::string RowLabel(uint32_t port) {
+    return port < PAD_MAX_CONTROLLERS ? "GameCube " + std::to_string(port + 1)
+                                      : "Wii Remote " + std::to_string(port - PAD_MAX_CONTROLLERS + 1);
+}
+
+// One row per port: the device combo replaces separate assign/unassign/keyboard controls.
 void DrawPlayerRow(uint32_t port) {
+    // Ports after the GameCube ones are the Wii Remote slots, where a gamepad plays as a Classic Controller.
+    const bool wii = port >= PAD_MAX_CONTROLLERS;
     const bool keyboard = KeyboardActive(port);
     const int32_t assigned = PADGetIndexForPort(port);
+    const Wiimote::SlotInfo remote = Wiimote::Slot(wii ? port - PAD_MAX_CONTROLLERS : port);
     std::string preview = "None";
-    if (keyboard) {
+    if (wii && remote.attached) {
+        preview = WiiRemoteLabel(remote);
+    } else if (keyboard) {
         preview = "Keyboard and mouse";
     } else if (assigned >= 0) {
         preview = ControllerLabel(static_cast<uint32_t>(assigned));
-    } else if (const Wiimote::SlotInfo remote = Wiimote::Slot(port); remote.attached) {
+    } else if (remote.attached) {
         preview = WiiRemoteLabel(remote);
     }
 
     ImGui::PushID(static_cast<int>(port));
-    const std::string label = "Player " + std::to_string(port + 1);
     ImGui::AlignTextToFramePadding();
-    if (ImGui::RadioButton(label.c_str(), g_controllerPort == static_cast<int>(port))) {
+    const float deviceX = ImGui::GetCursorPosX() + ImGui::CalcTextSize("Wii Remote 0").x + ImGui::GetFrameHeight() + ImGui::GetFontSize() * 1.2f;
+    if (ImGui::RadioButton(RowLabel(port).c_str(), g_controllerPort == static_cast<int>(port))) {
         g_controllerPort = static_cast<int>(port);
     }
-    ImGui::SameLine(ImGui::CalcTextSize("Player 0").x + ImGui::GetFrameHeight() + Scaled(16.0f));
+    ImGui::SameLine(deviceX);
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::BeginCombo("##device", preview.c_str())) {
         g_controllerPort = static_cast<int>(port);
@@ -1000,14 +1104,22 @@ void DrawPlayerRow(uint32_t port) {
         const uint32_t controllerCount = PADCount();
         for (uint32_t index = 0; index < controllerCount; ++index) {
             std::string item = ControllerLabel(index);
-            for (uint32_t other = 0; other < PAD_MAX_CONTROLLERS; ++other) {
+            for (uint32_t other = 0; other < PAD_MAX_ASSIGNABLE_PORTS; ++other) {
                 if (other != port && PADGetIndexForPort(other) == static_cast<s32>(index)) {
-                    item += " (Player " + std::to_string(other + 1) + ")";
+                    item += " (" + RowLabel(other) + ")";
+                    break;
+                }
+            }
+            // Same-named pads (an adapter's four ports) are told apart by holding a button on one.
+            SDL_Gamepad* pad = PADGetSDLGamepadForIndex(index);
+            for (int button = 0; pad != nullptr && button < SDL_GAMEPAD_BUTTON_COUNT; ++button) {
+                if (SDL_GetGamepadButton(pad, static_cast<SDL_GamepadButton>(button))) {
+                    item += "  < pressing";
                     break;
                 }
             }
             ImGui::PushID(static_cast<int>(index));
-            if (ImGui::Selectable(item.c_str(), !keyboard && assigned == static_cast<int32_t>(index))) {
+            if (ImGui::Selectable((item + "###pad").c_str(), !keyboard && assigned == static_cast<int32_t>(index))) {
                 SetKeyboardActive(port, false);
                 PADSetPortForIndex(index, port);
                 g_configuredControllerIndices.fill(std::numeric_limits<int32_t>::min());
@@ -1015,7 +1127,7 @@ void DrawPlayerRow(uint32_t port) {
             }
             ImGui::PopID();
         }
-        if (ImGui::Selectable("Keyboard and mouse", keyboard)) {
+        if (!wii && ImGui::Selectable("Keyboard and mouse", keyboard)) {
             SetKeyboardActive(port, true);
         }
         ImGui::EndCombo();
@@ -1023,9 +1135,65 @@ void DrawPlayerRow(uint32_t port) {
     ImGui::PopID();
 }
 
+// The row's preset: Auto follows the controller's type until a preset is picked or a button customized.
+void DrawRowPreset(uint32_t port) {
+    const bool wii = port >= PAD_MAX_CONTROLLERS;
+    const auto& row = RuntimeConfigFile::Get().controllerRowButtons[port];
+    const ControllerNames::ControllerPreset* typePreset = TypePreset(port);
+    const auto matches = [&](const ControllerNames::ControllerPreset& preset) {
+        const size_t count = wii ? kClassicButtons.size() : kControllerButtons.size();
+        for (size_t i = 0; i < count; ++i) {
+            const auto it = row.find(wii ? kClassicButtons[i].configKey : kControllerButtons[i].configKey);
+            if (it == row.end() || it->second != (wii ? preset.classic[i] : preset.gamecube[i])) {
+                return false;
+            }
+        }
+        return row.size() == count;
+    };
+    // Xbox and PlayStation are one layout, so a row's own controller type names it first.
+    const bool shared = SharedLayout(port);
+    const char* current = "Custom";
+    if (row.empty()) {
+        const ControllerNames::ControllerPreset* autoPreset = RowAutoPreset(port);
+        current = autoPreset != nullptr ? autoPreset->name : shared ? "Shared layout" : "Controller default";
+    } else if (typePreset != nullptr && matches(*typePreset)) {
+        current = typePreset->name;
+    } else {
+        const auto it = std::find_if(kControllerPresets.begin(), kControllerPresets.end(), matches);
+        current = it != kControllerPresets.end() ? it->name : "Custom";
+    }
+    const std::string preview = row.empty() ? std::string("Auto: ") + current : current;
+    const std::string autoLabel =
+        typePreset != nullptr && !shared ? std::string("Auto (") + typePreset->name + ")" : "Auto";
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Preset");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(ImGui::CalcTextSize("Auto: Classic Controller Pro").x + ImGui::GetFrameHeight() * 2.0f);
+    if (ImGui::BeginCombo("##preset", preview.c_str())) {
+        if (ImGui::Selectable(autoLabel.c_str(), row.empty())) {
+            // With no preset to apply, the re-apply would leave the old table's buttons on the pad.
+            if (!wii) {
+                PADRestoreDefaultMapping(port);
+            }
+            RuntimeConfigFile::ClearControllerRow(port);
+            g_configuredControllerIndices[port] = std::numeric_limits<int32_t>::min();
+        }
+        for (const auto& preset : kControllerPresets) {
+            if (ImGui::Selectable(preset.name, !row.empty() && preset.name == current)) {
+                WriteRowPreset(port, preset);
+            }
+        }
+        ImGui::EndCombo();
+    }
+}
+
 void DrawControllerSettings() {
-    ImGui::Dummy(ImVec2(Scaled(460.0f), 0.0f));
-    for (uint32_t port = 0; port < PAD_MAX_CONTROLLERS; ++port) {
+    // mkw100: the Wii Remote rows (a gamepad played as a Wii Remote with a Classic Controller) are
+    // for the 8 Player Splitscreen build's players 5-8; the other builds keep the four GameCube rows.
+    const uint32_t rows = ModBuild::IsKnownSplitScreen8() ? PAD_MAX_ASSIGNABLE_PORTS : PAD_MAX_CONTROLLERS;
+    if (static_cast<uint32_t>(g_controllerPort) >= rows) g_controllerPort = 0;
+    for (uint32_t port = 0; port < rows; ++port) {
         DrawPlayerRow(port);
     }
     bool anyRemote = false;
@@ -1033,19 +1201,36 @@ void DrawControllerSettings() {
         anyRemote |= Wiimote::Slot(player).attached;
     }
     if (PADCount() == 0 && !anyRemote) {
-        ImGui::TextDisabled("No controller detected. Plug one in, or pair a Wii Remote below.");
+        ImGui::TextDisabled("No controller detected. Plug one in, or pair a Wii Remote under Advanced.");
     }
 
     const uint32_t port = static_cast<uint32_t>(g_controllerPort);
-    ImGui::SeparatorText(("Player " + std::to_string(port + 1)).c_str());
-    const Wiimote::SlotInfo remote = Wiimote::Slot(port);
+    ImGui::SeparatorText(RowLabel(port).c_str());
+    const bool wii = port >= PAD_MAX_CONTROLLERS;
+    const uint32_t slot = wii ? port - PAD_MAX_CONTROLLERS : port;
+    const Wiimote::SlotInfo remote = Wiimote::Slot(slot);
     if (remote.attached) {
-        DrawWiiRemoteDetails(port, remote);
-        if (KeyboardActive(port) || PADGetIndexForPort(port) >= 0) {
+        DrawWiiRemoteDetails(slot, remote);
+        if (!wii && (KeyboardActive(port) || PADGetIndexForPort(port) >= 0)) {
             ImGui::Spacing();
         }
     }
-    if (KeyboardActive(port)) {
+    if (wii) {
+        if (!remote.attached && PADGetIndexForPort(port) < 0) {
+            ImGui::TextDisabled("No device. Pick one in the list above.");
+        } else if (!remote.attached) {
+            ImGui::TextUnformatted("The game reads it as a Wii Remote with a Classic Controller.");
+            ImGui::TextDisabled("A Wii Remote on this slot takes over.");
+            if (!IsWiiUPro(PADGetIndexForPort(port))) {
+                DrawRowPreset(port);
+                if (ImGui::CollapsingHeader("Customize buttons")) {
+                    ImGui::Indent();
+                    DrawClassicMapping(port);
+                    ImGui::Unindent();
+                }
+            }
+        }
+    } else if (KeyboardActive(port)) {
         DrawKeyboardSettings(port);
     } else if (PADGetIndexForPort(port) < 0) {
         if (!remote.attached) {
@@ -1054,317 +1239,313 @@ void DrawControllerSettings() {
     } else {
         ImGui::TextUnformatted("Ready to play.");
         DrawMotionTrickSettings(port);
+        if (!IsWiiUPro(PADGetIndexForPort(port))) {
+            DrawRowPreset(port);
+        }
         if (ImGui::CollapsingHeader("Customize buttons")) {
             ImGui::Indent();
             DrawGamepadMapping(port);
-            if (ImGui::TreeNode("Advanced: Dolphin expressions")) {
-                DrawExpressionSettings();
-                ImGui::TreePop();
-            }
             ImGui::Unindent();
         }
     }
-
-    ImGui::Spacing();
-    controller_mapping_wizard::DrawSetupList();
-    DrawWiiRemoteSetup();
-    DrawRumbleSettings();
 }
 
-void DrawAudioSettings() {
-    ImGui::SetNextItemWidth(Scaled(220.0f));
-    if (ImGui::SliderInt("Master", &g_audioVolumePercent, 0, 100, "%d%%")) {
-        const float volume = static_cast<float>(g_audioVolumePercent) / 100.0f;
-        AudioBackend::Instance().SetMasterVolume(volume);
-        RuntimeConfigFile::SetAudioVolume(volume);
+// ---- The settings that belong to this file, for the F10 menu (settings_menu.h; names and order: settings_menu_table.cpp)
+
+using MenuValue = SettingsMenu::Value;
+
+MenuValue SwitchValue(bool& value, bool normal, std::function<void(bool)> apply) {
+    return {.get = [at = &value] { return *at ? 1 : 0; },
+            .set = [at = &value, apply = std::move(apply)](int to) { *at = to != 0; apply(*at); },
+            .normal = normal ? 1 : 0};
+}
+MenuValue VolumeValue(int& percent, void (*play)(float), std::function<void(float)> save) {
+    return {.get = [at = &percent] { return *at; },
+            .set = [at = &percent, play, save = std::move(save)](int to) {
+                *at = to;
+                play(static_cast<float>(to) / 100.0f);
+                save(static_cast<float>(to) / 100.0f);
+            },
+            .normal = 100, .high = 100};
+}
+
+void SetRumble(bool on) {
+    PAD_HLE_SetRumbleEnabled(on);
+    RuntimeConfigFile::SetRumbleEnabled(on);
+    if (!on) {
+        // Stop whatever is already running: the game will not send another
+        // motor command until its own state machine decides to.
+        constexpr std::array<uint32_t, PAD_MAX_CONTROLLERS> stopAll{
+            PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD, PAD_MOTOR_STOP_HARD,
+        };
+        PADControlAllMotors(stopAll.data());
     }
-    if (ImGui::SliderInt("Music", &g_musicVolumePercent, 0, 100, "%d%%")) {
-        const float volume = static_cast<float>(g_musicVolumePercent) / 100.0f;
-        MusicAttenuation::SetMusicVolume(volume);
-        RuntimeConfigFile::SetMusicVolume(volume);
-    }
-    if (ImGui::SliderInt("Sound Effects", &g_soundEffectsVolumePercent, 0, 100, "%d%%")) {
-        const float volume = static_cast<float>(g_soundEffectsVolumePercent) / 100.0f;
-        MusicAttenuation::SetSoundEffectsVolume(volume);
-        RuntimeConfigFile::SetSoundEffectsVolume(volume);
-    }
-    if (ImGui::SliderInt("UI", &g_uiVolumePercent, 0, 100, "%d%%")) {
-        const float volume = static_cast<float>(g_uiVolumePercent) / 100.0f;
-        MusicAttenuation::SetUiVolume(volume);
-        RuntimeConfigFile::SetUiVolume(volume);
-    }
-    if (ImGui::SliderInt("Voices", &g_voicesVolumePercent, 0, 100, "%d%%")) {
-        const float volume = static_cast<float>(g_voicesVolumePercent) / 100.0f;
-        MusicAttenuation::SetVoicesVolume(volume);
-        RuntimeConfigFile::SetVoicesVolume(volume);
-    }
-    const float labelColumn = ImGui::GetCursorPosX() + ImGui::CalcItemWidth();
-    if (ImGui::Checkbox("Mute", &g_audioMuted)) {
-        AudioBackend::Instance().SetMuted(g_audioMuted);
-        RuntimeConfigFile::SetAudioMuted(g_audioMuted);
-    }
-    ImGui::SameLine();
-    DrawKeyBinding("Mute shortcut", g_muteHotkey, RebindKind::MuteHotkey, 0,
-                   std::max(Scaled(60.0f), labelColumn - ImGui::GetCursorPosX()));
-    ImGui::Separator();
-    if (ImGui::Checkbox("Mix audio on a worker thread", &g_audioMixWorker)) {
-        // Applies immediately: SetMixWorkerEnabled joins any in-flight mix
-        // before switching, so the change never lands mid-frame.
-        AxDspHle::SetMixWorkerEnabled(g_audioMixWorker);
-        RuntimeConfigFile::SetAudioMixWorker(g_audioMixWorker);
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip(
-            "Runs the AX/DSP voice mix off the game thread. Turn this off if you "
-            "suspect an audio problem; the mix then runs inline as it used to.");
-    }
-    ImGui::Separator();
-    if (ImGui::Checkbox("Mute game music while external media is playing",
-                        &g_attenuateMusicWhenMediaPlays)) {
-        MusicAttenuation::SetEnabled(g_attenuateMusicWhenMediaPlays);
-        RuntimeConfigFile::SetAttenuateMusicWhenMediaPlays(g_attenuateMusicWhenMediaPlays);
-    }
+}
+
+std::string ExternalMediaNote() {
 #if defined(__APPLE__)
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip(
-            "Detects other apps with active audio output on macOS 14.2 or later. "
-            "Apps that keep an output stream running silently may keep game music muted.");
-    }
-#endif
-    if (g_attenuateMusicWhenMediaPlays) {
-        if (MusicAttenuation::IsExternalMediaPlaying()) {
-            ImGui::TextDisabled("External media is playing; game music is muted.");
-        } else if (!MusicAttenuation::IsMediaControlInitializationComplete()) {
-            ImGui::TextDisabled("Checking external audio...");
-        } else if (!MusicAttenuation::IsMediaControlAvailable()) {
-#if defined(__APPLE__)
-            ImGui::TextDisabled("External audio detection unavailable (requires macOS 14.2 or later).");
+    const std::string apps = "Detects other apps with active audio output on macOS 14.2 or later. An app that keeps a silent output running may keep the music muted.\n";
+    constexpr const char* kUnavailable = "Not available: it needs macOS 14.2 or later.";
 #else
-            ImGui::TextDisabled("Media controls are unavailable.");
+    const std::string apps;
+    constexpr const char* kUnavailable = "Media controls are unavailable.";
 #endif
-        } else {
-            ImGui::TextDisabled("No external media is currently playing.");
-        }
+    if (!g_attenuateMusicWhenMediaPlays) return apps;
+    if (MusicAttenuation::IsExternalMediaPlaying()) return apps + "Something is playing now; the game's music is muted.";
+    if (!MusicAttenuation::IsMediaControlInitializationComplete()) return apps + "Checking external audio...";
+    if (!MusicAttenuation::IsMediaControlAvailable()) return apps + kUnavailable;
+    return apps + "Nothing else is playing now.";
+}
+
+void BindSound() {
+    using SettingsMenu::Bind;
+    Bind("audio.volume", VolumeValue(g_audioVolumePercent, [](float v) { AudioBackend::Instance().SetMasterVolume(v); }, [](float v) { RuntimeConfigFile::SetAudioVolume(v); }));
+    Bind("audio.music_volume", VolumeValue(g_musicVolumePercent, [](float v) { MusicAttenuation::SetMusicVolume(v); }, [](float v) { RuntimeConfigFile::SetMusicVolume(v); }));
+    Bind("audio.sound_effects_volume", VolumeValue(g_soundEffectsVolumePercent, [](float v) { MusicAttenuation::SetSoundEffectsVolume(v); },
+                                                   [](float v) { RuntimeConfigFile::SetSoundEffectsVolume(v); }));
+    Bind("audio.ui_volume", VolumeValue(g_uiVolumePercent, [](float v) { MusicAttenuation::SetUiVolume(v); }, [](float v) { RuntimeConfigFile::SetUiVolume(v); }));
+    Bind("audio.voices_volume", VolumeValue(g_voicesVolumePercent, [](float v) { MusicAttenuation::SetVoicesVolume(v); }, [](float v) { RuntimeConfigFile::SetVoicesVolume(v); }));
+    Bind("audio.muted", SwitchValue(g_audioMuted, false, [](bool on) {
+        AudioBackend::Instance().SetMuted(on);
+        RuntimeConfigFile::SetAudioMuted(on);
+    }));
+    Bind("audio.mute_key", {.get = [] { return int(g_muteHotkey); },
+                            .set = [](int to) {
+                                g_muteHotkey = to;
+                                RuntimeConfigFile::SetMuteHotkey(to);
+                            },
+                            .normal = SDL_SCANCODE_BACKSLASH,
+                            .draw = [](float width) { DrawKeyButton("Mute shortcut", g_muteHotkey, RebindKind::MuteHotkey, 0, width); }});
+    // Applies at once: SetMixWorkerEnabled joins any mix in flight before switching, so the change never lands mid-frame.
+    Bind("audio.mix_worker", SwitchValue(g_audioMixWorker, true, [](bool on) {
+        AxDspHle::SetMixWorkerEnabled(on);
+        RuntimeConfigFile::SetAudioMixWorker(on);
+    }));
+    MenuValue media = SwitchValue(g_attenuateMusicWhenMediaPlays, false, [](bool on) {
+        MusicAttenuation::SetEnabled(on);
+        RuntimeConfigFile::SetAttenuateMusicWhenMediaPlays(on);
+    });
+    media.note = ExternalMediaNote;
+    Bind("audio.attenuate_music_when_media_plays", media);
+}
+
+// On a thread of its own: the shell can take long, and more stack than a game thread has.
+void OpenFolder(std::filesystem::path which) {
+#if defined(_WIN32) && WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+    std::thread([folder = std::move(which)] {
+        std::error_code ignored;
+        std::filesystem::create_directories(folder, ignored);
+        ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }).detach();
+#else
+    (void)which;
+#endif
+}
+
+std::string RecordingNote() {
+    const RaceRecorder::Status status = RaceRecorder::CurrentStatus();
+    if (!status.notice.empty()) return status.notice;
+    if (status.recording) {
+        std::array<char, 64> text{};
+        std::snprintf(text.data(), text.size(), "Recording: %u:%02u, %.0f MB", unsigned(status.seconds / 60), unsigned(status.seconds % 60), double(status.bytes) / 1e6);
+        return text.data();
+    }
+    return status.finishing != 0 ? "Completing the last video..." : "";
+}
+
+void BindRecording() {
+    using SettingsMenu::Bind;
+    static const auto available = [] { return RaceRecorder::Available(); };
+    Bind("video.record_races", {.get = [] { return RaceRecorder::Enabled() ? 1 : 0; }, .set = [](int to) { RaceRecorder::SetEnabled(to != 0); }, .shown = available,
+                                .note = [] {
+                                    const std::string now = RecordingNote();
+                                    return std::string("A minute takes up to about ") + (RuntimeConfigFile::RecordHighQuality() ? "400" : "100") + " MB." + (now.empty() ? "" : "\n") + now;
+                                }});
+    Bind("video.record_high_quality", {.get = [] { return RuntimeConfigFile::RecordHighQuality() ? 1 : 0; },
+                                       .set = [](int to) { RuntimeConfigFile::SetRecordHighQuality(to != 0); }, .shown = available,
+                                       .note = [] { return std::string("A minute takes up to about 400 MB with it, 100 MB without."); }});
+    Bind("recording.folder", {.set = [](int) { OpenFolder(RaceRecorder::Folder()); }, .shown = available, .note = RecordingNote});
+    Bind("recording.none", {.shown = [] { return !RaceRecorder::Available(); },
+                            .draw = [](float) { ImGui::TextUnformatted("The game cannot record videos on this system."); }});
+}
+
+#if defined(_WIN32)
+// The folder the player picked in Windows' own window, which answers on any thread.
+std::mutex g_pickedFolderMutex;
+std::string g_pickedFolder;
+
+void SDLCALL OnFolderPicked(void*, const char* const* files, int) {
+    if (files == nullptr || files[0] == nullptr) return;  // an error, or cancelled
+    std::lock_guard lock(g_pickedFolderMutex);
+    g_pickedFolder = files[0];
+}
+#endif
+
+// States in files: only on Windows, and only for races that Start-Race.cmd started.
+void BindSaveStates() {
+    using SettingsMenu::Bind;
+#if defined(_WIN32)
+    static const auto available = [] { return true; };
+    static const auto pick = [] { SDL_ShowOpenFolderDialog(&OnFolderPicked, nullptr, nullptr, nullptr, false); };
+    static const auto folder = [] {
+        std::lock_guard lock(g_pickedFolderMutex);
+        if (!g_pickedFolder.empty()) RuntimeConfigFile::SetSaveStateFolder(std::exchange(g_pickedFolder, {}));
+        return RuntimeConfigFile::PathToUtf8(SaveState::Folder());
+    };
+#else
+    static const auto available = [] { return false; };
+    static const auto pick = [] {};
+    static const auto folder = [] { return std::string(); };
+#endif
+    static constexpr std::array<uint32_t, 6> kMinutes = {0, 5, 10, 15, 30, 60};
+    Bind("save_states.minutes", {.get = [] {
+                                     const auto it = std::find(kMinutes.begin(), kMinutes.end(), RuntimeConfigFile::SaveStateMinutes());
+                                     return it != kMinutes.end() ? int(it - kMinutes.begin()) : -1;  // -1: another one, from Config.toml
+                                 },
+                                 .set = [](int to) { RuntimeConfigFile::SetSaveStateMinutes(kMinutes[size_t(to)]); }, .high = int(kMinutes.size()) - 1, .shown = available});
+    Bind("save_states.now", {.set = [](int) { SaveState::SaveToDisk(); }, .shown = available});
+    Bind("save_states.folder", {.set = [](int) { OpenFolder(SaveState::Folder()); }, .shown = available, .note = folder});
+    Bind("save_states.pick", {.set = [](int) { pick(); }, .shown = available, .note = folder});
+}
+
+int ResolutionChoice() {
+    const auto it = std::find_if(kResolutions.begin(), kResolutions.end(), [](const ResolutionItem& item) { return std::fabs(item.scale - g_resolutionScale) < 0.001f; });
+    return it != kResolutions.end() ? static_cast<int>(it - kResolutions.begin()) : -1;  // -1: another one, from Config.toml
+}
+
+void SetDisplayMode(int to) {
+    const auto mode = static_cast<AuroraDisplayMode>(to);
+    aurora_set_display_mode(mode);
+    g_displayMode = static_cast<int>(aurora_get_display_mode());
+    if (g_displayMode == to) RuntimeConfigFile::SetDisplayMode(std::string(kDisplayModeConfigNames[static_cast<size_t>(to)]));
+}
+
+void SetFrameRate(uint32_t to) {
+    if (to == g_frameRate) return;
+    g_frameRate = to;
+    GX_SYNC_INLINE();
+    aurora_set_frame_interpolation_fps(to);
+    RuntimeConfigFile::SetFrameInterpolationFps(to);
+    if (aurora_get_display_mode() == AURORA_DISPLAY_MODE_EXCLUSIVE) {
+        // Re-apply exclusive mode so the display refresh tracks the new target.
+        aurora_set_display_mode(AURORA_DISPLAY_MODE_EXCLUSIVE);
     }
 }
 
-void DrawGraphicsSettings() {
-    g_displayMode = static_cast<int>(aurora_get_display_mode());
-    if (ImGui::BeginCombo("Aspect ratio (restart required)", g_widescreen ? "16:9" : "4:3")) {
-        if (ImGui::Selectable("16:9", g_widescreen)) {
-            g_widescreen = true;
-            RuntimeConfigFile::SetWidescreen(true);
-        }
-        if (ImGui::Selectable("4:3", !g_widescreen)) {
-            g_widescreen = false;
-            RuntimeConfigFile::SetWidescreen(false);
-        }
-        ImGui::EndCombo();
-    }
-    if (ImGui::Checkbox("Force aspect ratio", &g_forceAspect)) {
-        SetMkwForceAspect(g_forceAspect);
-        RuntimeConfigFile::SetForceAspect(g_forceAspect);
-    }
-    ImGui::TextDisabled("Keep the current aspect ratio with black bars when the window has another shape.");
-    ImGui::Separator();
-    struct EffectFlag {
-        const char* label;
-        uint32_t flag;
-    };
-    static constexpr std::array<EffectFlag, 1> kEffectFlags = {{
-        {"Disable bloom", 0x10u},
-    }};
-
-    for (const auto& effect : kEffectFlags) {
-        bool disabled = (g_disabledPostProcessingPaths & effect.flag) != 0;
-        if (ImGui::Checkbox(effect.label, &disabled)) {
-            if (disabled) {
-                g_disabledPostProcessingPaths |= effect.flag;
-            } else {
-                g_disabledPostProcessingPaths &= ~effect.flag;
-            }
-            RuntimeGameGraphicsOptions::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
-            RuntimeConfigFile::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
-        }
-    }
-    ImGui::TextDisabled("Applied when the next scene renderer is created.");
-    ImGui::Separator();
-    static constexpr const char* kDisplayModes[] = {
-        "Windowed",
-        "Borderless fullscreen",
-        "Exclusive fullscreen",
-    };
-    if (ImGui::Combo("Display mode", &g_displayMode, kDisplayModes, static_cast<int>(std::size(kDisplayModes)))) {
-        const auto mode = static_cast<AuroraDisplayMode>(g_displayMode);
-        aurora_set_display_mode(mode);
-        const AuroraDisplayMode activeMode = aurora_get_display_mode();
-        if (activeMode == mode) {
-            RuntimeConfigFile::SetDisplayMode(std::string(kDisplayModeConfigNames[static_cast<size_t>(g_displayMode)]));
-        } else {
-            g_displayMode = static_cast<int>(activeMode);
-        }
-    }
-    if (g_displayMode == AURORA_DISPLAY_MODE_EXCLUSIVE) {
-        ImGui::TextDisabled("Requests the native-resolution display mode closest to the selected framerate.");
-    }
-    const auto frameRateLabel = [](uint32_t frameRate) -> std::string {
-        if (frameRate == 0) {
-            return "default";
-        }
-        if (frameRate == AURORA_INTERPOLATION_DISPLAY_RATE) {
-            const double refreshRate = aurora_get_display_refresh_rate();
-            return refreshRate > 0.0 ? "My monitor (" + std::to_string(std::lround(refreshRate)) + " FPS)" : "My monitor";
-        }
-        return std::to_string(frameRate) + " FPS";
-    };
-    bool frameRateChanged = false;
-    const auto offerFrameRate = [&](uint32_t frameRate) {
-        const bool selected = g_frameRate == frameRate;
-        if (ImGui::Selectable(frameRateLabel(frameRate).c_str(), selected)) {
-            frameRateChanged = !selected;
-            g_frameRate = frameRate;
-        }
-        if (selected) {
-            ImGui::SetItemDefaultFocus();
-        }
-    };
-    if (ImGui::BeginCombo("framerate", frameRateLabel(g_frameRate).c_str())) {
-        for (const uint32_t frameRate : kFrameRates) {
-            offerFrameRate(frameRate);
-        }
-        // One of the player's own, from the configuration file.
-        if (std::ranges::find(kFrameRates, g_frameRate) == kFrameRates.end()) {
-            offerFrameRate(g_frameRate);
-        }
-        ImGui::EndCombo();
-    }
-    if (frameRateChanged) {
-        GX_SYNC_INLINE();
-        aurora_set_frame_interpolation_fps(g_frameRate);
-        RuntimeConfigFile::SetFrameInterpolationFps(g_frameRate);
-        if (aurora_get_display_mode() == AURORA_DISPLAY_MODE_EXCLUSIVE) {
-            // Re-apply exclusive mode so the display refresh tracks the new target.
-            aurora_set_display_mode(AURORA_DISPLAY_MODE_EXCLUSIVE);
-        }
-    }
-    struct DelayChoice {
-        uint32_t ahead;
-        const char* label;
-    };
-    static constexpr std::array<DelayChoice, 3> kDelayChoices{{
-        {0, "Smoothest"},
-        {50, "Shorter (8 ms less)"},
-        {100, "Shortest (17 ms less)"},
-    }};
-    ImGui::BeginDisabled(g_frameRate == 0);
-    // Between two of them, as from the configuration file, the next smoother one is named.
-    const auto delayChoice =
-        std::ranges::find_if(kDelayChoices.rbegin(), kDelayChoices.rend(),
-                             [](const DelayChoice& choice) { return choice.ahead <= g_picturesAhead; });
-    if (ImGui::BeginCombo("Delay", delayChoice->label)) {
-        for (const auto& choice : kDelayChoices) {
-            const bool selected = choice.ahead == g_picturesAhead;
-            if (ImGui::Selectable(choice.label, selected) && choice.ahead != g_picturesAhead) {
-                g_picturesAhead = choice.ahead;
-                aurora_set_frame_interpolation_ahead(static_cast<float>(g_picturesAhead) / 100.0f);
-                RuntimeConfigFile::SetFrameInterpolationAhead(g_picturesAhead);
-            }
-            if (selected) {
-                ImGui::SetItemDefaultFocus();
-            }
-        }
-        ImGui::EndCombo();
-    }
-    ImGui::EndDisabled();
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + Scaled(380.0f));
-    ImGui::TextDisabled("The game itself still runs at 60. The pictures in between show everything where it is at that "
-                        "moment. \"My monitor\" is the smoothest. A shorter delay shows where things are about to be, so "
-                        "they can overshoot a little when they change direction.");
-    AuroraPictureTiming pictureTiming{};
-    aurora_get_picture_timing(&pictureTiming);
-    if (g_frameRate != 0 && pictureTiming.stride != 1) {
-        ImGui::TextColored(kWarnColor, "This computer can't keep up, so there are fewer pictures for now. A lower resolution "
-                                       "helps.");
-    }
-    ImGui::PopTextWrapPos();
 #if defined(__APPLE__)
-    const bool metalFxSupported = aurora_is_metalfx_spatial_supported();
-    ImGui::BeginDisabled(!metalFxSupported);
-    if (ImGui::Checkbox("MetalFX spatial upscaling", &g_metalFxSpatialUpscaling)) {
-        aurora_set_metalfx_spatial(g_metalFxSpatialUpscaling);
-        RuntimeConfigFile::SetMetalFxSpatialUpscaling(g_metalFxSpatialUpscaling);
-    }
-    ImGui::EndDisabled();
+std::string MetalFxNote() {
     switch (aurora_get_metalfx_status()) {
-    case AURORA_METALFX_ACTIVE:
-        ImGui::TextDisabled("Active: upscaling the game image before the overlay.");
-        break;
-    case AURORA_METALFX_NOT_UPSCALING:
-        ImGui::TextDisabled("Choose a lower internal resolution to use MetalFX.");
-        break;
-    case AURORA_METALFX_UNSUPPORTED:
-        ImGui::TextDisabled("Requires macOS 13+, Metal, and a MetalFX-capable GPU.");
-        break;
-    case AURORA_METALFX_ERROR:
-        ImGui::TextDisabled("Unavailable after a renderer error; toggle off and on to retry.");
-        break;
-    case AURORA_METALFX_DISABLED:
-        if (metalFxSupported) {
-            ImGui::TextDisabled("Render below output resolution for sharper lower-cost output.");
-        } else {
-            ImGui::TextDisabled("MetalFX spatial upscaling is unavailable on this device.");
-        }
-        break;
+    case AURORA_METALFX_ACTIVE: return "Active: upscaling the game image before the overlay.";
+    case AURORA_METALFX_NOT_UPSCALING: return "Choose a lower resolution to use MetalFX.";
+    case AURORA_METALFX_UNSUPPORTED: return "Requires macOS 13+, Metal, and a MetalFX-capable GPU.";
+    case AURORA_METALFX_ERROR: return "Unavailable after a renderer error; turn it off and on to retry.";
+    default: return aurora_is_metalfx_spatial_supported() ? "" : "Not available on this device.";
     }
+}
 #endif
-    if (ImGui::Checkbox("Disable copy filter", &g_disableCopyFilter)) {
+
+void BindPicture() {
+    using SettingsMenu::Bind;
+    Bind("video.resolution_multiplier", {.get = ResolutionChoice, .set = [](int to) { SetResolutionScale(kResolutions[static_cast<size_t>(to)].scale); }, .normal = 1,
+                                         .high = static_cast<int>(kResolutions.size()) - 1});
+    Bind("video.display_mode", {.get = [] { return static_cast<int>(aurora_get_display_mode()); }, .set = SetDisplayMode, .high = 2});
+    Bind("video.vsync", SwitchValue(g_vsync, false, [](bool on) {
+        aurora_enable_vsync(on);
+        RuntimeConfigFile::SetVsync(on);
+    }));
+    Bind("video.show_fps", SwitchValue(g_showFps, true, [](bool on) { RuntimeConfigFile::SetShowFps(on); }));
+    Bind("video.low_detail_cpus", SwitchValue(g_lowDetailCpus, true, [](bool on) { RuntimeConfigFile::SetLowDetailCpus(on); }));
+    Bind("video.low_detail_course", SwitchValue(g_lowDetailCourse, false, [](bool on) { RuntimeConfigFile::SetLowDetailCourse(on); }));
+    Bind("video.widescreen", SwitchValue(g_widescreen, true, [](bool on) { RuntimeConfigFile::SetWidescreen(on); }));
+    Bind("video.force_aspect", SwitchValue(g_forceAspect, false, [](bool on) {
+        SetMkwForceAspect(on);
+        RuntimeConfigFile::SetForceAspect(on);
+    }));
+    Bind("video.disable_bloom", {.get = [] { return (g_disabledPostProcessingPaths & 0x10u) != 0 ? 1 : 0; },
+                                 .set = [](int to) {
+                                     g_disabledPostProcessingPaths = to != 0 ? g_disabledPostProcessingPaths | 0x10u : g_disabledPostProcessingPaths & ~0x10u;
+                                     RuntimeGameGraphicsOptions::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
+                                     RuntimeConfigFile::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
+                                 }});
+    Bind("video.disable_copy_filter", SwitchValue(g_disableCopyFilter, true, [](bool on) {
         GX_SYNC_INLINE();
-        aurora_set_disable_copy_filter(g_disableCopyFilter);
-        RuntimeConfigFile::SetDisableCopyFilter(g_disableCopyFilter);
-    }
-    if (ImGui::Checkbox("Skip draws while shaders compile", &g_skipUnreadyPipelines)) {
+        aurora_set_disable_copy_filter(on);
+        RuntimeConfigFile::SetDisableCopyFilter(on);
+    }));
+    Bind("video.skip_unready_pipelines", SwitchValue(g_skipUnreadyPipelines, true, [](bool on) {
         GX_SYNC_INLINE();
-        aurora_set_skip_unready_pipelines(g_skipUnreadyPipelines);
-        RuntimeConfigFile::SetSkipUnreadyPipelines(g_skipUnreadyPipelines);
-    }
-    if (ImGui::Checkbox("VSync", &g_vsync)) {
-        aurora_enable_vsync(g_vsync);
-        RuntimeConfigFile::SetVsync(g_vsync);
-    }
-    // The debug overlay builds on the FPS readout, so it holds the checkbox on without
-    // touching the saved show_fps value.
-    bool showFps = g_showFps || g_debugOverlay;
-    ImGui::BeginDisabled(g_debugOverlay);
-    if (ImGui::Checkbox("Show FPS", &showFps)) {
-        g_showFps = showFps;
-        RuntimeConfigFile::SetShowFps(g_showFps);
-    }
-    ImGui::EndDisabled();
-    ImGui::Separator();
-    if (ImGui::Checkbox("Low-latency input (may stutter on slower PCs)", &g_lateTickStart)) {
-        VI_HLE_SetLateTickStart(g_lateTickStart);
-        RuntimeConfigFile::SetLateTickStart(g_lateTickStart);
-    }
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + Scaled(380.0f));
-    ImGui::TextDisabled("Reads your input just before each frame instead of right after the last one, cutting "
-                        "input lag by about 10 ms. A frame that does not finish in time is shown one frame "
-                        "late, so turn this off if you see stutter.");
-    ImGui::PopTextWrapPos();
-    if (g_debugOptions) {
-        ImGui::Separator();
-        ImGui::TextUnformatted("Advanced");
-        if (ImGui::Checkbox("Advanced debug overlay", &g_debugOverlay)) {
-            PerfStats::SetOverlayEnabled(g_debugOverlay);
-            RuntimeConfigFile::SetDebugOverlay(g_debugOverlay);
-        }
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + Scaled(380.0f));
-        ImGui::TextDisabled(
-            "Frame time graphs for game frames and for every presented frame (interpolated included), "
-            "interpolation health and renderer stats. Forces Show FPS on.");
-        ImGui::PopTextWrapPos();
-    }
-    ImGui::Separator();
-    ImGui::Text("Graphics API: %s", GraphicsApiDisplayName());
+        aurora_set_skip_unready_pipelines(on);
+        RuntimeConfigFile::SetSkipUnreadyPipelines(on);
+    }));
+    // The right end, a step past the most, is no limit (0).
+    static constexpr int kLeast = 2000, kMost = 60000, kNoLimit = kMost + 1000;
+    Bind("video.far_cpu_distance", {.get = [] {
+                                        const uint32_t set = FarCpu::DrawDistance();
+                                        return set == 0 ? kNoLimit : static_cast<int>(std::min<uint32_t>(set, kMost));
+                                    },
+                                    .set = [](int to) { FarCpu::SetDrawDistance(to > kMost ? 0 : static_cast<uint32_t>(std::max(to, kLeast))); },
+                                    .normal = kNoLimit, .low = kLeast, .high = kNoLimit});
+    // One of the player's own, from the configuration file, shows as the listed one below it.
+    Bind("video.frame_interpolation_fps", {.get = [] {
+                                               size_t at = 0;
+                                               for (size_t i = 0; i < kFrameRates.size(); ++i) if (kFrameRates[i] <= g_frameRate) at = i;
+                                               return static_cast<int>(at);
+                                           },
+                                           .set = [](int to) { SetFrameRate(kFrameRates[static_cast<size_t>(to)]); },
+                                           .high = static_cast<int>(kFrameRates.size()) - 1,
+                                           .changed = [] { return g_frameRate != 0; },
+                                           .note = [] {
+                                               AuroraPictureTiming timing{};
+                                               aurora_get_picture_timing(&timing);
+                                               return std::string(g_frameRate != 0 && timing.stride != 1
+                                                                      ? "This computer can't keep up, so there are fewer pictures for now. A lower resolution helps." : "");
+                                           }});
+    static constexpr std::array<uint32_t, 3> kAhead{0, 50, 100};
+    Bind("video.frame_interpolation_ahead", {.get = [] { return g_picturesAhead >= kAhead[2] ? 2 : g_picturesAhead >= kAhead[1] ? 1 : 0; },
+                                             .set = [](int to) {
+                                                 g_picturesAhead = kAhead[static_cast<size_t>(to)];
+                                                 aurora_set_frame_interpolation_ahead(static_cast<float>(g_picturesAhead) / 100.0f);
+                                                 RuntimeConfigFile::SetFrameInterpolationAhead(g_picturesAhead);
+                                             },
+                                             .high = 2});
+    Bind("video.late_tick_start", SwitchValue(g_lateTickStart, false, [](bool on) {
+        VI_HLE_SetLateTickStart(on);
+        RuntimeConfigFile::SetLateTickStart(on);
+    }));
+    MenuValue overlay = SwitchValue(g_debugOverlay, false, [](bool on) {
+        PerfStats::SetOverlayEnabled(on);
+        RuntimeConfigFile::SetDebugOverlay(on);
+    });
+    overlay.shown = [] { return g_debugOptions; };
+    Bind("video.debug_overlay", overlay);
+#if defined(__APPLE__)
+    MenuValue metalFx = SwitchValue(g_metalFxSpatialUpscaling, false, [](bool on) {
+        aurora_set_metalfx_spatial(on);
+        RuntimeConfigFile::SetMetalFxSpatialUpscaling(on);
+    });
+    metalFx.live = [] { return aurora_is_metalfx_spatial_supported(); };
+    metalFx.note = MetalFxNote;
+    Bind("video.metalfx_spatial_upscaling", metalFx);
+#else
+    Bind("video.metalfx_spatial_upscaling", {.get = [] { return 0; }, .shown = [] { return false; }});
+#endif
+    Bind("video.graphics_api", {.draw = [](float) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(GraphicsApiDisplayName());
+    }});
+}
+
+void BindControls() {
+    using SettingsMenu::Bind;
+    Bind("controls.players", {.draw = [](float) { DrawControllerSettings(); }});
+    Bind("controls.unknown", {.shown = controller_mapping_wizard::NeedsSetup, .draw = [](float) { controller_mapping_wizard::DrawSetupList(); }});
+    Bind("controller.rumble", SwitchValue(g_rumbleEnabled, true, SetRumble));
+    Bind("controls.wii_remotes", {.draw = [](float) { DrawWiiRemoteSetup(); }, .waiting = [] { return g_wiiRemotesEnabled != g_wiiRemotesAtLaunch; }});
+    Bind("controls.expressions", {.shown = [] {
+                                      const uint32_t port = static_cast<uint32_t>(g_controllerPort);
+                                      return port < PAD_MAX_CONTROLLERS && !KeyboardActive(port) && PADGetIndexForPort(port) >= 0;
+                                  },
+                                  .draw = [](float) { DrawExpressionSettings(); }});
 }
 
 namespace debug_overlay {
@@ -1716,7 +1897,7 @@ void DrawRendererSection(double refreshRate, bool vsync) {
 
 } // namespace debug_overlay
 
-void DrawFpsOverlay(float menuHeight) {
+void DrawFpsOverlay() {
     AuroraPresentTiming presentTiming{};
     aurora_get_present_timing(&presentTiming);
     const uint32_t targetFps = aurora_get_interpolated_picture_rate();
@@ -1734,8 +1915,7 @@ void DrawFpsOverlay(float menuHeight) {
 
     const ImGuiIO& io = ImGui::GetIO();
     constexpr float kMargin = 10.0f;
-    const float top = menuHeight + kMargin;
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - kMargin, top), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - kMargin, kMargin), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
     ImGui::SetNextWindowBgAlpha(0.55f);
     constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_AlwaysAutoResize |
                                          ImGuiWindowFlags_NoDecoration |
@@ -1783,15 +1963,34 @@ void DrawFpsOverlay(float menuHeight) {
     ImGui::End();
 }
 
-void DrawShaderCompilationStatus(float menuHeight) {
+// At the top while a race is recorded: how long the video is, or why it ended early. Not part of the video.
+void DrawRecordingOverlay() {
+    const RaceRecorder::Status status = RaceRecorder::CurrentStatus();
+    if (g_topBarVisible || (!status.recording && status.notice.empty())) {
+        return;
+    }
+    ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x * 0.5f, 10.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.8f);
+    if (ImGui::Begin("Recording overlay", nullptr,
+                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings)) {
+        if (!status.notice.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f), "%s", status.notice.c_str());
+        } else {
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.35f, 1.0f), "REC %u:%02u", status.seconds / 60, status.seconds % 60);
+        }
+    }
+    ImGui::End();
+}
+
+void DrawShaderCompilationStatus() {
     const uint32_t queuedPipelines = aurora_get_queued_pipeline_count();
     if (queuedPipelines == 0) {
         return;
     }
 
     constexpr float kMargin = 10.0f;
-    const float top = menuHeight + kMargin;
-    ImGui::SetNextWindowPos(ImVec2(kMargin, top), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(kMargin, kMargin), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.55f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(7.0f, 4.0f));
     constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_AlwaysAutoResize |
@@ -2000,127 +2199,77 @@ void UpdateBootShaderState() {
 
 void DrawExitPrompt() {
     constexpr const char* kTitle = "Exit";
+    if (!g_exitPromptOpen && !ImGui::IsPopupOpen(kTitle)) return;
+    const SettingsMenu::Look look;
+    const ImVec2 wide(ImGui::GetFontSize() * 8.0f, 0.0f);
     if (g_exitPromptOpen && !ImGui::IsPopupOpen(kTitle)) ImGui::OpenPopup(kTitle);
     CenterPrompt();
     if (!ImGui::BeginPopupModal(kTitle, &g_exitPromptOpen, ImGuiWindowFlags_AlwaysAutoResize)) return;
     ImGui::TextUnformatted("Quit the game?");
-    if (ImGui::Button("Exit", ImVec2(Scaled(120.0f), 0.0f))) ExitForAuroraWindowClose();
+    if (ImGui::Button("Exit", wide)) ExitForAuroraWindowClose();
     ImGui::SameLine();
-    if (ImGui::Button("Cancel", ImVec2(Scaled(120.0f), 0.0f))) g_exitPromptOpen = false;
+    if (ImGui::Button("Cancel", wide)) g_exitPromptOpen = false;
     if (!g_exitPromptOpen) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
 }
 
 void DrawRestartPrompt() {
     constexpr const char* kTitle = "Restart required";
+    if (!g_restartPromptOpen && !ImGui::IsPopupOpen(kTitle)) return;
+    const SettingsMenu::Look look;
+    const ImVec2 wide(ImGui::GetFontSize() * 9.0f, 0.0f);
     if (g_restartPromptOpen && !ImGui::IsPopupOpen(kTitle)) ImGui::OpenPopup(kTitle);
     CenterPrompt();
     if (!ImGui::BeginPopupModal(kTitle, &g_restartPromptOpen, ImGuiWindowFlags_AlwaysAutoResize)) return;
     ImGui::TextUnformatted(g_wiiRemotesEnabled ? "Wii Remotes will be used after you restart the game."
                                                : "Wii Remotes will stop being used after you restart the game.");
-    if (ImGui::Button("Exit now", ImVec2(Scaled(140.0f), 0.0f))) ExitForAuroraWindowClose();
+    if (ImGui::Button("Exit now", wide)) ExitForAuroraWindowClose();
     ImGui::SameLine();
-    if (ImGui::Button("Restart later", ImVec2(Scaled(140.0f), 0.0f))) g_restartPromptOpen = false;
+    if (ImGui::Button("Restart later", wide)) g_restartPromptOpen = false;
     if (!g_restartPromptOpen) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
 }
 
-float DrawTopBar() {
-    if (!g_topBarVisible) {
-        return 0.0f;
-    }
+// Which version this is, for bug reports; also the second line of the log.
+std::pair<std::string, std::string> VersionAndBuild() {
+    const std::string_view version = kMkw100Version;
+    const size_t plus = std::min(version.find('+'), version.size());
+    return {std::string(version.substr(0, plus)), std::string(version.substr(std::min(plus + 1, version.size())))};
+}
 
+void DrawSettingsMenu() {
+    // MKW100_TEST_SHOW=<group, such as chaos> or odds: the menu open there, for a picture of it (=panel: race_studio.cpp).
+    static const std::string_view show = [] { const char* v = std::getenv("MKW100_TEST_SHOW"); return std::string_view(v != nullptr ? v : ""); }();
+    static constexpr std::array<std::pair<std::string_view, SettingsMenu::Group>, 10> kShow{{
+        {"race", SettingsMenu::Group::Race}, {"localvs", SettingsMenu::Group::Race}, {"racers", SettingsMenu::Group::Racers}, {"items", SettingsMenu::Group::Items},
+        {"odds", SettingsMenu::Group::Items}, {"chaos", SettingsMenu::Group::Chaos}, {"screen", SettingsMenu::Group::Screen},
+        {"controls", SettingsMenu::Group::Controls}, {"recording", SettingsMenu::Group::Recording}, {"online", SettingsMenu::Group::Online}}};
+    static const auto shown = std::find_if(kShow.begin(), kShow.end(), [](const auto& entry) { return entry.first == show; });
+    if (shown != kShow.end()) g_topBarVisible = true;
+    if (!g_topBarVisible) return;
+
+    static bool bound = false;
+    if (!bound) {
+        bound = true;
+        LocalVs::BindSettings();
+        Chaos::BindSettings();
+        RaceStudio::BindSettings();
+        NetplayPanel::BindSettings();
+        BindSound();
+        BindRecording();
+        BindSaveStates();
+        BindPicture();
+        BindControls();
+        if (shown != kShow.end()) SettingsMenu::Show(shown->second, show == "odds" ? "local_vs.item_odds" : nullptr);
+    }
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::GetBackgroundDrawList()->AddRectFilled(viewport->Pos,
         ImVec2(viewport->Pos.x + viewport->Size.x, viewport->Pos.y + viewport->Size.y),
-        IM_COL32(0, 0, 0, 70));
-    const float hintMargin = Scaled(10.0f);
-    ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f,
-                                 viewport->Pos.y + ImGui::GetFrameHeight() + hintMargin),
-                            ImGuiCond_Always, ImVec2(0.5f, 0.0f));
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    if (ImGui::Begin("Settings input hint", nullptr,
-                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                     ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_NoFocusOnAppearing)) {
-        for (const char* line : {"Settings open - game controls disabled.",
-                                 "Press F10 to return to the game."}) {
-            ImGui::SetCursorPosX((ImGui::GetWindowWidth() - ImGui::CalcTextSize(line).x) * 0.5f);
-            ImGui::TextUnformatted(line);
-        }
-    }
-    ImGui::End();
-    if (!ImGui::BeginMainMenuBar()) return 0.0f;
-    const float barScale = MenuBarScale(viewport->Size.x);
-    ImGui::SetWindowFontScale(barScale);
-    const auto beginMenu = [barScale](const char* label) {
-        if (!ImGui::BeginMenu(label)) return false;
-        // Popups inherit the compact bar font but use full-sized controls.
-        ImGui::SetWindowFontScale(1.0f / barScale);
-        return true;
-    };
-
-    ImGui::TextUnformatted("WiiCompiled");
-    ImGui::Separator();
-    const auto resolutionIt = std::find_if(kResolutions.begin(), kResolutions.end(), [](const ResolutionItem& item) {
-        return std::fabs(item.scale - g_resolutionScale) < 0.001f;
-    });
-    const char* resolutionLabel = resolutionIt != kResolutions.end() ? resolutionIt->label : "Custom";
-    const std::string resolutionMenuLabel = std::string("Resolution: ") + resolutionLabel;
-    if (beginMenu(resolutionMenuLabel.c_str())) {
-        for (const auto& resolution : kResolutions) {
-            const bool selected = std::fabs(resolution.scale - g_resolutionScale) < 0.001f;
-            if (ImGui::MenuItem(resolution.label, nullptr, selected)) {
-                SetResolutionScale(resolution.scale);
-            }
-        }
-        ImGui::EndMenu();
-    }
-
-    if (beginMenu("Graphics")) {
-        DrawGraphicsSettings();
-        ImGui::EndMenu();
-    }
-
-    ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(FLT_MAX, viewport->Size.y * 0.75f));
-    if (beginMenu("Controller settings")) {
-        DrawControllerSettings();
-        // Nest capture under this menu so opening/closing the modal preserves
-        // the settings popup and its current port and scroll position.
-        DrawRebindPrompt();
-        ImGui::EndMenu();
-    }
-
-    const std::string audioLabel = g_audioMuted
-        ? "Audio: Muted"
-        : "Audio: " + std::to_string(g_audioVolumePercent) + "%";
-    // Keep the popup ID stable while the Master slider changes the visible
-    // label. Without the ### suffix, ImGui treats every new percentage as a
-    // different menu and closes the popup on the first drag update.
-    const std::string audioMenuLabel = audioLabel + "###AudioSettingsMenu";
-    if (beginMenu(audioMenuLabel.c_str())) {
-        DrawAudioSettings();
-        DrawRebindPrompt();
-        ImGui::EndMenu();
-    }
-
-    const ImGuiStyle& style = ImGui::GetStyle();
-    const std::string hideLabel = OverlayHotkeyButtons().empty()
-                                      ? std::string("Hide (F10)")
-                                      : "Hide (F10 / " + OverlayHotkeyLabel() + ")";
-    const float hideWidth = ImGui::CalcTextSize(hideLabel.c_str()).x + style.FramePadding.x * 2.0f;
-    const float exitWidth = ImGui::CalcTextSize("X").x + style.FramePadding.x * 2.0f;
-    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),
-                                  ImGui::GetWindowWidth() - hideWidth - exitWidth - style.ItemSpacing.x - Scaled(8.0f)));
-    if (ImGui::MenuItem(hideLabel.c_str())) {
-        SetTopBarVisible(false);
-    }
-    if (ImGui::MenuItem("X")) {
-        g_exitPromptOpen = true;
-    }
-    const float height = ImGui::GetWindowHeight();
-    ImGui::EndMainMenuBar();
-    return height;
+        IM_COL32(0, 0, 0, 110));
+    static const std::pair<std::string, std::string> version = VersionAndBuild();
+    const SettingsMenu::Wishes wishes = SettingsMenu::Draw(version.first, version.second);
+    if (wishes.quit) g_exitPromptOpen = true;
+    if (wishes.hide) SetTopBarVisible(false);
 }
 
 // Steam's desktop layout maps B to Escape on Valve controllers.
@@ -2218,13 +2367,16 @@ void PersistDisplayModeIfChanged() {
 
 void ApplyInputBlockState() {
     const bool blocked = controller_mapping_wizard::IsActive() || g_rebind.active ||
-                         g_exitPromptOpen || g_restartPromptOpen || g_topBarVisible || StartupScreenVisible();
+                         g_exitPromptOpen || g_restartPromptOpen || g_topBarVisible || StartupScreenVisible() ||
+                         NetplayPanel::Visible();
     PADBlockInput(blocked);
     InputBindings::SetInputBlocked(blocked);
 }
 } // namespace
 
 void InitializeRuntimeSettings() noexcept {
+    SettingsMenu::LoadFonts();
+    LocalVs::Initialize();
     PAD_HLE_SetRumbleEnabled(g_rumbleEnabled);
     InputBindings::Reload();
     controller_mapping_wizard::LoadPersistedMappings();
@@ -2279,6 +2431,10 @@ void HandleEvents(const AuroraEvent* events) noexcept {
             continue;
         }
         controller_mapping_wizard::HandleSdlEvent(ev->sdl);
+        if (!g_rebind.active && !g_topBarVisible && (ev->sdl.type == SDL_EVENT_KEY_UP || (ev->sdl.type == SDL_EVENT_KEY_DOWN && !ev->sdl.key.repeat))) {
+            RaceStudio::HandleKey(uint32_t(ev->sdl.key.scancode), ev->sdl.type == SDL_EVENT_KEY_DOWN);
+            SaveState::HandleKey(uint32_t(ev->sdl.key.scancode), ev->sdl.type == SDL_EVENT_KEY_DOWN);
+        }
         if (g_rebind.active && (IsToggleKey(ev->sdl, SDL_SCANCODE_BACKSPACE) ||
                                 IsToggleKey(ev->sdl, SDL_SCANCODE_DELETE))) {
             CompleteRebind(g_rebind.kind == RebindKind::Controller ? PAD_NATIVE_BUTTON_DISABLED
@@ -2300,7 +2456,7 @@ void HandleEvents(const AuroraEvent* events) noexcept {
             } else if (g_exitPromptOpen) {
                 g_exitPromptOpen = false;
             } else if (g_topBarVisible) {
-                SetTopBarVisible(false);
+                if (!SettingsMenu::Back()) SetTopBarVisible(false);
             } else if (!ValveControllerConnected()) {
                 g_exitPromptOpen = true;
             }
@@ -2340,29 +2496,24 @@ void Draw() noexcept {
     PersistDisplayModeIfChanged();
     UpdateCursorAutoHide();
     UpdateBootShaderState();
-    float menuHeight = 0.0f;
-    if (g_topBarVisible || g_exitPromptOpen || g_restartPromptOpen || controller_mapping_wizard::IsActive() ||
-        ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
-        ImGuiIO& io = ImGui::GetIO();
-        const float scale = SettingsScale(io.DisplaySize.x, io.DisplaySize.y, aurora_get_window_size().scale,
-                                          io.DisplayFramebufferScale.x);
-        const ImGuiStyle originalStyle = ImGui::GetStyle();
-        const float originalScale = io.FontGlobalScale;
-        ImGui::GetStyle().ScaleAllSizes(scale);
-        io.FontGlobalScale *= scale;
-        ImGui::PushFont(ImGui::GetFont());
-        menuHeight = DrawTopBar();
-        DrawExitPrompt();
-        DrawRestartPrompt();
-        controller_mapping_wizard::Draw();
-        io.FontGlobalScale = originalScale;
-        ImGui::PopFont();
-        ImGui::GetStyle() = originalStyle;
-    }
     if (!StartupScreenVisible()) {
-        DrawShaderCompilationStatus(menuHeight);
+        DrawShaderCompilationStatus();
     }
-    DrawFpsOverlay(menuHeight);
+    DrawFpsOverlay();
+    DrawRecordingOverlay();
+    LocalVs::DrawHud();
+    Knockout::DrawHud();
+    RaceDisplay::DrawHud();
+    SaveState::DrawHud();
+    RaceStudio::DrawPanel();
+    NetplayPanel::Draw();
+    DrawSettingsMenu();
+    DrawRebindPrompt();
+    DrawExitPrompt();
+    DrawRestartPrompt();
+    controller_mapping_wizard::Draw();
+    // Keys and buttons work the menu, but not while the next one pressed is to be bound to something.
+    SettingsMenu::Navigate((g_topBarVisible || g_exitPromptOpen || g_restartPromptOpen) && !g_rebind.active && !controller_mapping_wizard::IsActive());
     ApplyInputBlockState();
     DrawStartupScreen();
 }

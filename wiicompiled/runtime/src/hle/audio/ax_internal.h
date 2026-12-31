@@ -55,6 +55,7 @@ extern uint32_t g_axTaskPtr;
 // page table and flip protections from the guest thread behind its back, but the MEM1/MEM2 host
 // alias is never reprotected.
 extern std::atomic<uint8_t*> g_mixMem1;
+extern std::atomic<uint8_t*> g_mixExtra;  // mkw100: the extra RAM (memory.h), where cx_voices.cpp keeps its clips
 extern std::atomic<uint8_t*> g_mixMem2;
 
 // True only on the mix worker thread. Guest-thread callers keep the exact
@@ -115,6 +116,13 @@ inline uint8_t* MixResolveRange(uint32_t addr, size_t bytes) {
             return nullptr;
         }
         uint8_t* base = g_mixMem2.load(std::memory_order_relaxed);
+        return base != nullptr ? base + offset : nullptr;
+    }
+    constexpr uint32_t kExtraSize = static_cast<uint32_t>(Memory::kExtraRamSize);
+    const bool physical = addr - Memory::kExtraRamPhysicalBase < kExtraSize;
+    if (physical || addr - Memory::kExtraRamCachedBase < kExtraSize) {
+        offset = addr - (physical ? Memory::kExtraRamPhysicalBase : Memory::kExtraRamCachedBase);
+        uint8_t* base = bytes <= kExtraSize - offset ? g_mixExtra.load(std::memory_order_relaxed) : nullptr;
         return base != nullptr ? base + offset : nullptr;
     }
     return nullptr;

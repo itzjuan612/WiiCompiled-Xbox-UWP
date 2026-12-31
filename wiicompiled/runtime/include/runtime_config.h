@@ -38,6 +38,66 @@
 #endif
 
 struct RuntimeUserConfig {
+    std::optional<uint32_t> localVsPlayers;
+    std::optional<std::string> localVsGraphicsMemory;    // "auto", "save" or "full" (LocalVs::PlanStart)
+    std::optional<bool> localVsUnlocks;
+    std::optional<bool> localVsDiversity;
+    std::optional<uint32_t> localVsHalfPicturesFrom;     // racers from which every second picture is drawn, 0 never (render_30fps until 1.1.0: no longer read)
+    std::optional<bool> localVsAdaptiveFps;
+    std::optional<bool> localVsPlainMap;                // the game's own way of drawing the minimap in the biggest races (default false)
+    std::optional<bool> localVsSimplePlace;              // plain digits for your place past 12 racers (default false)
+    std::optional<bool> localVsBigRaceNames;             // names above the racers also in the biggest races (default false)
+    std::optional<bool> localVsSeveralCores;
+    std::optional<bool> localVsInstantBoxes;
+    std::optional<std::string> localVsRivals;            // who the computer racers are (hle/rivals.h)
+    std::optional<std::string> localVsCpuSkins;          // base game: "off", "retro_rewind", "character_expansion"
+    std::optional<std::string> localVsCpuMiis;           // base game: "none", "some", "all" (mii_racers.cpp)
+    std::optional<std::string> skinsRetroRewind;         // [paths] a Retro Rewind Character (or RetroRewind6) folder
+    std::optional<std::string> skinsCharacterExpansion;  // [paths] the same from Character Expansion
+    std::optional<bool> localVsMyStuff;                  // replacement files from the My Stuff folder (default true)
+    std::optional<std::string> myStuffFolder;            // [paths] my_stuff: the My Stuff folder (default <exe>/MyStuff)
+    std::optional<uint32_t> localVsLaps;                 // 0: the game's 3, else 1..9
+    std::optional<uint32_t> localVsStartPosition;        // your grid position in race 1: 0 last, 65535 random
+    std::map<std::string, int> chaos;                   // [chaos]: the chaos options by name (hle/chaos.h)
+    std::optional<bool> localVsCarefulCpus;              // computer racers drive more carefully, offline (default false; cpu_way.cpp)
+    std::optional<std::string> localVsCrowd;             // from 1,000 racers on: karts in a crowd "push", "through", "solid" (LocalVs::CrowdRule)
+    std::optional<std::string> localVsItemWaits;         // seconds without lightning, blue shells, Bloopers, POW Blocks (hle/item_waits.h)
+    std::optional<std::string> localVsItemsOut;          // how many items may be out at once: "original", "some", "field" (LocalVs::ItemsOut)
+    std::optional<bool> localVsCrowdThrough;             // before 28.12.2026: false was "solid"
+    std::optional<bool> localVsResultsScroll;            // past 12 racers: the results roll up to the winner by themselves (default false)
+    std::optional<bool> localVsRacerTotal;               // past 255 racers: the count under your place (default false)
+    std::optional<std::string> localVsViewLabel;         // "with", "instead", "off": whose view it is while the camera films another racer (hle/race_display.h)
+    std::optional<bool> localVsPlaceSound;               // the sound when your place changes (default true)
+    std::optional<uint32_t> localVsCpuDifficulty;        // 0: the rules page, 1..5 Easy..Impossible
+    std::optional<uint32_t> localVsVeryHardBoost;        // CPU speed added above Hard (40)
+    std::optional<uint32_t> localVsImpossibleBoost;      // (80)
+    std::optional<uint32_t> localVsLapKoPerLap;          // 0: Retro Rewind's setting, else 1..25
+    std::optional<bool> localVsImpossibleCpus;
+    std::optional<std::string> localVsScoring;           // "steps" (default), "classic_spread", "classic_top12", "linear"
+    std::optional<bool> localVsMinimap;                  // show the minimap (default true)
+    std::optional<bool> localVsMegaCloud;                // base game, offline: a Thunder Cloud makes its holder giant (default false)
+    std::optional<std::string> localVsItemDistribution;  // "even", "generous", "tight", "classic_top11"
+    std::optional<std::string> localVsItemOddsYou, localVsItemOddsCpu;  // "bullet:3,star:0.5:1:4" (item_slots.cpp)
+    std::optional<std::string> localVsItemCycler;        // "off", "debug", "infinite"
+    std::optional<uint32_t> localVsTeams;                // Team VS past 12: 2..8 teams
+    std::optional<uint32_t> localVsTeamSize;             // 0: by team count, else racers per team
+    std::optional<std::string> localVsTeamScoring;       // "average" or "total"
+    std::optional<bool> localVsTeamHits;                 // items hit teammates (default true)
+    std::optional<bool> localVsSpeedometer;              // HUD speedometer (default true)
+    std::optional<std::string> localVsWarnings;          // "all", "nearest" (default), "blue" (shell_warning.cpp)
+    std::optional<std::string> localVsTeamColour;        // "random" or a colour name ("red".."cyan")
+    std::optional<std::string> localVsTeamColourP2, localVsTeamColourP3, localVsTeamColourP4;  // split screen
+    std::optional<bool> localVsTeamCustom;               // team_sizes instead of count/size
+    std::optional<std::string> localVsTeamSizes;         // per colour, "10,0,40,..." (0 = unused)
+    std::optional<uint32_t> localVsBattleRed;            // battle past 12: red team size, 0 = even
+    std::optional<std::string> localVsBattleTeam;        // battle past 12: "random", "red", "blue"
+    // [netplay]: the in-game online panel's last choices (netplay_panel.cpp)
+    std::optional<std::string> netplayName, netplayJoin;
+    std::optional<uint32_t> netplayCharacter, netplayVehicle, netplayPort, netplayCourse, netplayRacers, netplayDelay;
+    std::optional<uint32_t> netplaySlowPercent, netplaySlowSeconds;  // the host's slow-player drop (0%: off)
+    std::optional<bool> netplayThisPcOnly;
+    std::optional<bool> netplayWatching;  // the host's room shows its races to newcomers
+    std::optional<uint32_t> netplayGpRaces;  // races per friend room GP, as host (1..32; default 4)
     // Some settings are read during static initialization, before dialogs are available.
     std::string loadError;
     std::optional<bool> widescreen;
@@ -64,6 +124,16 @@ struct RuntimeUserConfig {
     std::optional<bool> textureReplacements;
     std::optional<bool> textureDumps;
     std::optional<bool> showFps;
+    std::optional<bool> recordRaces;
+    std::optional<bool> recordHighQuality;
+    std::optional<uint32_t> saveStateMinutes;           // [save_states] autosave_minutes
+    std::optional<std::string> saveStateFolder;         // [save_states] folder
+    std::optional<bool> lowDetailCpus;
+    std::optional<uint32_t> farCpuDistance;
+    std::optional<uint32_t> farShadowsDistance;          // hle/far_cpu.cpp: course units, 0 the game's own; from farLooksFrom racers on
+    std::optional<uint32_t> farLooksFrom;
+    std::optional<bool> nearSoundsOnly;                  // [audio] near_sounds_only
+    std::optional<bool> lowDetailCourse;
     std::optional<bool> debugOverlay;
     // Unlocks the Advanced debug options in the settings overlay; hand-edited only.
     std::optional<bool> debugOptions;
@@ -107,6 +177,9 @@ struct RuntimeUserConfig {
     // comma-separated SDL-style physical button names ("south", or
     // "dpad_up,left_shoulder") as values; pressing either bound button counts.
     std::array<std::optional<std::string>, 12> controllerButtons;
+    // [controller.gamecube1..4] and [controller.wii1..4]: one F10 row's own bindings, in the same form. The
+    // GameCube rows fall back to the shared keys above; the Wii Remote rows hold Classic Controller keys.
+    std::array<std::map<std::string, std::string>, 8> controllerRowButtons;
     // Per-port overrides of controllerButtons ("a_1" .. "right_4", the suffix is port + 1).
     // A port falls back to the shared controllerButtons entry while its override is unset, so
     // configs written before per-port bindings keep applying to every port unchanged.
@@ -452,6 +525,11 @@ inline void AppendOverlayRoots(RuntimeUserConfig& config, const std::string& roo
     }
 }
 
+// F10's controller row as its [controller.<table>]: gamecube1..gamecube4, then wii1..wii4.
+inline std::string ControllerRowTable(size_t row) {
+    return row < 4 ? "gamecube" + std::to_string(row + 1) : "wii" + std::to_string(row - 3);
+}
+
 // Reads every supported setting out of a parsed Config.toml document.
 inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     RuntimeUserConfig config;
@@ -480,6 +558,21 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
                 config.controllerExpressions[key] = value.as_string();
                 continue;
             }
+            // mkw100: [controller.gamecube1..4] / [controller.wii1..4], one F10 row's own bindings.
+            // Checked before the per-port keys below, whose filter skips every other key.
+            if (value.is_table()) {
+                for (size_t row = 0; row < config.controllerRowButtons.size(); ++row) {
+                    if (key != ControllerRowTable(row)) {
+                        continue;
+                    }
+                    for (const auto& [button, binding] : value.as_table()) {
+                        if (binding.is_string()) {
+                            config.controllerRowButtons[row][button] = binding.as_string();
+                        }
+                    }
+                }
+                continue;
+            }
             // "<button>_<port + 1>" overrides of the shared [controller] bindings. No button
             // name contains an underscore, so the last underscore always splits off the port.
             const auto split = key.find_last_of('_');
@@ -497,6 +590,79 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
         }
     }
 
+    config.localVsPlayers = FindConfigUint(document, "local_vs", "players");
+    config.localVsGraphicsMemory = FindConfigValue<std::string>(document, "local_vs", "graphics_memory");
+    config.localVsUnlocks = FindConfigValue<bool>(document, "local_vs", "unlock_all");
+    config.localVsDiversity = FindConfigValue<bool>(document, "local_vs", "diverse_roster");
+    config.localVsHalfPicturesFrom = FindConfigUint(document, "local_vs", "half_pictures_from");
+    config.localVsAdaptiveFps = FindConfigValue<bool>(document, "local_vs", "adaptive_30fps");
+    config.localVsPlainMap = FindConfigValue<bool>(document, "local_vs", "plain_map");
+    config.localVsSimplePlace = FindConfigValue<bool>(document, "local_vs", "simple_place");
+    config.localVsBigRaceNames = FindConfigValue<bool>(document, "local_vs", "big_race_names");
+    config.localVsSeveralCores = FindConfigValue<bool>(document, "local_vs", "several_cores");
+    config.localVsInstantBoxes = FindConfigValue<bool>(document, "local_vs", "instant_boxes");
+    config.localVsRivals = FindConfigValue<std::string>(document, "local_vs", "rivals");
+    config.localVsCpuSkins = FindConfigValue<std::string>(document, "local_vs", "cpu_skins");
+    config.localVsCpuMiis = FindConfigValue<std::string>(document, "local_vs", "cpu_miis");
+    config.skinsRetroRewind = FindConfigValue<std::string>(document, "paths", "skins_retro_rewind");
+    config.skinsCharacterExpansion = FindConfigValue<std::string>(document, "paths", "skins_character_expansion");
+    config.localVsMyStuff = FindConfigValue<bool>(document, "local_vs", "my_stuff");
+    config.myStuffFolder = FindConfigValue<std::string>(document, "paths", "my_stuff");
+    config.localVsLaps = FindConfigUint(document, "local_vs", "laps");
+    config.localVsStartPosition = FindConfigUint(document, "local_vs", "start_position");
+    config.localVsCarefulCpus = FindConfigValue<bool>(document, "local_vs", "careful_cpus");
+    config.localVsCrowd = FindConfigValue<std::string>(document, "local_vs", "crowd");
+    config.localVsItemWaits = FindConfigValue<std::string>(document, "local_vs", "item_waits");
+    config.localVsItemsOut = FindConfigValue<std::string>(document, "local_vs", "items_out");
+    config.localVsCrowdThrough = FindConfigValue<bool>(document, "local_vs", "crowd_through");
+    if (document.contains("chaos") && document.at("chaos").is_table()) {
+        for (const auto& [name, value] : document.at("chaos").as_table()) {
+            if (const auto number = FindConfigInt(document, "chaos", name)) config.chaos[name] = *number;
+        }
+    }
+    config.localVsResultsScroll = FindConfigValue<bool>(document, "local_vs", "results_scroll");
+    config.localVsRacerTotal = FindConfigValue<bool>(document, "local_vs", "racer_total");
+    config.localVsPlaceSound = FindConfigValue<bool>(document, "local_vs", "place_sound");
+    config.localVsViewLabel = FindConfigValue<std::string>(document, "local_vs", "view_label");
+    config.localVsCpuDifficulty = FindConfigUint(document, "local_vs", "cpu_difficulty");
+    config.localVsVeryHardBoost = FindConfigUint(document, "local_vs", "very_hard_boost");
+    config.localVsImpossibleBoost = FindConfigUint(document, "local_vs", "impossible_boost");
+    config.localVsLapKoPerLap = FindConfigUint(document, "local_vs", "lap_ko_per_lap");
+    config.localVsImpossibleCpus = FindConfigValue<bool>(document, "local_vs", "impossible_cpus");
+    config.localVsMinimap = FindConfigValue<bool>(document, "local_vs", "minimap");
+    config.localVsMegaCloud = FindConfigValue<bool>(document, "local_vs", "mega_cloud");
+    config.localVsScoring = FindConfigValue<std::string>(document, "local_vs", "scoring");
+    config.localVsItemDistribution = FindConfigValue<std::string>(document, "local_vs", "item_distribution");
+    config.localVsItemOddsYou = FindConfigValue<std::string>(document, "local_vs", "item_odds_you");
+    config.localVsItemOddsCpu = FindConfigValue<std::string>(document, "local_vs", "item_odds_cpu");
+    config.localVsItemCycler = FindConfigValue<std::string>(document, "local_vs", "item_cycler");
+    config.localVsTeams = FindConfigUint(document, "local_vs", "teams");
+    config.localVsTeamSize = FindConfigUint(document, "local_vs", "team_size");
+    config.localVsTeamScoring = FindConfigValue<std::string>(document, "local_vs", "team_scoring");
+    config.localVsTeamHits = FindConfigValue<bool>(document, "local_vs", "team_hits");
+    config.localVsSpeedometer = FindConfigValue<bool>(document, "local_vs", "speedometer");
+    config.localVsWarnings = FindConfigValue<std::string>(document, "local_vs", "warnings");
+    config.localVsTeamColour = FindConfigValue<std::string>(document, "local_vs", "team_colour");
+    config.localVsTeamColourP2 = FindConfigValue<std::string>(document, "local_vs", "team_colour_p2");
+    config.localVsTeamColourP3 = FindConfigValue<std::string>(document, "local_vs", "team_colour_p3");
+    config.localVsTeamColourP4 = FindConfigValue<std::string>(document, "local_vs", "team_colour_p4");
+    config.localVsTeamCustom = FindConfigValue<bool>(document, "local_vs", "team_custom");
+    config.localVsTeamSizes = FindConfigValue<std::string>(document, "local_vs", "team_sizes");
+    config.localVsBattleRed = FindConfigUint(document, "local_vs", "battle_red");
+    config.localVsBattleTeam = FindConfigValue<std::string>(document, "local_vs", "battle_team");
+    config.netplayName = FindConfigValue<std::string>(document, "netplay", "name");
+    config.netplayJoin = FindConfigValue<std::string>(document, "netplay", "join");
+    config.netplayCharacter = FindConfigUint(document, "netplay", "character");
+    config.netplayVehicle = FindConfigUint(document, "netplay", "vehicle");
+    config.netplayPort = FindConfigUint(document, "netplay", "port");
+    config.netplayCourse = FindConfigUint(document, "netplay", "course");
+    config.netplayRacers = FindConfigUint(document, "netplay", "racers");
+    config.netplayDelay = FindConfigUint(document, "netplay", "delay");
+    config.netplaySlowPercent = FindConfigUint(document, "netplay", "slow_kick_percent");
+    config.netplaySlowSeconds = FindConfigUint(document, "netplay", "slow_kick_seconds");
+    config.netplayThisPcOnly = FindConfigValue<bool>(document, "netplay", "this_pc_only");
+    config.netplayWatching = FindConfigValue<bool>(document, "netplay", "watching");
+    config.netplayGpRaces = FindConfigUint(document, "netplay", "gp_races");
     config.widescreen = FindConfigValue<bool>(document, "video", "widescreen");
     config.forceAspect = FindConfigValue<bool>(document, "video", "force_aspect");
     if (!config.forceAspect) {
@@ -550,6 +716,16 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.prewarmMinFreeMb = FindConfigUint(document, "video", "prewarm_min_free_mb");
     config.overlayHotkey = FindConfigValue<std::string>(document, "video", "overlay_hotkey");
     config.showFps = FindConfigValue<bool>(document, "video", "show_fps");
+    config.recordRaces = FindConfigValue<bool>(document, "video", "record_races");
+    config.recordHighQuality = FindConfigValue<bool>(document, "video", "record_high_quality");
+    config.saveStateMinutes = FindConfigUint(document, "save_states", "autosave_minutes");
+    config.saveStateFolder = FindConfigValue<std::string>(document, "save_states", "folder");
+    config.lowDetailCpus = FindConfigValue<bool>(document, "video", "low_detail_cpus");
+    config.farCpuDistance = FindConfigUint(document, "video", "far_cpu_distance");
+    config.farShadowsDistance = FindConfigUint(document, "video", "far_shadows_distance");
+    config.farLooksFrom = FindConfigUint(document, "video", "far_looks_from");
+    config.nearSoundsOnly = FindConfigValue<bool>(document, "audio", "near_sounds_only");
+    config.lowDetailCourse = FindConfigValue<bool>(document, "video", "low_detail_course");
     config.debugOverlay = FindConfigValue<bool>(document, "video", "debug_overlay");
     config.debugOptions = FindConfigValue<bool>(document, "video", "debug_options");
     config.lateTickStart = FindConfigValue<bool>(document, "video", "late_tick_start");
@@ -674,8 +850,11 @@ inline RuntimeUserConfig ParseConfig(std::istream& input, std::string sourceName
     }
 }
 
+inline void CarryOverConfigFile();  // below, with the functions that write the file
+
 inline RuntimeUserConfig LoadConfigFile() {
     EnsureConfigFile();
+    CarryOverConfigFile();
     std::ifstream file(ResolveConfigPath(), std::ios::binary);
     return file ? ParseConfig(file, PathToUtf8(ResolveConfigPath())) : RuntimeUserConfig{};
 }
@@ -730,11 +909,35 @@ inline std::optional<std::string> UpdateSettingText(const std::string& text, std
     }
 }
 
-// Update one TOML value without discarding unrelated settings or user-specific paths. This is
-// used by the in-game F10 settings bar. An unparseable file is left untouched.
-template <class Operations = RuntimeHostFile::FileOperations>
-inline bool WriteSettingFile(const std::filesystem::path& path, std::string_view section,
-                             std::string_view key, std::string_view value) {
+// Removes the table at section (a dotted path), keeping the rest of the document's keys; a missing
+// table removes nothing. Returns nullopt when the document does not parse.
+inline std::optional<std::string> RemoveTableText(const std::string& text, std::string_view section) {
+    try {
+        auto root = toml::parse_str<toml::ordered_type_config>(text);
+        auto* table = &root;
+        std::istringstream path{std::string(section)};
+        std::string part;
+        std::getline(path, part, '.');
+        for (std::string next; std::getline(path, next, '.'); part = next) {
+            if (!table->is_table() || !table->as_table().contains(part)) {
+                return toml::format(root);
+            }
+            table = &table->as_table().at(part);
+        }
+        if (table->is_table()) {
+            table->as_table().erase(part);
+        }
+        return toml::format(root);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+// Rewrites the file with edit(text), keeping unrelated settings and user-specific paths. This is
+// used by the in-game F10 menu. An unparseable file is left untouched.
+// edit(text) returns the new file text, or nullopt to leave the file alone.
+template <class Operations = RuntimeHostFile::FileOperations, typename Edit>
+inline bool RewriteConfigFile(const std::filesystem::path& path, Edit&& edit) {
     std::lock_guard<std::mutex> lock(ConfigWriteMutex());
     std::error_code ec;
     const auto target = RuntimeHostFile::WriteTarget(path, ec);
@@ -751,7 +954,7 @@ inline bool WriteSettingFile(const std::filesystem::path& path, std::string_view
     } else if (errno != ENOENT) {
         return false;
     }
-    const auto updated = UpdateSettingText(existing, section, key, value);
+    const std::optional<std::string> updated = edit(existing);
     if (!updated) {
         std::cerr << "[runtime-config] Not updating invalid " << PathToUtf8(path) << std::endl;
         return false;
@@ -764,12 +967,92 @@ inline bool WriteSettingFile(const std::filesystem::path& path, std::string_view
     return true;
 }
 
+template <class Operations = RuntimeHostFile::FileOperations>
+inline bool WriteSettingFile(const std::filesystem::path& path, std::string_view section,
+                             std::string_view key, std::string_view value) {
+    return RewriteConfigFile<Operations>(
+        path, [&](const std::string& text) { return UpdateSettingText(text, section, key, value); });
+}
+
+template <typename Edit>
+inline bool RewriteConfig(Edit&& edit) {
+    return RewriteConfigFile(ResolveConfigPath(), std::forward<Edit>(edit));
+}
+
 inline bool WriteSetting(std::string_view section, std::string_view key, std::string_view value) {
     return WriteSettingFile(ResolveConfigPath(), section, key, value);
 }
 
 inline std::string FormatString(std::string_view value) {
     return toml::format(toml::value(std::string(value)));
+}
+
+// Settings stay as they are after an update, except where MKW100 changed a default: a saved value that is the old default goes away once,
+// so that the new default counts. Any other saved value was a choice and stays. [local_vs] defaults_seen is the newest number here that
+// this file has been through; whoever picks the old value again after that keeps it.
+// Changed a default? Add a row with the next number and the OLD default.
+struct ChangedDefault { int number; std::string_view section, key, was; };
+inline constexpr std::array<ChangedDefault, 7> kChangedDefaults = {{
+    {1, "local_vs", "scoring", "classic_spread"},  // now "steps"
+    {1, "local_vs", "crowd", "through"},           // now "solid"
+    {1, "local_vs", "item_distribution", "even"},  // now "generous"
+    {1, "local_vs", "several_cores", "false"},     // now true
+    {1, "chaos", "all_land", "0"},                 // now -1: on past 12 racers, offline
+    {2, "local_vs", "half_pictures_from", "512"},  // now 0: never
+    {2, "local_vs", "adaptive_30fps", "true"},     // now false
+}};
+
+// The file's text after that, or nullopt when there is nothing to change or it does not parse. `changed` gets the names.
+inline std::optional<std::string> CarryOverText(const std::string& text, std::vector<std::string>* changed = nullptr) {
+    try {
+        auto root = toml::parse_str<toml::ordered_type_config>(text);
+        const auto find = [&root](std::string_view section, std::string_view key) -> toml::ordered_value* {
+            auto& sections = root.as_table();
+            const std::string name(section), entry(key);
+            if (!sections.contains(name) || !sections.at(name).is_table()) return nullptr;
+            auto& table = sections.at(name).as_table();
+            return table.contains(entry) ? &table.at(entry) : nullptr;
+        };
+        const auto word = [](const toml::ordered_value& value) -> std::string {
+            if (value.is_string()) return value.as_string();
+            if (value.is_integer()) return std::to_string(value.as_integer());
+            if (value.is_boolean()) return value.as_boolean() ? "true" : "false";
+            return {};
+        };
+        const toml::ordered_value* mark = find("local_vs", "defaults_seen");
+        const int64_t seen = mark && mark->is_integer() ? mark->as_integer() : 0;
+        int newest = 0;
+        for (const ChangedDefault& entry : kChangedDefaults) {
+            newest = std::max(newest, entry.number);
+            if (entry.number <= seen) continue;
+            const toml::ordered_value* saved = find(entry.section, entry.key);
+            if (!saved || word(*saved) != entry.was) continue;
+            root.as_table().at(std::string(entry.section)).as_table().erase(std::string(entry.key));
+            if (changed) changed->push_back(std::string(entry.section) + "." + std::string(entry.key));
+        }
+        if (seen >= newest) return std::nullopt;
+        return UpdateSettingText(toml::format(root), "local_vs", "defaults_seen", std::to_string(newest));
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+inline void CarryOverConfigFile() {
+    const std::filesystem::path path = ResolveConfigPath();
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return;
+    const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    file.close();
+    if (!CarryOverText(text)) return;
+    std::vector<std::string> changed;
+    const bool written = RewriteConfigFile(path, [&changed](const std::string& now) {
+        changed.clear();
+        return CarryOverText(now, &changed);
+    });
+    if (!written) return;
+    for (const std::string& name : changed) {
+        std::cerr << "[runtime-config] " << name << " had an old default; it follows the new one now" << std::endl;
+    }
 }
 
 inline bool SetResolutionMultiplier(float value) {
@@ -855,6 +1138,41 @@ inline bool SetShowFps(bool value) {
     return WriteSetting("video", "show_fps", value ? "true" : "false");
 }
 
+inline bool SetRecordRaces(bool value) {
+    Mutable().recordRaces = value;
+    return WriteSetting("video", "record_races", value ? "true" : "false");
+}
+
+inline bool SetRecordHighQuality(bool value) {
+    Mutable().recordHighQuality = value;
+    return WriteSetting("video", "record_high_quality", value ? "true" : "false");
+}
+
+inline bool SetSaveStateMinutes(uint32_t value) {
+    Mutable().saveStateMinutes = value;
+    return WriteSetting("save_states", "autosave_minutes", std::to_string(value));
+}
+
+inline bool SetSaveStateFolder(std::string value) {
+    Mutable().saveStateFolder = value;
+    return WriteSetting("save_states", "folder", FormatString(value));
+}
+
+inline bool SetLowDetailCpus(bool value) {
+    Mutable().lowDetailCpus = value;
+    return WriteSetting("video", "low_detail_cpus", value ? "true" : "false");
+}
+
+inline bool SetLowDetailCourse(bool value) {
+    Mutable().lowDetailCourse = value;
+    return WriteSetting("video", "low_detail_course", value ? "true" : "false");
+}
+
+inline bool SetFarCpuDistance(uint32_t value) {
+    Mutable().farCpuDistance = value;
+    return WriteSetting("video", "far_cpu_distance", std::to_string(value));
+}
+
 inline bool SetDebugOverlay(bool value) {
     Mutable().debugOverlay = value;
     return WriteSetting("video", "debug_overlay", value ? "true" : "false");
@@ -872,12 +1190,31 @@ inline bool SetDisabledPostProcessingPaths(uint32_t value) {
     return WriteSetting("video", "disabled_post_processing_paths", formatted.str());
 }
 
-inline bool SetControllerButton(size_t index, std::string value) {
-    if (index >= kControllerButtonKeys.size()) {
+inline std::optional<std::string> ControllerRowButton(size_t row, std::string_view key) {
+    if (row >= Get().controllerRowButtons.size()) {
+        return std::nullopt;
+    }
+    const auto& own = Get().controllerRowButtons[row];
+    const auto it = own.find(std::string(key));
+    return it == own.end() ? std::nullopt : std::optional<std::string>(it->second);
+}
+
+inline bool SetControllerRowButton(size_t row, std::string_view key, std::string value) {
+    if (row >= Get().controllerRowButtons.size()) {
         return false;
     }
-    Mutable().controllerButtons[index] = value;
-    return WriteSetting("controller", kControllerButtonKeys[index], FormatString(value));
+    Mutable().controllerRowButtons[row][std::string(key)] = value;
+    return WriteSetting("controller." + ControllerRowTable(row), key, FormatString(value));
+}
+
+// Removes the row's table, so the row takes its controller's preset again.
+inline bool ClearControllerRow(size_t row) {
+    if (row >= Get().controllerRowButtons.size()) {
+        return false;
+    }
+    Mutable().controllerRowButtons[row].clear();
+    return RewriteConfig(
+        [&](const std::string& text) { return RemoveTableText(text, "controller." + ControllerRowTable(row)); });
 }
 
 // Per-port bindings are stored as "[controller] <key>_<port + 1>" (a_1 .. right_4). The shared
@@ -1098,7 +1435,9 @@ inline bool AudioMixWorkerEnabled(bool fallback = true) {
     return Get().audioMixWorker.value_or(fallback);
 }
 
-inline bool GxWorkerEnabled(bool fallback = true) {
+// Off by default: while the worker's ring is full the game thread waits without feeding audio,
+// which crackles in splitscreen races.
+inline bool GxWorkerEnabled(bool fallback = false) {
     return Get().gxWorker.value_or(fallback);
 }
 
@@ -1109,7 +1448,8 @@ inline bool AttenuateMusicWhenMediaPlays(bool fallback = false) {
 
 // Bluetooth Wii Remotes. Read once before SDL's joystick subsystem comes up, so a
 // change only takes effect on the next launch.
-inline bool WiiRemotesEnabled(bool fallback = false) {
+// On by default: off, SDL's own Wii driver takes a remote as an ordinary gamepad.
+inline bool WiiRemotesEnabled(bool fallback = true) {
     return Get().wiiRemotes.value_or(fallback);
 }
 
@@ -1128,7 +1468,8 @@ inline uint32_t SteamInputAppId(uint32_t fallback = 480) {
     return Get().steamInputAppId.value_or(fallback);
 }
 
-inline bool WiiAutoPairEnabled(bool fallback = true) {
+// Off by default: the search, repeated while no remote is connected, can stutter other Bluetooth devices.
+inline bool WiiAutoPairEnabled(bool fallback = false) {
     return Get().wiiAutoPair.value_or(fallback);
 }
 
@@ -1219,6 +1560,39 @@ inline uint32_t PrewarmMinFreeMb(uint32_t fallback = 0) {
 
 inline bool ShowFps(bool fallback = true) {
     return Get().showFps.value_or(fallback);
+}
+
+// mkw100: every race becomes a video file (race_recorder.cpp).
+inline bool RecordRaces(bool fallback = false) {
+    return Get().recordRaces.value_or(fallback);
+}
+
+// mkw100: those videos with about four times the data (race_video_file.cpp).
+inline bool RecordHighQuality(bool fallback = false) {
+    return Get().recordHighQuality.value_or(fallback);
+}
+
+// mkw100: a race is written to disk every so many minutes, 0: never. And where; empty: SaveStates in the user data folder (hle/save_state.cpp).
+inline uint32_t SaveStateMinutes(uint32_t fallback = 0) {
+    return Get().saveStateMinutes.value_or(fallback);
+}
+inline std::string SaveStateFolder() {
+    return Get().saveStateFolder.value_or(std::string());
+}
+
+// mkw100: CPU racers past 12 use the game's split-screen low-detail models (hle/kart_lod.cpp).
+// mkw100: [video] far_cpu_distance, far_cpu.cpp: 0 off, else the draw distance of CPU racers.
+inline uint32_t FarCpuDistance(uint32_t fallback = 0) {
+    return Get().farCpuDistance.value_or(fallback);
+}
+
+inline bool LowDetailCpus(bool fallback = true) {
+    return Get().lowDetailCpus.value_or(fallback);
+}
+
+// mkw100: past 12 racers the course loads its split-screen model (hle/kart_lod.cpp).
+inline bool LowDetailCourse(bool fallback = false) {
+    return Get().lowDetailCourse.value_or(fallback);
 }
 
 inline bool DebugOverlay(bool fallback = false) {

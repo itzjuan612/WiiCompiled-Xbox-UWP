@@ -73,6 +73,19 @@ public sealed class ListTranslationInputsTests
     }
 
     [Fact]
+    public void PalProjectListsRacerAndModTablesWithoutGameFiles()
+    {
+        var repository = ProjectPathsForTests.FindRepositoryRoot();
+        var project = Path.Combine(repository, "projects", "mkwii");
+        var run = CliRun.Invoke(repository, ["list-translation-inputs", "--project", Path.Combine(project, "recomp.yml")]);
+        Assert.True(run.ExitCode == 0, run.Error);
+        var lines = run.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (var name in new[] { "array-sites.txt", "player-slot-sites.txt", "profile-merges.txt", "mod-builds.txt" })
+            Assert.Contains(Path.Combine(project, "mkw100", name), lines);
+        Assert.Contains(Path.Combine(repository, "runtime", "include", "guest_abi", "rr_versions.inc"), lines);
+    }
+
+    [Fact]
     public void RegionalProjectListsItsPortMetadataWithoutGameFiles()
     {
         var repository = ProjectPathsForTests.FindRepositoryRoot();

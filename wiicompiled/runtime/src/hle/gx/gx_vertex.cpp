@@ -10,8 +10,11 @@
 #include "guest_interrupt_context.h"
 #include "runtime_log.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
+#include <utility>
 
 namespace {
 uint32_t CanonicalVtxAttr(uint32_t attr) {
@@ -46,12 +49,40 @@ struct VtxTablesForGet {
     const VtxAttrFmt (&vtxAttrFmt)[8][26];
 };
 
+// mkw100: test profiler statistics (GxVertexStats).
+uint64_t g_vtxQueries = 0, g_vtxSyncs = 0, g_vtxMismatches = 0;
+
+// MKW100_TEST_VTX_VERIFY: every query syncs and compares the copy with the worker's tables.
+void VerifyVtxShadow(GxVtxShadow::Tracker& shadow) {
+    static const bool verify = std::getenv("MKW100_TEST_VTX_VERIFY") != nullptr;
+    if (!verify || !shadow.Valid()) return;
+    GxWorker::Sync(PerfStats::WaitSite::GXGetVtx);
+    // guest code run by the wait can invalidate the copy
+    if (!shadow.Valid()) return;
+    bool same = std::equal(std::begin(g_hleGxState.vtxDesc), std::end(g_hleGxState.vtxDesc), shadow.VtxDesc());
+    for (int vf = 0; vf < 8; ++vf) {
+        same &= std::equal(std::begin(g_hleGxState.vtxAttrFmt[vf]), std::end(g_hleGxState.vtxAttrFmt[vf]),
+                           shadow.VtxAttrFmts()[vf], GxCpDecode::SameVtxAttrFmt);
+    }
+    if (same) return;
+    if (++g_vtxMismatches <= 8) {
+        std::printf("[gx] vertex state copy differs from the worker's (query %llu)\n",
+                    static_cast<unsigned long long>(g_vtxQueries));
+    }
+    shadow.Invalidate();
+}
+
 VtxTablesForGet CurrentVtxTables() {
     if (!GxWorker::ShouldDefer()) {
         return {g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt};
     }
     auto& shadow = GxVtxShadow::g_tracker;
+    ++g_vtxQueries;
+    // a loaded save state replaces the worker's tables (save_state.cpp)
+    if (std::exchange(GxWorker::g_vtxDescUnknown, false)) shadow.Invalidate();
+    VerifyVtxShadow(shadow);
     if (!shadow.Valid()) {
+        ++g_vtxSyncs;
         GxWorker::Sync(PerfStats::WaitSite::GXGetVtx);
         shadow.Resync(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt,
                       !g_hleGxState.inBegin && g_hleGxState.fifoByteCount == 0);
@@ -82,6 +113,12 @@ void SetVtxAttrFmtHle(uint32_t vf, uint32_t a, uint32_t c, uint32_t t, uint32_t 
     }
     GXSetVtxAttrFmt((GXVtxFmt)vf, (GXAttr)a, (GXCompCnt)c, (GXCompType)t, (u8)fr);
 }
+}
+
+void GxVertexStats(uint64_t out[3]) {
+    out[0] = g_vtxQueries;
+    out[1] = g_vtxSyncs;
+    out[2] = g_vtxMismatches;
 }
 
 bool ApiVtxArray(uint32_t attr, uint32_t& base, uint32_t& stride) {

@@ -9,6 +9,7 @@
 #include "host_file.h"
 #include "runtime_log.h"
 #include "u8_archive.h"
+#include "save_state.h"
 
 // ============================================================================
 // Configuration
@@ -49,6 +50,12 @@ void LogNandWarning(const char* func, const char* fmt, ...) {
 std::map<int32_t, FileHandle> g_fileHandles;
 static int32_t g_nextFd = 100; // Start at 100 to avoid confusion with stdio fds
 std::mutex g_fdMutex;
+
+// Save states: what is on the disk stays as it is, so none is made or put back halfway through a file.
+MKW_SAVE_STATE_PART("the console's files", []() -> const char* {
+    std::lock_guard<std::mutex> lock(g_fdMutex);
+    return g_fileHandles.empty() ? nullptr : "the game has a file of its storage open";
+}, nullptr, nullptr);
 
 int32_t AllocateFd(const std::filesystem::path& path, FILE* file, int32_t mode) {
     std::lock_guard<std::mutex> lock(g_fdMutex);

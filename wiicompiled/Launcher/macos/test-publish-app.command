@@ -11,7 +11,7 @@ trap 'rm -rf "$test_root"' EXIT
 
 build_dir="$test_root/build with spaces"
 output_dir="$test_root/output with spaces"
-mkdir -p "$build_dir/A/b" "$build_dir/A/c" "$build_dir/wii_bootstrap" "$output_dir"
+mkdir -p "$build_dir/A/b" "$build_dir/A/c" "$build_dir/wii_bootstrap" "$build_dir/rank_icons" "$build_dir/mkw100_assets" "$output_dir"
 cat > "$test_root/c.c" <<'EOF'
 int value_c(void) { return 7; }
 EOF

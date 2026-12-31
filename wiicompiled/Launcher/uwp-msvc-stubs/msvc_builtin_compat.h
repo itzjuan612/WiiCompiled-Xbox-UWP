@@ -45,6 +45,8 @@
 // which a pre-included macro of the same name would break.
 #ifdef __cplusplus
 
+#include <malloc.h>
+
 // --- 2) Leading/trailing zero + popcount ------------------------------------
 // MSVC's __lzcnt/__tzcnt are undefined on 0 input; the _BitScan* family is
 // well-defined (returns 0 when no bit is set). We fold the 0-case explicitly so
@@ -133,6 +135,23 @@ static inline unsigned mkw_msvc_popcount32u(unsigned x)
 #endif
 #ifndef __builtin_prefetch
 #define __builtin_prefetch(...) ((void)0)
+#endif
+// MKW100 save_state.cpp uses alloca to realign the host stack page; access_trace.cpp
+// (analysis-only, off by default) walks return addresses with frame_address(0).
+#ifndef __builtin_alloca
+#define __builtin_alloca(size) _alloca((size_t)(size))
+#endif
+#ifndef __builtin_frame_address
+#define __builtin_frame_address(level) ((void)(level), _AddressOfReturnAddress())
+#endif
+#ifndef __builtin_FUNCTION
+#define __builtin_FUNCTION() ""
+#endif
+#ifndef __builtin_FILE
+#define __builtin_FILE() __FILE__
+#endif
+#ifndef __builtin_LINE
+#define __builtin_LINE() __LINE__
 #endif
 #ifndef __builtin_isunordered
 #define __builtin_isunordered(a, b) (((a) != (a)) || ((b) != (b)))

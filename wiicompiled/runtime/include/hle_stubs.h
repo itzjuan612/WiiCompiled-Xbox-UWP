@@ -15,6 +15,20 @@ void VI_HLE_ForceRetrace(CpuContext* ctx);
 void VI_HLE_PollRetrace(CpuContext* ctx);
 void VI_HLE_ProcessRetracesDeferred(int maxToProcess);
 void VI_HLE_WaitForNextRetracePoll();
+void VI_HLE_PaceLargeRace();
+inline thread_local uint32_t g_pacedDisplayQueue = 0;
+// mkw100 lockstep (M1b): once enabled, VI retraces stop following the wall clock. Each frame the
+// guest presents earns one retrace, paid out only when the scheduler idles (the guest is waiting
+// for it), so every produced frame sees exactly one retrace however long the host took.
+void VI_HLE_EnableLockstep();
+bool VI_HLE_LockstepEnabled();
+// Turbo (a netplay watcher catching up with a race, netplay.cpp): retraces every 1 ms instead of the
+// display's period, so the game runs its frames as fast as it can produce them; off: the period again.
+void VI_HLE_SetTurbo(bool on);
+bool VI_HLE_TurboEnabled();
+// The scheduler idle loop's retrace poll. Same as VI_HLE_PollRetrace unless lockstep is enabled.
+void VI_HLE_IdlePollRetrace(CpuContext* ctx);
+void VI_HLE_RetraceWhenIdle();
 // Single owner of the Aurora frame presentation sequence (seal, optional pace
 // to the VI retrace boundary, pre-warm the next frame). paceToRetrace is true
 // for the GXCopyDisp producer path and false for retrace-context presents.
@@ -28,6 +42,8 @@ bool VI_HLE_IsAdvancingRetrace();
 void VI_HLE_SetXfbReady(uint32_t xfbAddr); // Called by GXCopyDisp to signal EFB→XFB copy
 void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros);
 void Audio_HLE_Poll(CpuContext* ctx);
+// How many 3 ms sound blocks the game has made so far.
+uint32_t Audio_HLE_BlocksDelivered();
 // Deferred twin of Audio_HLE_Poll for the long host waits that already service
 // retraces and alarms (the VI retrace pacing loop, the Aurora frame-worker wait
 // callback). Runs the AI DMA tick on an isolated register file the way

@@ -1,5 +1,7 @@
 #include "memory.h"
 #include "hle/hollywood_gpio.h"
+#include "guest_abi/array_overflow.h"
+#include "guest_abi/player_slots.h"
 
 #include <algorithm>
 #include <array>
@@ -27,6 +29,8 @@
 #endif
 #include <windows.h>
 #include <dbghelp.h>
+#else
+#include <execinfo.h>
 #endif
 
 MemoryInline::PageEntry MemoryInline::g_pageTable[MemoryInline::kPageCount]{};
@@ -97,6 +101,33 @@ bool RangesOverlap(uint32_t firstStart, size_t firstLength,
         : static_cast<size_t>(firstStart - secondStart) < secondLength;
 }
 
+// Without the lock: false only if no registered read overlaps a page of the range. One that another thread registers at this moment has no
+// order with the caller's read anyway.
+uint8_t LoadDeferredReadCovered(const uint8_t& cell) {
+#if defined(__cpp_lib_atomic_ref)
+    return std::atomic_ref<uint8_t>(const_cast<uint8_t&>(cell)).load(std::memory_order_acquire);
+#else
+    return __atomic_load_n(&cell, __ATOMIC_ACQUIRE);
+#endif
+}
+
+void StoreDeferredReadCovered(uint8_t& cell, uint8_t value) {
+#if defined(__cpp_lib_atomic_ref)
+    std::atomic_ref<uint8_t>(cell).store(value, std::memory_order_release);
+#else
+    __atomic_store_n(&cell, value, __ATOMIC_RELEASE);
+#endif
+}
+
+bool DeferredReadsMayCover(uint32_t addr, size_t length) {
+    if (length == 0) return false;
+    const uint32_t last = static_cast<uint32_t>((static_cast<uint64_t>(addr) + length - 1) >> MemoryInline::kPageShift);
+    for (uint32_t page = addr >> MemoryInline::kPageShift; page <= last; ++page) {
+        if (LoadDeferredReadCovered(MemoryInline::g_deferredReadCoveredPages[page]) != 0) return true;
+    }
+    return false;
+}
+
 void RefreshDeferredReadPage(uint32_t page) {
     const uint32_t pageStart = page << MemoryInline::kPageShift;
     const auto& reads = DeferredReads();
@@ -105,7 +136,7 @@ void RefreshDeferredReadPage(uint32_t page) {
     });
     MemoryInline::g_fullReadablePageBias[page] =
         !covered ? MemoryInline::g_fullPageBias[page] : 0;
-    MemoryInline::g_deferredReadCoveredPages[page] = covered ? 1 : 0;
+    StoreDeferredReadCovered(MemoryInline::g_deferredReadCoveredPages[page], uint8_t(covered ? 1 : 0));
 }
 
 struct Region {
@@ -170,7 +201,7 @@ uint64_t Memory::RegisterDeferredRead(uint32_t addr, size_t length,
         (static_cast<uint64_t>(addr) + length - 1) >> MemoryInline::kPageShift);
     for (uint32_t page = firstPage; page <= lastPage; ++page) {
         MemoryInline::g_fullReadablePageBias[page] = 0;
-        MemoryInline::g_deferredReadCoveredPages[page] = 1;
+        StoreDeferredReadCovered(MemoryInline::g_deferredReadCoveredPages[page], uint8_t(1));
     }
     // Clearing the readable bias only intercepts the checked path. A flat read
     // needs the host pages themselves to trap, which is what PAGE_NOACCESS on
@@ -200,6 +231,10 @@ void Memory::ClearDeferredReads() {
 bool MemoryInline::ResolveDeferredReads(uint32_t addr, size_t length) {
     if (length > GuestFlat::kGuestSpaceSize - addr)
         return false;
+    // Nearly always there is nothing here. Hosts whose pages are larger than 4 KiB (Apple silicon) come through here for every read
+    // without a page bias, and the threads that run karts all queued for the lock: 19% of the game thread with 255 racers.
+    if (!DeferredReadsMayCover(addr, length))
+        return true;
     std::vector<DeferredRead> matches;
     std::vector<uint32_t> affectedPages;
     {
@@ -283,7 +318,6 @@ void RefreshFastPathTables() {
     for (uint32_t page = 0; page < MemoryInline::kPageCount; ++page) {
         const uintptr_t bias = MemoryInline::g_fullPageBias[page];
         MemoryInline::g_fullReadablePageBias[page] = bias;
-        MemoryInline::g_deferredReadCoveredPages[page] = 0;
         MemoryInline::g_sparseWritablePageTables[page] = nullptr;
         sparseStorage[page].reset();
 
@@ -317,15 +351,20 @@ void RefreshFastPathTables() {
             sparseStorage[page] = std::move(sparse);
         }
     }
+    // Never cleared in between: DeferredReadsMayCover looks without the lock.
     std::lock_guard lock{DeferredReadMutex()};
+    std::vector<uint8_t> covered(MemoryInline::kPageCount);
     for (const auto& read : DeferredReads()) {
         const uint32_t firstPage = read.start >> MemoryInline::kPageShift;
         const uint32_t lastPage = static_cast<uint32_t>(
             (static_cast<uint64_t>(read.start) + read.length - 1) >> MemoryInline::kPageShift);
         for (uint32_t page = firstPage; page <= lastPage; ++page) {
             MemoryInline::g_fullReadablePageBias[page] = 0;
-            MemoryInline::g_deferredReadCoveredPages[page] = 1;
+            covered[page] = 1;
         }
+    }
+    for (uint32_t page = 0; page < MemoryInline::kPageCount; ++page) {
+        StoreDeferredReadCovered(MemoryInline::g_deferredReadCoveredPages[page], covered[page]);
     }
 }
 
@@ -367,6 +406,17 @@ Region& ResolveRegion(uint32_t address, size_t length) {
         RT_LOG(RT_TAG_MEMORY) << "AccessViolation ctx=(null) addr=0x" << std::hex << address
                   << " len=" << length << std::dec << " reason=no mapped region" << std::endl;
     }
+#if !defined(_WIN32)
+    // The translated function that made the access (func_XXXXXXXX), which the guest refs above
+    // cannot name: translated code keeps pc/lr in host registers.
+    {
+        void* frames[8];
+        const int count = backtrace(frames, 8);
+        std::cerr << "[memory] host stack:" << std::endl;
+        std::fflush(stderr);
+        backtrace_symbols_fd(frames, count, 2);
+    }
+#endif
     RT_LOG(RT_TAG_MEMORY) << "===== DUMPING CPU STATE =====" << std::endl;
     SystemBridge::DumpCpuState(TryGetCpuContext());
     // Hexdump guest memory around pointer-carrying registers so a corrupted
@@ -375,7 +425,7 @@ Region& ResolveRegion(uint32_t address, size_t length) {
     if (auto* cpu = TryGetCpuContext()) {
         for (const int reg : {4, 5, 6, 7, 8, 26, 27, 28, 29, 30, 31}) {
             const uint32_t base = cpu->gpr[reg];
-            if (base < 0x80000000u || base >= 0x94000000u)
+            if (!Memory::IsObjectRam(base))
                 continue;
             const uint32_t start = (base - 0x40u) & ~0xFu;
             RT_LOG(RT_TAG_MEMORY) << "hexdump around r" << reg << "=0x" << std::hex << base << ":" << std::endl;
@@ -452,6 +502,16 @@ GuestFlat::Backing ClassifyBacking(uint32_t baseAddress) {
         (baseAddress >= Memory::kMem2UncachedBase &&
          baseAddress < Memory::kMem2UncachedEnd)) {
         return GuestFlat::Backing::Mem2;
+    }
+
+    // mkw100: the race scene's extra RAM, physical (0x03000000) and cached (0x83000000).
+    if ((baseAddress >= Memory::kExtraRamPhysicalBase && baseAddress < Memory::kExtraRamPhysicalEnd) ||
+        (baseAddress >= Memory::kExtraRamCachedBase && baseAddress < Memory::kExtraRamCachedEnd)) {
+        return GuestFlat::Backing::Extra;
+    }
+    if ((baseAddress >= Memory::kExtraRam2PhysicalBase && baseAddress < Memory::kExtraRam2PhysicalEnd) ||
+        (baseAddress >= Memory::kExtraRam2CachedBase && baseAddress < Memory::kExtraRam2CachedEnd)) {
+        return GuestFlat::Backing::Extra2;
     }
 
     return GuestFlat::Backing::Owned;
@@ -552,6 +612,75 @@ Memory::Config Memory::Config::WiiDefaults() {
         .name = "MEM1_KAMEK_OVERLAY",
         .baseAddress = 0x81800000,
         .sizeBytes = 0x200000,
+    });
+
+    // mkw100 extra RAM for the race scene (guest_abi/memory.h): two views of the same bytes.
+    config.regions.push_back(RegionConfig{
+        .name = "MKW100_EXTRA_RAM_PHYSICAL",
+        .baseAddress = Memory::kExtraRamPhysicalBase,
+        .sizeBytes = Memory::kExtraRamSize,
+    });
+    config.regions.push_back(RegionConfig{
+        .name = "MKW100_EXTRA_RAM",
+        .baseAddress = Memory::kExtraRamCachedBase,
+        .sizeBytes = Memory::kExtraRamSize,
+    });
+    if (Memory::HasExtraRam2()) {
+        config.regions.push_back(RegionConfig{
+            .name = "MKW100_EXTRA_RAM2_PHYSICAL",
+            .baseAddress = Memory::kExtraRam2PhysicalBase,
+            .sizeBytes = Memory::kExtraRam2Size,
+        });
+        config.regions.push_back(RegionConfig{
+            .name = "MKW100_EXTRA_RAM2",
+            .baseAddress = Memory::kExtraRam2CachedBase,
+            .sizeBytes = Memory::kExtraRam2Size,
+        });
+    }
+
+    // mkw100 objadd tables of the base game (guest_abi/array_overflow.h), above the Kamek overlay.
+    config.regions.push_back(RegionConfig{
+        .name = "MKW100_OBJECT_SHADOW",
+        .baseAddress = ArrayOverflow::kObjectShadowBase,
+        .sizeBytes = ArrayOverflow::kObjectShadowSize,
+    });
+
+    // mkw100 overflow player slots (guest_abi/player_slots.h): players 12+ of every Racedata
+    // scenario, one window per player, above the array shadow windows.
+    config.regions.push_back(RegionConfig{
+        .name = "MKW100_PLAYER_OVERFLOW",
+        .baseAddress = PlayerSlots::kOverflowBase,
+        .sizeBytes = PlayerSlots::kOverflowSize,
+    });
+
+    // mkw100 native tables, menu texts, the class windows past 1 MiB and the EntityManager's units
+    // (guest_abi/array_overflow.h), above the player slots.
+    config.regions.push_back(RegionConfig{
+        .name = "MKW100_NATIVE_TABLES",
+        .baseAddress = ArrayOverflow::kNativeTables,
+        .sizeBytes = ArrayOverflow::kNativeTablesSize,
+    });
+
+    // mkw100 shadow windows (guest_abi/array_overflow.h): elements 12+ of singleton per-player
+    // arrays, above the objadd tables.
+    config.regions.push_back(RegionConfig{
+        .name = "MKW100_ARRAY_SHADOW",
+        .baseAddress = ArrayOverflow::kShadowBase,
+        .sizeBytes = ArrayOverflow::kShadowSize,
+    });
+
+    // mkw100 colours of karts in a star (hle/kart_archive_share.cpp, kPaintPool), between the native tables and the karts' threads.
+    config.regions.push_back(RegionConfig{
+        .name = "MKW100_KART_PAINT",
+        .baseAddress = 0xEA000000,
+        .sizeBytes = 0x1000000,
+    });
+
+    // mkw100 karts on several threads (hle/kart_loops.cpp): a guest stack for each of up to 32 threads, above the native tables.
+    config.regions.push_back(RegionConfig{
+        .name = "MKW100_KART_THREADS",
+        .baseAddress = 0xF0000000,
+        .sizeBytes = 32 * 0x20000,
     });
 
     // Locked cache (THP decoder fast RAM) is really 16KB at 0xE0000000, but a sub-page mapping can

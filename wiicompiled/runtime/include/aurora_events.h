@@ -7,6 +7,7 @@
 #include "gx_worker.h"
 #include "nand_commit.h"
 #include "perf_stats.h"
+#include "race_recorder.h"
 
 #include <aurora/aurora.h>
 #include <aurora/event.h>
@@ -69,6 +70,7 @@ inline void PrepareForAuroraWindowClose() noexcept {
     settings_overlay::ReleaseControllers();
     SteamInputLayout::Release();
     WindowPlacementPersistence::Flush(true);
+    RaceRecorder::Finish();
     PerfStats::FlushTrace();
     // ExitProcess skips the atexit drain.
     NandCommit::WaitForPendingCommits();

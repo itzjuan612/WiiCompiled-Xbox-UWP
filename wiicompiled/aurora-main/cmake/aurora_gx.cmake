@@ -5,6 +5,7 @@ else()
 endif()
 
 add_library(aurora_gx STATIC
+        ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/capture.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/clear.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/depth_peek.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../lib/gfx/color_peek.cpp

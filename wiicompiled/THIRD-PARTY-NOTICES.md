@@ -97,7 +97,7 @@ Source: <https://github.com/ToruNiina/toml11/tree/v4.4.0>. Full license text:
 ### YamlDotNet - MIT
 
 Copyright (c) Antoine Aubry and contributors.
-Referenced by `translator/src/Translator.Core`. Source: <https://github.com/aaubry/YamlDotNet>
+Referenced by `translator/src/Translator.Cli`. Source: <https://github.com/aaubry/YamlDotNet>
 
 ### libco - ISC (valgrind.h: BSD-style)
 
@@ -109,6 +109,30 @@ fallback - though this project's x86_64-only target only ever compiles amd64.c) 
 `runtime/third_party/libco` from commit `e18e09d634d612a01781168ad4d76be10a7e3bad`.
 Source: <https://github.com/higan-emu/libco>. Full license text:
 `runtime/third_party/libco/LICENSE`.
+
+### xxHash - BSD-2-Clause
+
+Copyright (c) 2012-2023 Yann Collet. All rights reserved.
+`scripts/mkw100/pipeline_seed.py` computes XXH3 as xxHash does and holds its default secret.
+Source: <https://github.com/Cyan4973/xxHash>
+
+Redistribution and use in source and binary forms, with or without modification, are permitted
+provided that the following conditions are met:
+
+- Redistributions of source code must retain the above copyright notice, this list of conditions and
+  the following disclaimer.
+- Redistributions in binary form must reproduce the above copyright notice, this list of conditions
+  and the following disclaimer in the documentation and/or other materials provided with the
+  distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER
+IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
@@ -200,6 +224,41 @@ Not code, but the documentation this project depends on:
 - [Retro Rewind](https://wiki.tockdom.com/wiki/Retro_Rewind) by ZPL - the mod distribution this
   project can build as a static profile. No Retro Rewind content is redistributed here; users
   supply their own copy.
+- "Item Cycler (Debug and Infinite)" by _Ro
+  ([thread](https://mariokartwii.com/showthread.php?tid=2674),
+  [source](https://github.com/RoGamer97/My-Cheat-Code-Collection_ASM-Hacks)) - a Gecko code;
+  `runtime/src/hle/item_cycler.cpp` reimplements its behaviour natively (no code copied).
+- Position icons 13th and up are drawn from `runtime/assets/rank_icons/rank_glyphs.bin`: digits from a
+  number sheet made for MKW100, suffixes from DejaVu Sans Condensed Bold Oblique
+  ([DejaVu fonts](https://dejavu-fonts.github.io/), Bitstream Vera licence). Until 2026-11-15
+  13th-24th were hammerbro101's fan art. 1st-12th are the game's own and are not included.
+- Team colours and the approach of tinting existing UI for more than two teams follow Retro
+  Rewind's extended teams ([rr-pulsar](https://github.com/Retro-Rewind-Team/rr-pulsar),
+  `PulsarEngine/UI/ExtendedTeamSelect`, GPL-3, with Pulsar and MKW-SP under MIT).
+- Retro Rewind's KO and Lap KO past 12 racers (`runtime/src/hle/rr_ko_modes.cpp`) reimplement the
+  offline logic of rr-pulsar's `PulsarEngine/Gamemodes/KO/KOMgr.cpp` and
+  `PulsarEngine/Gamemodes/LapKO/LapKOMgr.cpp` ([rr-pulsar](https://github.com/Retro-Rewind-Team/rr-pulsar),
+  GPL-3) for any number of racers, with field offsets and addresses from the released `Code.pul`.
+- MKWii 8P Splitscreen (SplitScreen8) by therenow9
+  ([mkwii-8p-splitscreen](https://github.com/therenow9/mkwii-8p-splitscreen), GPL-3; release 1.2.0, commit
+  `c1529e5e`). The 8 Player Splitscreen build (`Build-MKW100.ps1 -SplitScreen8`) translates the release's
+  own `payload/mkw/Code.pul`, its rr-pulsar fork's SplitScreen8 module built without Retro Rewind
+  ([therenow9/rr-pulsar](https://github.com/therenow9/rr-pulsar) commit `20e03cdf`, GPL-3, with Pulsar and
+  MKW-SP under MIT); the release is supplied by the user and not redistributed here. Adapted into this repo:
+  - `scripts/mkw100/ss8/gen_charselect_multi.py` and `gen_same_button.py` (from its `tools/assets/`), which
+    derive the character pages' controls from the user's own disc files at build time;
+  - from its WiiCompiled fork ([therenow9/Wiicompiled](https://github.com/therenow9/Wiicompiled) commit
+    `2bb4361e`, GPL-3): gamepads as Wii Remotes with a Classic Controller (`runtime/include/gamepad_remote.h`,
+    `runtime/src/wiimote/gamepad_remote.cpp`, `runtime/tests/gamepad_remote_tests.cpp`, the gamepad source in
+    `runtime/src/wiimote/wiimote_host.cpp`), F10's per-row controller layouts and Wii Remote rows
+    (`runtime/src/settings_overlay.cpp`, `runtime/include/runtime_config.h`,
+    `runtime/include/controller_button_names.h`) and the optional `window-title.txt`;
+  - from its aurora fork ([therenow9/aurora-wiicompiled](https://github.com/therenow9/aurora-wiicompiled)
+    commits `ad4def6`, `cba1dcf`): `patches/aurora/0002-splitscreen8-ports.patch` (8 assignable controller
+    ports, frame buffer use logging).
+- [wuj5](https://github.com/stblr/wuj5) by Pablo Stebler (MIT, commit `3876815b`): its U8, Yaz0, BRLYT
+  and BRCTR readers and writers, vendored in `scripts/mkw100/third_party/wuj5/` with their licence, used
+  by the SplitScreen8 asset generators.
 
 ---
 

@@ -30,9 +30,8 @@ internal static class DiscTool
         var manifest = releases.FirstOrDefault(release =>
                            string.Equals(info.GameId, release.GameId, StringComparison.Ordinal))
                        ?? throw new InvalidOperationException(
-                           $"This disc is '{info.GameId}', which is not a supported Mario Kart Wii release " +
-                           $"({ProjectManifest.Describe(releases)}). " +
-                           "Only your own legally-owned copy of a supported game/region can be used.");
+                           GameFilesProblem.WrongDisc(info.GameId, info.Title, releases.Select(release => release.GameId)) +
+                           " Only your own legally-owned copy can be used.");
 
         if (IsAlreadyExtracted(manifest, assetsDirectory))
         {
@@ -66,9 +65,7 @@ internal static class DiscTool
             if (mismatches.Count > 0)
             {
                 throw new InvalidOperationException(
-                    $"The disc is {manifest.GameId} but its game data does not match the supported clean revision: " +
-                    string.Join("; ", mismatches) + ". " +
-                    "Patched or otherwise modified game code cannot be installed safely.");
+                    GameFilesProblem.WrongFiles(manifest.GameId, dataDir) + " Details: " + string.Join("; ", mismatches) + ".");
             }
 
             File.Copy(dolPath, Path.Combine(staging, "main.dol"));
@@ -93,12 +90,13 @@ internal static class DiscTool
         var dolSha = Sha256Of(Path.Combine(assetsDirectory, "main.dol"));
         var manifest = releases.FirstOrDefault(release => string.Equals(dolSha, release.DolSha256, StringComparison.Ordinal))
                        ?? throw new InvalidOperationException(
-                           $"Assets/main.dol (sha256 {dolSha}) is not a supported clean Mario Kart Wii release " +
-                           $"({ProjectManifest.Describe(releases)}).");
+                           GameFilesProblem.WrongFiles(null, Path.Combine(assetsDirectory, "DATA"),
+                               releases.Select(release => release.GameId)) + $" Details: Assets/main.dol has sha256 {dolSha}.");
         var relSha = Sha256Of(Path.Combine(assetsDirectory, "StaticR.rel"));
         if (!string.Equals(relSha, manifest.RelSha256, StringComparison.Ordinal))
             throw new InvalidOperationException(
-                $"Assets/StaticR.rel does not match the clean {manifest.GameId} release of Assets/main.dol.");
+                GameFilesProblem.WrongFiles(manifest.GameId, Path.Combine(assetsDirectory, "DATA")) +
+                $" Details: main.dol is right, StaticR.rel has sha256 {relSha}, expected {manifest.RelSha256}.");
         return manifest;
     }
 

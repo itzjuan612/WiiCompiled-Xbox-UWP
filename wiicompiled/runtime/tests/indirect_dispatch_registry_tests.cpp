@@ -4,6 +4,7 @@
 // MKW_INDIRECT_DISPATCH_CROSSCHECK, which checks every lookup against the record lookup.
 #include "abi_bridge.h"
 #include "system_bridge.h"
+#include "save_state.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -11,6 +12,10 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+
+namespace SaveState::Detail {
+void Add(Variable) {}
+}
 
 // abi_bridge.cpp's links into the rest of the runtime. Every one is a fatal path these tests never take.
 extern "C" const uint8_t kMkwGuestRegion = 0;

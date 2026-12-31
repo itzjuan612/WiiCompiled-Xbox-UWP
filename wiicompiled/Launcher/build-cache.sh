@@ -120,6 +120,41 @@ mkw_translation_identity() {
     } | mkw_sha256
 }
 
+# MKW100 needs changes in aurora: without them its frame buffers are too small for big races, and
+# draws are left out of the picture from about 255 racers on. aurora-main stays as it is; the
+# patches in patches/aurora go into a private copy, as in Build-MKW100.ps1 and
+# scripts/mkw100/build.sh. The copy is made again only when aurora-main or a patch changes.
+# Prints the directory to build aurora from.
+mkw_patched_aurora() {
+    local workspace=$1 private="$1/aurora-mkw100" patch want
+    local stamp="$private/.mkw100-setup-stamp"
+    local patches=("$workspace"/patches/aurora/*.patch)
+    if [[ ! -f "${patches[0]}" ]]; then
+        printf 'patches/aurora is missing in %s\n' "$workspace" >&2
+        return 1
+    fi
+    if [[ ! -f "$workspace/aurora-main/CMakeLists.txt" ]]; then
+        printf 'aurora-main is empty; run git submodule update --init --recursive\n' >&2
+        return 1
+    fi
+    want=$(mkw_digest_tree "$workspace" aurora-main patches/aurora | mkw_sha256) || return 1
+    if [[ "$(cat "$stamp" 2>/dev/null)" != "$want" ]]; then
+        rm -f "$stamp"
+        # By content and without the old file times: a file that a patch no longer touches must look
+        # new to ninja.
+        rsync -rlpc --delete --exclude .git "$workspace/aurora-main/" "$private/" >&2 || return 1
+        # A repository of its own while the patches go in: in a subdirectory of another one, such as
+        # this checkout, git apply skips every file without an error.
+        git init -q "$private" >&2 || return 1
+        for patch in "${patches[@]}"; do
+            git -C "$private" apply --whitespace=nowarn "$patch" >&2 || return 1
+        done
+        rm -rf "$private/.git"
+        printf '%s\n' "$want" > "$stamp" || return 1
+    fi
+    printf '%s\n' "$private"
+}
+
 # Inputs that make compiled objects unsafe to reuse: compiler/CMake/Ninja versions and the
 # from-source dependency pins. Source changes are excluded; Ninja rebuilds exactly what they touch.
 # $1 = workspace, remaining = tools (C compiler, C++ compiler, cmake, ninja).
@@ -164,17 +199,69 @@ mkw_project_for_game() {
     return 1
 }
 
+# A game id in words. $1 = game id.
+mkw_version_name() {
+    case "$1" in
+        RMCP*) printf 'the European (PAL) version, %s' "$1" ;;
+        RMCE*) printf 'the American (NTSC-U) version, %s' "$1" ;;
+        RMCJ*) printf 'the Japanese (NTSC-J) version, %s' "$1" ;;
+        RMCK*) printf 'the Korean (NTSC-K) version, %s' "$1" ;;
+        *) printf 'not an original Mario Kart Wii disc (its id is %s)' "$1" ;;
+    esac
+}
+
+# Says in plain words why the game files are not a supported release, like NativeBuildFlags.ps1's
+# Get-MkwGameFilesProblem. $1 = workspace, $2 = extracted disc (may be missing), $3 = main.dol's
+# release or empty, $4 = StaticR.rel's release or empty.
+mkw_game_files_problem() {
+    local project needed='' disc_id='' revision=0 why
+    for project in "$1"/projects/*/recomp.yml; do
+        [[ -f "$project" ]] || continue
+        needed+="${needed:+; or }$(mkw_version_name "$(mkw_project_pin "$project" game_id)")"
+    done
+    if [[ -f "$2/sys/boot.bin" ]]; then
+        disc_id=$(head -c 6 "$2/sys/boot.bin")
+        revision=$(od -An -tu1 -j7 -N1 "$2/sys/boot.bin" | tr -d ' ')
+    fi
+    if [[ -n "$3" && -n "$4" ]]; then
+        why="Two versions are mixed: main.dol is from $(mkw_version_name "$3"), StaticR.rel from $(mkw_version_name "$4")."
+    elif [[ -n "$disc_id" ]] && ! mkw_project_for_game "$1" "$disc_id" >/dev/null; then
+        why="Another version: the disc is $(mkw_version_name "$disc_id")."
+    elif [[ "${revision:-0}" != 0 ]]; then
+        why="Perhaps another revision: the disc is $(mkw_version_name "$disc_id"), but revision $revision."
+    else
+        why='Changed or damaged: the game was patched with a mod, or the copy is damaged.'
+        [[ -z "$disc_id" ]] || why+=" The disc calls itself $(mkw_version_name "$disc_id")."
+    fi
+    printf 'The game files are not the ones needed. %s\nNeeded: an unmodified copy of %s.\n' "$why" "$needed"
+    printf 'MKW100 itself needs the European (PAL) version, RMCP01.\n'
+}
+
+# Prints the id of the release whose main.dol ($2 = dol) or StaticR.rel ($2 = rel) has the hash $3.
+# $1 = workspace.
+mkw_release_of_file() {
+    local project
+    for project in "$1"/projects/*/recomp.yml; do
+        [[ -f "$project" && "$(mkw_project_pin "$project" "$2")" == "$3" ]] || continue
+        mkw_project_pin "$project" game_id
+        return 0
+    done
+    return 0
+}
+
 # Prints the recomp.yml pinned to $2/main.dol after checking StaticR.rel and any extracted disc
 # header against it, like NativeBuildFlags.ps1's Resolve-MkwProjectForAssets.
 # $1 = workspace, $2 = assets directory.
 mkw_resolve_project() {
-    local project dol_sha game_id disc_id
+    local project dol_sha rel_sha game_id disc_id
     dol_sha=$(mkw_sha256 "$2/main.dol")
+    rel_sha=$(mkw_sha256 "$2/StaticR.rel")
     for project in "$1"/projects/*/recomp.yml; do
         [[ -f "$project" && "$(mkw_project_pin "$project" dol)" == "$dol_sha" ]] || continue
         game_id=$(mkw_project_pin "$project" game_id)
-        if [[ "$(mkw_sha256 "$2/StaticR.rel")" != "$(mkw_project_pin "$project" rel)" ]]; then
-            printf 'StaticR.rel does not match the clean %s release of main.dol.\n' "$game_id" >&2
+        if [[ "$rel_sha" != "$(mkw_project_pin "$project" rel)" ]]; then
+            mkw_game_files_problem "$1" "$2/DATA" "$game_id" "$(mkw_release_of_file "$1" rel "$rel_sha")" >&2
+            printf 'main.dol is right, StaticR.rel (sha256 %s) is not.\n' "$rel_sha" >&2
             return 1
         fi
         if [[ -f "$2/DATA/sys/boot.bin" ]]; then
@@ -187,7 +274,8 @@ mkw_resolve_project() {
         printf '%s\n' "$project"
         return 0
     done
-    printf 'main.dol (sha256 %s) is not a supported clean Mario Kart Wii release.\n' "$dol_sha" >&2
+    mkw_game_files_problem "$1" "$2/DATA" '' "$(mkw_release_of_file "$1" rel "$rel_sha")" >&2
+    printf 'main.dol has sha256 %s.\n' "$dol_sha" >&2
     return 1
 }
 

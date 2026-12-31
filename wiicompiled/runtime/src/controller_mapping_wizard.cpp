@@ -420,13 +420,15 @@ void HandleSdlEvent(const SDL_Event& event) {
     }
 }
 
+bool NeedsSetup() { return !CollectCandidates().empty(); }
+
 void DrawSetupList() {
     const std::vector<SetupCandidate> candidates = CollectCandidates();
     if (candidates.empty()) {
         return;
     }
     ImGui::SeparatorText("Unrecognized controllers");
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 380.0f * ImGui::GetIO().FontGlobalScale);
+    ImGui::PushTextWrapPos(0.0f);
     ImGui::TextDisabled(
         "These devices have no usable gamepad mapping. Set one up by pressing "
         "each control when asked.");

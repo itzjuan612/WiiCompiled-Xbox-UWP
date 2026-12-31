@@ -12,7 +12,9 @@ public:
     using DeferredReadCallback = bool (*)(void* user);
 
     static constexpr size_t kMem1Size = 24u * 1024u * 1024u;
-    static constexpr size_t kMem2Size = 128u * 1024u * 1024u;
+    // mkw100 past 255 racers: 256 MiB (a development console has 128; docs/mkw100/past-255.md).
+    // The most there is room for: the uncached mirror must end below the locked cache (0xE0000000).
+    static constexpr size_t kMem2Size = 256u * 1024u * 1024u;
     static constexpr uint32_t kMem1PhysicalBase = 0x00000000u;
     static constexpr uint32_t kMem1CachedBase = 0x80000000u;
     static constexpr uint32_t kMem1UncachedBase = 0xC0000000u;
@@ -25,6 +27,41 @@ public:
         kMem2CachedBase + static_cast<uint32_t>(kMem2Size);
     static constexpr uint32_t kMem2UncachedEnd =
         kMem2UncachedBase + static_cast<uint32_t>(kMem2Size);
+    // mkw100 past 2048 racers: more RAM for the race scene (race_heap.cpp's arena), in the unused
+    // space below MEM2. It has a physical alias like MEM1 and MEM2, because the game hands the GPU
+    // physical addresses (a texture's keeps 29 bits), and no uncached one (the hardware registers
+    // are at 0xCC000000).
+    static constexpr size_t kExtraRamSize = 208u * 1024u * 1024u;
+    static constexpr uint32_t kExtraRamPhysicalBase = 0x03000000u;
+    static constexpr uint32_t kExtraRamCachedBase = 0x83000000u;
+    static constexpr uint32_t kExtraRamPhysicalEnd =
+        kExtraRamPhysicalBase + static_cast<uint32_t>(kExtraRamSize);
+    static constexpr uint32_t kExtraRamCachedEnd =
+        kExtraRamCachedBase + static_cast<uint32_t>(kExtraRamSize);
+    static_assert(kExtraRamCachedEnd <= kMem2CachedBase && kExtraRamPhysicalEnd <= kMem2PhysicalBase);
+    // mkw100 past 4096 racers: a second area of it (a racer takes about 60 KB, so 10240 need about
+    // 600 MiB in all), above MEM2 and below MEM1's uncached mirror, where a Wii has nothing. Only in
+    // a game started for that many (UseExtraRam2, before Init): it is 512 MiB of the host's memory.
+    // Its physical alias has 30 bits, one more than a GXTexObj keeps (gx_texture.cpp has the 30th).
+    static constexpr size_t kExtraRam2Size = 512u * 1024u * 1024u;
+    static constexpr uint32_t kExtraRam2PhysicalBase = 0x20000000u;
+    static constexpr uint32_t kExtraRam2CachedBase = 0xA0000000u;
+    static constexpr uint32_t kExtraRam2PhysicalEnd =
+        kExtraRam2PhysicalBase + static_cast<uint32_t>(kExtraRam2Size);
+    static constexpr uint32_t kExtraRam2CachedEnd =
+        kExtraRam2CachedBase + static_cast<uint32_t>(kExtraRam2Size);
+    static_assert(kMem2CachedEnd <= kExtraRam2CachedBase && kExtraRam2CachedEnd <= kMem1UncachedBase &&
+                  kMem2PhysicalEnd <= kExtraRam2PhysicalBase);
+    static void UseExtraRam2() noexcept { extraRam2_ = true; }
+    static bool HasExtraRam2() noexcept { return extraRam2_; }
+
+    // A cached address a game object can live at: MEM1, MEM2 or the extra RAM.
+    static bool IsObjectRam(uint32_t a) noexcept {
+        return (a >= kMem1CachedBase && a < kMem1CachedBase + static_cast<uint32_t>(kMem1Size)) ||
+               (a >= kMem2CachedBase && a < kMem2CachedEnd) ||
+               (a >= kExtraRamCachedBase && a < kExtraRamCachedEnd) ||
+               (extraRam2_ && a >= kExtraRam2CachedBase && a < kExtraRam2CachedEnd);
+    }
 
     struct RegionConfig {
         std::string name;
@@ -51,6 +88,10 @@ public:
         std::string reason_;
     };
 
+private:
+    static inline bool extraRam2_ = false;
+
+public:
     static void Init(const Config& config);
     // Single flat MEM1 region. Not used by the shipped runtime, but the
     // translator integration-test harnesses emit calls to it.

@@ -10,6 +10,7 @@
 #include <dolphin/gx.h>
 #include <aurora/texture.hpp>
 #include "gfx/frame.hpp"
+#include "gfx/capture.hpp"
 #include "gfx/depth_peek.hpp"
 #include "gfx/recording.hpp"
 #include "gfx/render_worker.hpp"
@@ -546,8 +547,9 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
   const bool black = video::is_black();
   const float brightness = video::brightness();
   const bool metalfxEnabled = g_metalfxRequested.load();
+  const auto captureRequest = gfx::capture::take_request();
   gfx::end_frame([black, brightness, metalfxEnabled, rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, presentSource,
-                  displayCopy = std::move(displayCopy), schedule,
+                  displayCopy = std::move(displayCopy), schedule, captureRequest,
                   imguiDrawData = std::move(imguiDrawData)](
                      wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks,
                      const gfx::InterpolationReplay& replay) {
@@ -563,6 +565,9 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     const bool headless = window::is_headless();
     // When the last present called Present, 0 if it did not.
     uint64_t lastPresentCallNanos = 0;
+    if (captureRequest) {
+      gfx::capture::encode(encoder, *captureRequest, presentSource, viewport, black);
+    }
     // Only once: later it would take what the next frame has encoded for submitted as well.
     bool afterSubmitDone = false;
     const auto after_submit = [&] {
@@ -574,6 +579,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           callback();
         }
       }
+      gfx::capture::after_submit();
       gfx::depth_peek::after_submit();
     };
     // Set for the last picture of a frame: how long after it the next one comes. Meanwhile that frame can be encoded.
@@ -1021,6 +1027,10 @@ const AuroraBackend* aurora_get_available_backends(size_t* count) {
   return aurora::PreferredBackendOrder.data();
 }
 
+void aurora_set_frame_buffers(uint64_t vertex, uint64_t uniform, uint64_t index, uint64_t storage,
+                              uint32_t stagingBuffers) {
+  aurora::gfx::set_frame_buffers(vertex, uniform, index, storage, stagingBuffers);
+}
 void aurora_set_log_level(AuroraLogLevel level) { aurora::g_config.logLevel = level; }
 
 void aurora_set_pause_on_focus_lost(bool value) { aurora::g_config.pauseOnFocusLost = value; }

@@ -117,7 +117,9 @@ struct MkwStateFreeResult2 {
 // Only leaf helpers can preserve vectors. Calls may clear the upper YMM lanes.
 #if defined(__x86_64__) && defined(__clang__)
 #define MKW_PPC_COLD_PRESERVE MKW_PPC_NO_INLINE MKW_PPC_COLD __attribute__((preserve_most))
-#define MKW_PPC_COLD_LEAF MKW_PPC_NO_INLINE MKW_PPC_COLD __attribute__((preserve_all))
+// A leaf that saves YMM registers ended with VZEROUPPER, which zeroed the upper half of every register its caller kept
+// (r25-r28 of eight game registers in one YMM). Clang inserts none when it tunes for Knights Landing.
+#define MKW_PPC_COLD_LEAF MKW_PPC_NO_INLINE MKW_PPC_COLD __attribute__((preserve_all, target("tune=knl")))
 #else
 #define MKW_PPC_COLD_PRESERVE MKW_PPC_NO_INLINE MKW_PPC_COLD
 #define MKW_PPC_COLD_LEAF MKW_PPC_NO_INLINE MKW_PPC_COLD

@@ -7,6 +7,7 @@
 #include "dolphin/gd/GDGeometry.h"
 #include "dolphin/gx/GXAurora.h"
 #include "frame_interpolation.hpp"
+#include "fifo.hpp"
 #include "gx.hpp"
 #include "pipeline.hpp"
 #include "readback.hpp"
@@ -657,7 +658,8 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   }
   if (!uniformValid) {
     const bool recordInterpolation = interpolate && vertices != nullptr;
-    cache.uniformRange = recordInterpolation ? build_uniform(cache.shaderInfo, cache.config.shaderConfig,
+    const bool copyUniform = recordInterpolation || gfx::detail::capturing_racer();
+    cache.uniformRange = copyUniform ? build_uniform(cache.shaderInfo, cache.config.shaderConfig,
                                                              sInterpolationUniform, sBlendedFields)
                                              : build_uniform(cache.shaderInfo);
     state.dirty &= ~DirtyUniform;
@@ -730,6 +732,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     instanceCount = vtxCount;
   }
   cache.lastDrawFmt = fmt;
+  if (gfx::detail::capturing_racer()) gfx::detail::racer_config(cache.config);
   gfx::push_draw_command(DrawData{
       .pipeline = cache.pipelineRef,
       .textureBindGroup = cache.bindGroups.textureBindGroupHandle,
@@ -895,7 +898,17 @@ void handle_aurora(ByteReader& reader) noexcept {
   ZoneScoped;
   const u16 subCmd = reader.read<u16>();
 
-  if (subCmd == GX_AURORA_LOAD_VIEWPORT_RENDER) {
+  if (subCmd == 0x52) {
+    const u8 action = reader.read<u8>();
+    const u32 key = reader.read<u32>();
+    float view[12]{};
+    if (action == 1 || action == 3 || action == 4) {
+      for (float& value : view) value = reader.read<f32>();
+    }
+    gfx::detail::racer_model(action, key, view);
+    if (action == 1) g_gxState.dirty |= DirtyUniform;
+    g_gxState.dirty |= DirtyImmediates;
+  } else if (subCmd == GX_AURORA_LOAD_VIEWPORT_RENDER) {
     const f32 left = reader.read<f32>();
     const f32 top = reader.read<f32>();
     const f32 width = reader.read<f32>();
@@ -1169,3 +1182,15 @@ void clear_staged_arrays() noexcept {
 }
 
 } // namespace aurora::gx::fifo
+
+extern "C" void aurora_racer_model(uint32_t action, uint32_t key, const float* view) {
+  using namespace aurora::gx::fifo;
+  write_u8(GX_AURORA);
+  write_u16(0x52);
+  write_u8(static_cast<uint8_t>(action));
+  write_u32(key);
+  if (view) {
+    for (int i = 0; i < 12; ++i) write_f32(view[i]);
+  }
+  finish_draw();
+}

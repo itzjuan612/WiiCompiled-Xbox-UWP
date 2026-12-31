@@ -30,6 +30,9 @@ translation:
     - 0x800060A4
   function_map:
     path: projects/mkwii/MAP.txt
+  # mkw100: mulli 0xF0 sites rewritten to reach overflow player slots (scripts/mkw100/slot_sites.py).
+  player_slot_sites: projects/mkwii/mkw100/player-slot-sites.txt
+  array_sites: projects/mkwii/mkw100/array-sites.txt
 
   #just a precaution, but this should never be needed for MKWii
   allow_unsupported_instructions: false 
@@ -66,3 +69,70 @@ profiles:
         - section: Retro Rewind
           option: Pack
           choice: 1
+  # Experimental: Retro Rewind with Item Fever's items, one combined module built by
+  # scripts/mkw100/combine_pul.py (Build-MKW100.ps1 -RetroRewind ... -ItemFeverItems ...).
+  rr-item-fever:
+    enabled: true
+    requires_game_id: RMCP01
+    requires_dol_sha256: 80d18895b39c63bd80f457398bfcbb91b7d16ac116a41a88967e954080155b05
+    code_pul: PulsarPacks/combined/rr-item-fever/Code.pul
+    mod_root: PulsarPacks/completed/RetroRewind/RetroRewind6
+    region: P
+    module_guest_base: 0x81800000
+    module_link_base: 0x803992E0
+    output: build/mods/rr_item_fever_full_cpp
+    riivolution:
+      xml: xml/RetroRewind6.xml
+      options:
+        - section: Retro Rewind
+          option: Pack
+          choice: 1
+  item-fever:
+    enabled: true
+    requires_game_id: RMCP01
+    requires_dol_sha256: 80d18895b39c63bd80f457398bfcbb91b7d16ac116a41a88967e954080155b05
+    code_pul: PulsarPacks/completed/ItemFever/ItemFever/Binaries/Code.pul
+    mod_root: PulsarPacks/completed/ItemFever/ItemFever
+    region: P
+    module_guest_base: 0x81800000
+    module_link_base: 0x803992E0
+    output: build/mods/item_fever_full_cpp
+    riivolution:
+      # The Item Fever download keeps riivolution\ beside the ItemFever\ pack folder.
+      xml: ../riivolution/ItemFever.xml
+      options:
+        - section: Item Fever
+          option: Item Fever
+          choice: 1
+  gecko-codes:
+    # A player's own Gecko codes on the base game (docs/mkw100/gecko-codes.md): Build-MKW100.ps1
+    # -GeckoCodes turns the code lists into a Kamek chunk (scripts/mkw100/gecko_to_kamek.py) staged as
+    # code_pul below. The chunk uses its module base only, so the link base is the same address.
+    enabled: true
+    requires_game_id: RMCP01
+    requires_dol_sha256: 80d18895b39c63bd80f457398bfcbb91b7d16ac116a41a88967e954080155b05
+    code_pul: PulsarPacks/completed/GeckoCodes/GeckoCodes/Binaries/Code.pul
+    mod_root: PulsarPacks/completed/GeckoCodes/GeckoCodes
+    region: P
+    module_guest_base: 0x81800000
+    module_link_base: 0x81800000
+    output: build/mods/gecko_codes_full_cpp
+  splitscreen8:
+    # MKWii 8P Splitscreen (github.com/therenow9/mkwii-8p-splitscreen, GPLv3): its "Mario Kart Wii" build,
+    # rr-pulsar's SplitScreen8 module built without Retro Rewind (SS8_VANILLA). Build-MKW100.ps1
+    # -SplitScreen8 stages the release's payload/mkw/Code.pul and the menu archives generated from the
+    # disc (scripts/mkw100/ss8_stage_pack.py) into mod_root.
+    enabled: true
+    requires_game_id: RMCP01
+    requires_dol_sha256: 80d18895b39c63bd80f457398bfcbb91b7d16ac116a41a88967e954080155b05
+    code_pul: PulsarPacks/completed/SplitScreen8/SplitScreen8/Binaries/Code.pul
+    mod_root: PulsarPacks/completed/SplitScreen8/SplitScreen8
+    region: P
+    module_guest_base: 0x81800000
+    module_link_base: 0x803992E0
+    output: build/mods/splitscreen8_full_cpp
+    riivolution:
+      xml: xml/SplitScreen8.xml
+      options:
+        - section: SplitScreen8
+          option: Pack

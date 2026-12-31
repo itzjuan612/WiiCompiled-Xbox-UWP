@@ -72,6 +72,15 @@ internal sealed class TranslationProjectConfig
         var manifestDirectory = Path.GetDirectoryName(config.SourcePath)!;
         Add(config.SourcePath);
         Add(config.Translation.FunctionMapPath);
+        Add(config.Translation.PlayerSlotSitesPath);
+        Add(config.Translation.ArraySitesPath);
+        if ((config.Translation.ArraySitesPath ?? config.Translation.PlayerSlotSitesPath) is { } sites)
+        {
+            var directory = Path.GetDirectoryName(sites)!;
+            Add(Path.Combine(directory, "profile-merges.txt"));
+            if (config.Translation.ArraySitesPath is not null)
+                Add(Path.Combine(directory, "mod-builds.txt"));
+        }
         Add(Path.Combine(manifestDirectory, "region_port.json"));
         Add(Path.Combine(manifestDirectory, "data_addresses.txt"));
         foreach (var profile in config.Profiles.Values)
@@ -80,6 +89,7 @@ internal sealed class TranslationProjectConfig
         foreach (var source in RuntimeNativeIndexBuilder.EnumerateSourceFiles(config.Runtime.NativeRegistrationRoot))
             Add(source);
         Add(GuestAddressTable.DefaultPath(config.Runtime.NativeRegistrationRoot));
+        Add(RetroRewindVersions.DefaultPath(config.Runtime.NativeRegistrationRoot));
         Add(RuntimeNativeIndex.NativeCallCatalogPath(config.Runtime.NativeRegistrationRoot));
         return files.ToArray();
     }
@@ -139,10 +149,18 @@ internal sealed class TranslationProjectConfig
                 workspaceRoot,
                 Require(functionMapDto.Path, "translation.function_map.path"));
         }
+        var playerSlotSitesPath = dto.Translation?.PlayerSlotSites is { } sitesValue
+            ? ResolvePath(workspaceRoot, sitesValue)
+            : null;
+        var arraySitesPath = dto.Translation?.ArraySites is { } arraySitesValue
+            ? ResolvePath(workspaceRoot, arraySitesValue)
+            : null;
         var translation = new ProjectTranslation(
             entryPoints,
             functionMapPath,
-            dto.Translation?.AllowUnsupportedInstructions ?? false);
+            dto.Translation?.AllowUnsupportedInstructions ?? false,
+            playerSlotSitesPath,
+            arraySitesPath);
 
         var abiDirectories = (dto.Runtime?.NativeAbiDirectories ?? [])
             .Select(pathValue => ResolvePath(workspaceRoot, pathValue))
@@ -178,7 +196,10 @@ internal sealed class TranslationProjectConfig
                     $"profiles.{name}.retro_wfc_legacy_bootstrap_hook"),
                 profileDto.RequiresGameId,
                 NormalizeHash(profileDto.RequiresDolSha256),
-                ResolveRiivolution(profileDto.Riivolution, name));
+                ResolveRiivolution(profileDto.Riivolution, name),
+                (profileDto.DropCommands ?? [])
+                    .Select((value, index) => ParseOptionalUInt32(value, $"profiles.{name}.drop_commands[{index}]")!.Value)
+                    .ToArray());
         }
 
         var config = new TranslationProjectConfig(
@@ -450,6 +471,10 @@ internal sealed class TranslationProjectConfig
         public List<string>? EntryPoints { get; init; }
         public FunctionMapDto? FunctionMap { get; init; }
         public bool? AllowUnsupportedInstructions { get; init; }
+        // mkw100: mulli 0xF0 sites rewritten to reach overflow player slots (PlayerSlotStrideSites).
+        public string? PlayerSlotSites { get; init; }
+        // mkw100: per-player array sites in singletons rewritten to shadow windows (ArrayOverflowSites).
+        public string? ArraySites { get; init; }
     }
 
     private sealed class FunctionMapDto
@@ -488,6 +513,7 @@ internal sealed class TranslationProjectConfig
         public string? RequiresGameId { get; init; }
         public string? RequiresDolSha256 { get; init; }
         public RiivolutionDto? Riivolution { get; init; }
+        public List<string>? DropCommands { get; init; }
     }
 
     private sealed class RiivolutionDto
@@ -518,7 +544,9 @@ internal sealed record ProjectInputs(ProjectBinaryInput Dol, ProjectRelInput? Re
 internal sealed record ProjectTranslation(
     IReadOnlyList<uint> EntryPoints,
     string? FunctionMapPath,
-    bool AllowUnsupportedInstructions);
+    bool AllowUnsupportedInstructions,
+    string? PlayerSlotSitesPath = null,
+    string? ArraySitesPath = null);
 internal sealed record ProjectRuntime(
     IReadOnlyList<string> NativeAbiDirectories,
     string NativeRegistrationRoot,
@@ -543,7 +571,8 @@ internal sealed record ProjectProfile(
     uint? RetroWfcLegacyBootstrapHook,
     string? RequiresGameId,
     string? RequiresDolSha256,
-    ProjectRiivolution? Riivolution);
+    ProjectRiivolution? Riivolution,
+    IReadOnlyList<uint>? DropCommands = null);
 internal sealed record ProjectRiivolution(
     string Xml,
     IReadOnlyList<ProjectRiivolutionOption> Options);

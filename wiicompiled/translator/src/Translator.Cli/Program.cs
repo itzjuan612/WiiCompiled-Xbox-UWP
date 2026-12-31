@@ -90,6 +90,66 @@ if (functionMap is not null)
 {
     GuestSaveRestoreThunks.Current = GuestSaveRestoreThunks.FromFunctionMap(functionMap);
 }
+// mkw100: the Retro Rewind build translate-mod translates (runtime guest_abi/rr_versions.inc). The
+// runtime names Retro Rewind addresses as in the first listed build; site lines tagged `build=` and
+// the native index follow the build found here, and the exe records it (kMkwRetroRewindBuild).
+Translator.Core.RetroRewindVersions? rrVersions = null;
+if (command == "translate-mod" && project is not null &&
+    Translator.Core.RetroRewindVersions.DefaultPath(project.Runtime.NativeRegistrationRoot) is { } rrTablePath &&
+    TrackedFs.FileExists(rrTablePath))
+{
+    rrVersions = Translator.Core.RetroRewindVersions.Load(rrTablePath);
+    var rrPul = optionValues.GetValueOrDefault("--code-pul") ?? profile?.CodePul;
+    if (!string.IsNullOrWhiteSpace(rrPul) && TrackedFs.FileExists(rrPul))
+    {
+        try
+        {
+            var rrBlob = KamekPulFile.Load(rrPul)
+                .SelectRegion(optionValues.GetValueOrDefault("--region") ?? profile?.Region ?? "P").CodeBlob;
+            Translator.Core.RetroRewindVersions.Current = rrVersions.Detect(
+                rrBlob, Convert.ToHexString(SHA1.HashData(rrBlob)).ToLowerInvariant());
+        }
+        catch (Exception error) when (error is InvalidDataException or ArgumentException or InvalidOperationException or KeyNotFoundException)
+        {
+            // translate-mod reports a bad Code.pul or region itself.
+        }
+    }
+    if (Translator.Core.RetroRewindVersions.Current is { } rrBuild)
+        Console.WriteLine($"[mkw100] module is {rrBuild.Name} (Retro Rewind build {rrBuild.Id})");
+}
+// mkw100: a profile whose module combines other profiles' modules takes their sites, moved
+// (projects/mkwii/mkw100/profile-merges.txt, Translator.Core.Lifting.ProfileMerges).
+var profileMergeParts = profile?.Name is { } mergeProfileName &&
+    (project?.Translation.ArraySitesPath ?? project?.Translation.PlayerSlotSitesPath) is { } mergeSitesPath
+    ? Translator.Core.Lifting.ProfileMerges.Load(
+        Path.Combine(Path.GetDirectoryName(mergeSitesPath) ?? ".", "profile-merges.txt"), mergeProfileName)
+    : Array.Empty<Translator.Core.Lifting.ProfileMerges.Part>();
+if (project?.Translation.PlayerSlotSitesPath is { } playerSlotSitesPath)
+{
+    Translator.Core.Lifting.PlayerSlotStrideSites.Current = profileMergeParts.Count > 0
+        ? Translator.Core.Lifting.ProfileMerges.MergeSlots(playerSlotSitesPath, profileMergeParts)
+        : Translator.Core.Lifting.PlayerSlotStrideSites.Load(playerSlotSitesPath, profile?.Name);
+}
+if (project?.Translation.ArraySitesPath is { } arraySitesPath)
+{
+    var arraySites = Translator.Core.Lifting.ArrayOverflowSites.Load(arraySitesPath);
+    // Sites in a pack's code (profile=NAME) apply only when translate-mod runs that profile;
+    // another pack has other code at those addresses.
+    arraySites = profileMergeParts.Count > 0
+        ? Translator.Core.Lifting.ProfileMerges.Merge(arraySites, profile!.Name, profileMergeParts)
+        : arraySites.Where(site => site.Profile is null ||
+            string.Equals(site.Profile, profile?.Name, StringComparison.OrdinalIgnoreCase));
+    // A pack never has more than 255 racers (LocalVs::MaxRacers) nor karts on several threads
+    // (runtime/src/hle/kart_loops.cpp), and one may have other code at those addresses.
+    if (profile?.Name is not null)
+        arraySites = arraySites.Where(site => !Translator.Core.Lifting.ArrayOverflowSites.IsBaseGameOnly(site.Kind));
+    Translator.Core.Lifting.ArrayOverflowSites.Current = arraySites;
+    if (profileMergeParts.Count > 0)
+        Console.WriteLine($"[mkw100] profile {profile!.Name} combines " +
+            string.Join(", ", profileMergeParts.Select(p => $"{p.Profile} (+0x{p.Delta:X})")) +
+            $": {arraySites.All.Count(s => s.Profile is not null)} array site(s), " +
+            $"{Translator.Core.Lifting.PlayerSlotStrideSites.Current.Count} player-slot site(s)");
+}
 var root = project?.WorkspaceRoot ?? TrackedFs.GetCurrentDirectory();
 if (helpRequested)
     return ShowCommandHelp(command);
@@ -326,6 +386,9 @@ RuntimeNativeIndex ResolveRegionalNativeIndex(string nativeSourceDirectory, stri
 {
     var index = RuntimeNativeIndexBuilder.Resolve(nativeSourceDirectory, indexPath, Console.Error)
         .WithKnownPureTypedCalls(nativeSourceDirectory);
+    // mkw100: Retro Rewind hooks are named by the first build's addresses (RetroRewindVersions).
+    if (rrVersions is not null)
+        index = rrVersions.MapIndex(index, Translator.Core.RetroRewindVersions.Current);
     var region = GuestRegions.FromGameId(RequireProject().Identity.GameId);
     var tablePath = GuestAddressTable.DefaultPath(nativeSourceDirectory);
     // A runtime without a table can only be built for PAL.
@@ -2052,14 +2115,39 @@ int RunTranslateModCore(string? outputDirectoryOverride)
 
     var pul = KamekPulFile.Load(codePul);
     var selected = pul.SelectRegion(region);
+    Translator.Core.Lifting.PpcLifter.BlOverData =
+        Translator.Core.Lifting.PpcLifter.FindBlOverDataSites(selected.CodeBlob, moduleGuestBase);
+    LrAdjustingHooks.Current = LrAdjustingHooks.Scan(selected.CodeBlob, moduleGuestBase);
+    if (LrAdjustingHooks.Current.Count > 0)
+        Console.WriteLine($"[translator] {LrAdjustingHooks.Current.Count} module hook(s) return to LR + K: " +
+            string.Join(", ", LrAdjustingHooks.Current.Select(h => $"0x{h.Key:X8} (+{string.Join("/+", h.Value.Select(k => $"0x{k:X}"))})")));
+    if (Translator.Core.Lifting.PpcLifter.BlOverDataSites.Count > 0)
+        Console.WriteLine($"[translator] {Translator.Core.Lifting.PpcLifter.BlOverDataSites.Count} bl-over-inline-data site(s) in the module lifted as tail calls.");
     // The server validates the hash of the unmodified chunk.
     var sourceKamekCodeSha1 = SHA1.HashData(selected.CodeBlob);
+    Mkw100CheckModBuild(profile?.Name, sourceKamekCodeSha1);
     if (string.Equals(profile?.Name, "retro-rewind", StringComparison.OrdinalIgnoreCase))
     {
         var esrb = RetroRewindRegionPatches.ApplyUsEsrbSkip(selected, project?.Identity.GameId, image.Value);
         if (!ReferenceEquals(esrb, selected))
             Console.WriteLine("[translator] Applied Retro Rewind's NTSC-U ESRB skip statically at 0x80604094.");
         selected = esrb;
+    }
+    // Absolute commands the profile drops (recomp.yml drop_commands): patches of code the recomp
+    // doesn't have, such as a pack's online-only .init word or a hook into its console launcher.
+    // Each address must name exactly one command, so a pack update that moves one fails loudly.
+    foreach (var dropAddress in profile?.DropCommands ?? [])
+    {
+        var matching = selected.Commands.Where(c => c.AddressIsAbsolute && c.Address == dropAddress).ToArray();
+        if (matching.Length != 1)
+        {
+            Console.Error.WriteLine($"[translator] drop_commands: expected one absolute command at 0x{dropAddress:X8}, found {matching.Length}.");
+            return 1;
+        }
+        selected = new KamekChunk(selected.Index, selected.FileOffset, selected.BssSize, selected.CodeSize,
+            selected.CtorStart, selected.CtorEnd, selected.ChunkSize, selected.CodeBlob,
+            selected.Commands.Where(c => !ReferenceEquals(c, matching[0])).ToArray());
+        Console.WriteLine($"[translator] Dropped {matching[0].Id} at 0x{dropAddress:X8} (profile drop_commands).");
     }
     if (requestedRetroWfc && profile?.RetroWfcLegacyBootstrapHook is { } legacyBootstrapHook)
     {
@@ -2107,6 +2195,56 @@ int RunTranslateModCore(string? outputDirectoryOverride)
         Console.WriteLine($"[translator] Retro WFC shared payload validated: {retroWfcLoweringPlan.StaticBytePatches.Count:N0} static byte patch(es), {retroWfcLoweringPlan.ExecutableHooks.Count:N0} executable hook(s), {retroWfcLoweringPlan.StaticPointers.Count:N0} static pointer(s).");
     }
 
+    selected = LowMemoryVeneerFolder.Fold(selected,
+        address => baseManifest.Sections.Any(s => s.Executable && address >= s.GuestStart && address < s.GuestEnd),
+        moduleGuestBase, message => Console.WriteLine($"[translator] {message}"));
+    // mkw100: game instructions the module rewrites at run time (Kamek's
+    // KamekRuntimeWrite) are translated with every word it can write there. A no-op conditional
+    // write per site makes the containing game function an overlay of this mod, retranslated with
+    // the site's variants (FunctionTranslator); the runtime is told which words may be written.
+    {
+        uint? BaseWord(uint address) => image.Value.Contains(address, 4)
+            ? BinaryPrimitives.ReadUInt32BigEndian(image.Value.Memory.AsSpan(image.Value.GetOffset(address, 4), 4))
+            : null;
+        bool InBaseCode(uint address) =>
+            baseManifest.Sections.Any(s => s.Executable && address >= s.GuestStart && address < s.GuestEnd);
+        var scan = RuntimePatchSites.Scan(selected, moduleGuestBase, BaseWord);
+        var sites = scan.Sites
+            .Where(s => InBaseCode(s.Key) && BaseWord(s.Key) is not null)
+            .ToDictionary(s => s.Key, s => s.Value);
+        // An address also written with computed values is an immediate site when its known words
+        // only differ in the immediate (it then reads the immediate at run time instead).
+        // Likewise any site whose words are all the game's instruction with another immediate
+        // (a constant the scan saw on one path may stand for a computed one).
+        var immediates = (scan.ImmediateSites ?? new HashSet<uint>())
+            .Concat(sites.Keys)
+            .Where(address => InBaseCode(address) && BaseWord(address) is { } original &&
+                              RuntimePatchSites.IsImmediateForm(original) &&
+                              (!sites.TryGetValue(address, out var words) ||
+                               words.All(w => (w & 0xFFFF0000u) == (original & 0xFFFF0000u))))
+            .ToHashSet();
+        foreach (var address in immediates)
+        {
+            sites.Remove(address);
+        }
+        RuntimePatchSites.Current = sites;
+        RuntimePatchSites.Immediates = immediates;
+        if (scan.Helpers.Count > 0 || sites.Count > 0 || immediates.Count > 0)
+        {
+            Console.WriteLine($"[translator] run-time code patches: {scan.Helpers.Count} helper(s), {scan.Calls} call(s), " +
+                $"{sites.Count} game instruction(s) translated with {sites.Sum(s => s.Value.Count)} variant word(s); " +
+                $"{RuntimePatchSites.Immediates.Count} immediate(s) read at run time; " +
+                $"{scan.UnknownCalls} call(s) with an unknown address or value left out.");
+            var injected = sites.Keys.Concat(RuntimePatchSites.Immediates)
+                .Where(address => !selected.Commands.Any(c => c.AddressIsAbsolute && c.Address == address))
+                .Select(address => new KamekCommand(0, 0, KamekCommandId.CondWrite32, true, address,
+                    new[] { BaseWord(address)!.Value, BaseWord(address)!.Value }))
+                .ToArray();
+            selected = new KamekChunk(selected.Index, selected.FileOffset, selected.BssSize, selected.CodeSize,
+                selected.CtorStart, selected.CtorEnd, selected.ChunkSize, selected.CodeBlob,
+                selected.Commands.Concat(injected).ToArray());
+        }
+    }
     var relFileSize = project is null ? 0u : relFile.Value?.FileSize ?? 0u;
     var patchPlan = KamekPatchPlanner.Build(selected, baseManifest, moduleGuestBase, relFileSize);
     var continuationPlan = ContinuationPlanner.Build(selected, baseManifest, moduleGuestBase);
@@ -2208,7 +2346,29 @@ int RunTranslateModCore(string? outputDirectoryOverride)
             string.IsNullOrWhiteSpace(c.Symbol)
                 ? $"Retro WFC payload initialization callback {c.Kind}"
                 : $"Retro WFC payload initialization callback {c.Kind} {c.Symbol}"));
+    // mkw100: a bl over inline data is lifted as a tail call to the code after the data, so that
+    // code must be a translated function of its own.
+    var blOverDataTargets = Translator.Core.Lifting.PpcLifter.BlOverData.Values
+        .Distinct()
+        .Select(target => new ModFunctionStart(target, "code after inline data (bl over data)"));
+    // mkw100: module code a run-time patch branches to (RuntimePatchSites variants) is entered from
+    // the game like a Kamek hook target, so it must be a translated function too.
+    var moduleEnd = moduleGuestBase + selected.CodeSize;
+    var runtimePatchTargets = RuntimePatchSites.Current
+        .SelectMany(site => site.Value.Select(word => (Site: site.Key, Word: word)))
+        .Where(v => v.Word >> 26 == 18 && (v.Word & 2) == 0)
+        .Select(v =>
+        {
+            var displacement = (int)(v.Word & 0x03FFFFFC);
+            if ((displacement & 0x02000000) != 0) displacement -= 0x04000000;
+            return unchecked(v.Site + (uint)displacement);
+        })
+        .Where(target => target >= moduleGuestBase && target < moduleEnd)
+        .Distinct()
+        .Select(target => new ModFunctionStart(target, "run-time patch branch target"));
     var kamekFunctionStarts = discoveredKamekFunctionStarts
+        .Concat(blOverDataTargets)
+        .Concat(runtimePatchTargets)
         .Concat(retroWfcSemanticFunctionStarts)
         .Concat(retroWfcInitializerFunctionStarts)
         .Concat(retroWfcInitializationCallbackStarts)
@@ -2278,6 +2438,10 @@ int RunTranslateModCore(string? outputDirectoryOverride)
             "mod_data_patches_blobs"),
         profile?.Riivolution?.Xml,
         riivolutionOptions);
+
+    if (rrVersions is not null)
+        TrackedFs.WriteAllText(Path.Combine(outDir, "cpp", "mkw100_rr_build.cpp"),
+            Translator.Core.RetroRewindVersions.BuildSource(Translator.Core.RetroRewindVersions.Current));
 
     if (emitCpp && cppFailureCount == 0)
     {
@@ -4308,6 +4472,40 @@ static TranslationOptions WithProjectCodegenPolicy(
         // prologue is rejected rather than mis-transformed.
         EnableLeafAbiSpillElision = true,
     };
+
+// mkw100: pack-specific sites (profile=NAME in array-sites.txt / player-slot-sites.txt) hold
+// addresses inside one build of that pack (projects/mkwii/mkw100/mod-builds.txt). Another build
+// has other code there, so its sites are left out with a warning instead of failing the build or
+// rewriting the wrong instructions; the runtime caps such a build at 12 racers (mod_build.cpp).
+static void Mkw100CheckModBuild(string? profileName, byte[] kamekCodeSha1)
+{
+    var digest = Convert.ToHexString(kamekCodeSha1).ToLowerInvariant();
+    Console.WriteLine($"[mkw100] {profileName ?? "mod"} Kamek code SHA-1 {digest}");
+    if (profileName is null || Translator.Core.Lifting.ArrayOverflowSites.SourcePath is not { } sitesPath)
+        return;
+    var listPath = Path.Combine(Path.GetDirectoryName(sitesPath) ?? ".", "mod-builds.txt");
+    if (!TrackedFs.FileExists(listPath))
+        return;
+    var known = new List<string>();
+    foreach (var raw in TrackedFs.ReadLines(listPath))
+    {
+        var line = raw.Split('#')[0].Trim();
+        if (line.Length == 0) continue;
+        var fields = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (fields.Length >= 2 && string.Equals(fields[0], profileName, StringComparison.OrdinalIgnoreCase))
+            known.Add(fields[1].ToLowerInvariant());
+    }
+    if (known.Count == 0 || known.Contains(digest))
+        return;
+    var arraySites = Translator.Core.Lifting.ArrayOverflowSites.Current;
+    if (arraySites is not null)
+        Translator.Core.Lifting.ArrayOverflowSites.Current = arraySites.Where(site => site.Profile is null);
+    if (Translator.Core.Lifting.PlayerSlotStrideSites.SourcePath is { } slotPath)
+        Translator.Core.Lifting.PlayerSlotStrideSites.Current = Translator.Core.Lifting.PlayerSlotStrideSites.Load(slotPath, null);
+    Console.WriteLine($"[mkw100] WARNING: this {profileName} Code.pul is not a build MKW100's {profileName} fixes were measured on " +
+        $"(known: {string.Join(", ", known)}). Its pack-specific fixes are left out and the game caps it at 12 racers. " +
+        "See docs/mkw100/UPDATING.md.");
+}
 
 /// <summary>
 /// One option carried by one command. <paramref name="Value"/> is the metavariable

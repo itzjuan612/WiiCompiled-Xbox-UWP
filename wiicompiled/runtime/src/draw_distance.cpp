@@ -1,6 +1,9 @@
 #include "abi_bridge.h"
 #include "guest_function_imports.h"
 #include "memory.h"
+#include "guest_abi/wide_bytes.h"
+#include "far_cpu.h"
+#include "local_vs.h"
 
 #include <cstdint>
 #include <limits>
@@ -31,6 +34,12 @@ constexpr uint32_t kDriverIsFarOffset = 0xB4;
 
 // ClipInfoMgr::Update
 extern "C" void ClipInfoMgr_Update_80787774(CpuContext* ctx) {
+    // expanded grids own their clip distances in far_cpu.cpp
+    const uint32_t rd = Memory::Read32(MKW_GADDR(809BD728));
+    if (rd && WideBytes::Read(rd + 0x24) > 12 && (!LocalVs::LargeField() || FarCpu::DrawLimited())) {
+        MKW_GUEST_NEXT(80787774)(ctx);
+        return;
+    }
     const uint32_t mgr = ctx->gpr[3];
     const uint32_t clipInfos = Memory::Read32(mgr + kClipInfoArrayOffset);
     const uint32_t count = Memory::Read32(mgr + kClipInfoCountOffset);
@@ -61,6 +70,6 @@ REGISTER_NATIVE_REPLACEMENT_AS(0x8055D2F4, ModelDirector_UpdateLod_8055d2f4, "Mo
 extern "C" void DriverController_UpdateState_807cb198(CpuContext* ctx) {
     const uint32_t driver = ctx->gpr[3];
     MKW_GUEST_NEXT(807CB198)(ctx);
-    Memory::Write8(driver + kDriverIsFarOffset, 0);
+    if (!LocalVs::LargeField()) Memory::Write8(driver + kDriverIsFarOffset, 0);
 }
 REGISTER_NATIVE_WRAPPER_AS(0x807CB198, DriverController_UpdateState_807cb198, "DriverController_UpdateState_807cb198");

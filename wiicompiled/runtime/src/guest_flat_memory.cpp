@@ -582,6 +582,10 @@ uint64_t SectionOffsetFor(const RegionRequest& region) {
         return region.base & 0x01FFFFFFu;  // 32 MiB MEM1 window
     case Backing::Mem2:
         return region.base & 0x0FFFFFFFu;  // 256 MiB MEM2 window
+    case Backing::Extra:
+        return (region.base & 0x0FFFFFFFu) - Memory::kExtraRamPhysicalBase;
+    case Backing::Extra2:
+        return region.base & 0x1FFFFFFFu;  // 512 MiB window
     case Backing::Owned:
     default:
         return 0;
@@ -871,6 +875,23 @@ uint8_t* HostPointer(uint32_t guestAddress) {
         return region.hostView + region.sectionOffset + offset;
     }
     return nullptr;
+}
+
+std::vector<BackingStore> BackingStores() {
+    std::vector<BackingStore> stores;
+    for (const auto& [key, section] : Sections()) {
+        (void)key;
+        if (section.hostView != nullptr && section.size != 0) stores.push_back({section.hostView, section.size});
+    }
+    return stores;
+}
+
+uint32_t GuestAddress(const uint8_t* host) {
+    for (const auto& region : MappedRegions()) {
+        const uint8_t* const start = region.hostView + region.sectionOffset;
+        if (host >= start && host < start + region.guestSize) return region.guestBase + static_cast<uint32_t>(host - start);
+    }
+    return 0;
 }
 
 void ProtectDeferredRange(uint32_t address, size_t length) {

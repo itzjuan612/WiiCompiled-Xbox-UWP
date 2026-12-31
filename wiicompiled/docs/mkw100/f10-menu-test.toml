@@ -1,0 +1,134 @@
+# Every setting that MKW100 1.1.0 kept in Config.toml, each with another value than the usual one: for the first test of
+# docs/mkw100/f10-menu.md. Not for playing: with all of it on a race is a mess.
+
+[local_vs]
+players = 150
+laps = 5
+start_position = 9
+cpu_difficulty = 3
+crowd = "through"
+scoring = "linear"
+careful_cpus = true
+very_hard_boost = 60
+impossible_boost = 120
+lap_ko_per_lap = 7
+several_cores = false
+diverse_roster = false
+cpu_miis = "some"
+cpu_skins = "retro_rewind"
+unlock_all = false
+rivals = "0:any:100:1,7:any:100:4"
+teams = 5
+team_size = 8
+team_sizes = "20,0,0,10,0,0,0,0,0,0,0,0"
+team_colour = "blue"
+team_hits = false
+team_scoring = "total"
+item_distribution = "tight"
+item_odds_you = "star:3"
+item_odds_cpu = "banana:0"
+instant_boxes = false
+mega_cloud = true
+items_out = "field"
+item_cycler = "debug"
+minimap = false
+speedometer = false
+racer_total = true
+results_scroll = true
+place_sound = false
+adaptive_30fps = false
+half_pictures_from = 300
+graphics_memory = "save"
+my_stuff = false
+view_label = "instead"
+
+[chaos]
+item = 4
+all_land = 0
+bullets = 12
+knockout = 30
+knockout_racers = 2
+knockout_fall = 1
+knockout_hit = 2
+knockout_me = 0
+item_rain = 10
+rain_cloud = 1
+box_rain = 3
+cc = 500
+gravity = 50
+size = 60
+my_size = 200
+size_mix = 1
+size_wave = 10
+bullet_size = 300
+everyone = 2
+everyone_who = 1
+everyone_first = 15
+everyone_again = 40
+items_every = 20
+lightning = 45
+blue_shells = 6
+bombs_every = 25
+bombs_racers = 50
+extra_boxes = 4
+mega_swap = 20
+random_hits = 1
+go = 1
+handling = 200
+acceleration = 300
+grip = 30
+off_road = 0
+weight = 400
+my_weight = 10
+explosions = 400
+lightning_length = 300
+
+[video]
+resolution_multiplier = 1.5
+display_mode = "borderless"
+vsync = true
+show_fps = false
+low_detail_cpus = false
+low_detail_course = true
+widescreen = false
+force_aspect = true
+disabled_post_processing_paths = 0x10
+disable_copy_filter = false
+far_cpu_distance = 20000
+frame_interpolation_fps = 120
+metalfx_spatial_upscaling = true
+skip_unready_pipelines = false
+record_races = true
+record_high_quality = true
+
+[audio]
+volume = 0.9
+music_volume = 0.8
+sound_effects_volume = 0.7
+ui_volume = 0.6
+voices_volume = 0.5
+muted = true
+mute_key = 16
+attenuate_music_when_media_plays = true
+mix_worker = false
+
+[controller]
+motion_trick = true
+motion_trick_sensitivity = 5
+rumble = false
+wii_auto_pair = true
+wii_sensor_bar = "above"
+wii_ir_sensitivity = 4
+
+[netplay]
+name = "Tester"
+character = 7
+vehicle = 1
+port = 7200
+this_pc_only = true
+delay = 6
+slow_kick_percent = 40
+slow_kick_seconds = 45
+watching = false
+join = "100.64.0.9:7200"
+gp_races = 8

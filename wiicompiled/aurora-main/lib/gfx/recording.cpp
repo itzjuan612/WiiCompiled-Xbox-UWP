@@ -24,6 +24,9 @@
 #include "../window.hpp"
 
 #include <algorithm>
+#include <mutex>
+#include <unordered_map>
+#include <cstdlib>
 #include <array>
 #include <cstring>
 #include <new>
@@ -591,7 +594,182 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
                                      [packet = &frame, op] { encode_op(packet->encoder, *packet, *op); });
 }
 
+// all draws of a rigid racer mesh share the first model's material and vertex data.
+// keep command indices, since the pass can grow until it is handed to the encoder.
+using RacerTransform = std::array<float, 12>;
+const gx::PipelineConfig* sCurrentConfig = nullptr;
+struct RacerPart {
+  gx::DrawData draw;
+  gx::PipelineConfig config;
+  wgpu::BindGroup textures;
+  std::vector<uint8_t> vertices, indices, uniforms;
+  std::array<std::vector<uint8_t>, gx::MaxIndexAttr> arrays;
+};
+struct RacerMesh {
+  RacerTransform inverse{};
+  std::vector<RacerPart> parts;
+  std::vector<RacerTransform> instances;
+  std::vector<size_t> commands;
+};
+std::unordered_map<uint32_t, RacerMesh> sRacers;
+RacerMesh* sCapturing = nullptr;
+
+struct RacerSnapshot {
+  uint64_t layout;
+  RacerTransform inverse;
+  std::vector<RacerPart> parts;
+};
+std::mutex sSnapshotLock;
+uint32_t sRaceEpoch = 0;
+std::unordered_map<uint32_t, std::shared_ptr<RacerSnapshot>> sSnapshots;
+
+extern "C" bool aurora_racer_cached(uint32_t epoch, uint32_t key) {
+  const std::lock_guard lock(sSnapshotLock);
+  return epoch == sRaceEpoch && sSnapshots.contains(key);
+}
+
+// keep the source bytes while they are hot. the mapped gpu staging buffers are write-combined.
+struct RacerBytes {
+  size_t base = 0;
+  std::vector<uint8_t> bytes;
+
+  void append(Range range, const uint8_t* src) {
+    if (!range.size) return;
+    if (bytes.empty()) base = range.offset;
+    const auto at = range.offset - base;
+    bytes.resize(at + range.size);
+    std::memcpy(bytes.data() + at, src, range.size);
+  }
+
+  bool copy(std::vector<uint8_t>& out, Range range) const {
+    if (!range.size) return true;
+    if (range.offset < base || size_t(range.offset) + range.size > base + bytes.size()) return false;
+    const auto* begin = bytes.data() + (range.offset - base);
+    out.assign(begin, begin + range.size);
+    return true;
+  }
+};
+RacerBytes sVertices, sIndices, sUniforms;
+
+// a rigid cpu mesh uses static vertex arrays and fixed materials. save the finished
+// draw after any merged strips and keep the bind group alive until submission.
+void save_racer(uint32_t key, RacerMesh& mesh) {
+  if (mesh.commands.empty() || mesh.commands.size() != mesh.parts.size()) return;
+  auto& frame = g_recorder.frame();
+  const auto& pass = frame.renderPasses[g_recorder.currentRenderPass];
+  auto snapshot = std::make_shared<RacerSnapshot>();
+  snapshot->layout = get_render_target_layout().key;
+  snapshot->inverse = mesh.inverse;
+  snapshot->parts = std::move(mesh.parts);
+  for (size_t i = 0; i < mesh.commands.size(); ++i) {
+    auto& part = snapshot->parts[i];
+    std::memcpy(&part.draw, pass.commands[mesh.commands[i]].data.draw.payload.data(), sizeof(part.draw));
+    const auto& draw = part.draw;
+    if (draw.uniformRange.size < 80 || draw.blendedDraw != UINT32_MAX) return;
+    if (draw.textureBindGroup) {
+      wgpuBindGroupAddRef(draw.textureBindGroup);
+      part.textures = wgpu::BindGroup::Acquire(draw.textureBindGroup);
+    }
+    // static index patterns live above the frame region and keep their original offset.
+    if (!sVertices.copy(part.vertices, draw.vertRange) ||
+        (draw.idxRange.offset < IndexBufferSize && !sIndices.copy(part.indices, draw.idxRange)) ||
+        !sUniforms.copy(part.uniforms, draw.uniformRange)) return;
+  }
+  const std::lock_guard lock(sSnapshotLock);
+  sSnapshots[key] = std::move(snapshot);
+}
+
+void replay_racer(uint32_t key, RacerMesh& mesh) {
+  const auto it = sSnapshots.find(key);
+  if (it == sSnapshots.end()) {
+    static uint32_t missed = 0;
+    if ((++missed & (missed - 1)) == 0) Log.warn("missing racer mesh {} ({} so far)", key, missed);
+    return;
+  }
+  auto& snapshot = *it->second;
+  mesh.inverse = snapshot.inverse;
+  auto& frame = g_recorder.frame();
+  frame.heldMeshes.push_back(it->second);
+  auto projection = gx::g_gxState.proj;
+  if constexpr (gx::UseReversedZ) projection.m2 = projection.m2 * Vec4{-1.f, -1.f, -1.f, -1.f};
+  else projection.m2 = projection.m2 + projection.m3;
+  const auto layout = get_render_target_layout();
+  for (auto& part : snapshot.parts) {
+    auto draw = part.draw;
+    if (layout.key != snapshot.layout) draw.pipeline = find_pipeline(part.config, layout, true);
+    size_t storage = 0;
+    for (const auto& a : part.arrays) storage += a.size();
+    if (!draw_space_available(part.vertices.size(), part.indices.size(), storage, part.arrays.size(), 2 * gx::MaxUniformSize)) {
+      Log.warn("insufficient staging for racer mesh {}", key);
+      return;
+    }
+    // same layout as build_uniform for triangles
+    std::memcpy(part.uniforms.data() + 16, &projection, sizeof(projection));
+    draw.vertRange = push_verts(part.vertices.data(), part.vertices.size(), 4);
+    draw.immediateData.vtxStart = draw.vertRange.offset;
+    if (!part.indices.empty()) draw.idxRange = push_indices(part.indices.data(), part.indices.size(), 4);
+    draw.uniformRange = push_uniform(part.uniforms.data(), part.uniforms.size());
+    for (size_t i = 0; i < part.arrays.size(); ++i) {
+      const auto& a = part.arrays[i];
+      if (!a.empty()) draw.immediateData.arrayStart[i] = push_storage(a.data(), a.size()).offset;
+    }
+    mesh.commands.push_back(frame.renderPasses[g_recorder.currentRenderPass].commands.size());
+    push_draw_command(make_draw_command<gx::render>(draw));
+  }
+}
+
+RacerTransform inverse_view(const float* m) {
+  RacerTransform a{
+      m[5]*m[10]-m[6]*m[9], m[2]*m[9]-m[1]*m[10], m[1]*m[6]-m[2]*m[5], 0,
+      m[6]*m[8]-m[4]*m[10], m[0]*m[10]-m[2]*m[8], m[2]*m[4]-m[0]*m[6], 0,
+      m[4]*m[9]-m[5]*m[8], m[1]*m[8]-m[0]*m[9], m[0]*m[5]-m[1]*m[4], 0};
+  const float det = m[0]*a[0] + m[1]*a[4] + m[2]*a[8];
+  for (auto& f : a) f /= det;
+  for (size_t i = 0; i < 12; i += 4) a[i+3] = -(a[i]*m[3] + a[i+1]*m[7] + a[i+2]*m[11]);
+  return a;
+}
+
+void finish_racers(RenderPass& pass) {
+  static const bool audit = std::getenv("MKW100_TEST_BATCH_AUDIT") != nullptr;
+  static const bool log = std::getenv("MKW100_TEST_BATCH_LOG") != nullptr;
+  static uint32_t passes = 0;
+  size_t submitted = 0, draws = 0, missing = 0;
+  for (auto& [key, mesh] : sRacers) {
+    if (mesh.commands.empty()) {
+      missing += mesh.instances.size();
+      mesh.instances.clear();
+      continue;
+    }
+    if (!mesh.instances.empty()) {
+      const auto bytes = mesh.instances.size() * sizeof(RacerTransform);
+      if (!draw_space_available(0, 0, bytes, 1, 0)) {
+        Log.warn("no storage for {} racer transforms", mesh.instances.size());
+        missing += mesh.instances.size();
+        mesh.instances.clear();
+        mesh.commands.clear();
+        continue;
+      }
+      const auto data = push_storage(reinterpret_cast<const uint8_t*>(mesh.instances.data()), bytes);
+      for (const size_t index : mesh.commands) {
+        auto& draw = inline_payload<gx::DrawData>(pass.commands[index].data.draw.payload.data());
+        draw.immediateData.instanceBase = data.offset / sizeof(uint32_t) + 1;
+        draw.instanceCount = static_cast<uint32_t>(mesh.instances.size());
+      }
+    }
+    pass.requireReadyPipelines = true;
+    submitted += mesh.instances.size();
+    draws += mesh.commands.size();
+    mesh.commands.clear();
+    mesh.instances.clear();
+  }
+  static uint32_t incomplete = 0;
+  const bool tell = missing != 0 && (++incomplete & (incomplete - 1)) == 0;
+  if (tell || (missing != 0 && audit) || (submitted && (audit || (log && ++passes % 60 == 0))))
+    Log.info("racer pass: {} model instances in {} gpu draws, {} without a mesh", submitted, draws, missing);
+}
+
 void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
+  finish_racers(frame.renderPasses[passIndex]);
   seal_pass(frame, passIndex);
   auto& pass = frame.renderPasses[passIndex];
   pass.captureDepthSnapshot = pass.captureDepthSnapshot && depth_peek::claim_snapshot();
@@ -604,7 +782,44 @@ void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
 
 namespace detail {
 
+bool capturing_racer() { return sCapturing && sRaceEpoch; }
+void racer_config(const gx::PipelineConfig& config) { sCurrentConfig = &config; }
+
+void racer_model(uint32_t action, uint32_t key, const float* view) {
+  if (action == 0) {
+    sCapturing = nullptr;
+    sRacers.clear();
+    if (sRaceEpoch != key) {
+      const std::lock_guard lock(sSnapshotLock);
+      sSnapshots.clear();
+      sRaceEpoch = key;
+    }
+  } else if (action == 1) {
+    sVertices.bytes.clear();
+    sIndices.bytes.clear();
+    sUniforms.bytes.clear();
+    sCapturing = &sRacers[key];
+    sCapturing->inverse = inverse_view(view);
+    sCapturing->instances.push_back({1,0,0,0, 0,1,0,0, 0,0,1,0});
+  } else if (action == 2) {
+    if (sCapturing && sRaceEpoch) save_racer(key, *sCapturing);
+    sCapturing = nullptr;
+  } else if (action == 3 || action == 4) {
+    auto& mesh = sRacers[key];
+    if (mesh.commands.empty()) replay_racer(key, mesh);
+    const auto& inv = mesh.inverse;
+    auto& transform = mesh.instances.emplace_back();
+    for (size_t i = 0; i < 12; i += 4) {
+      for (size_t j = 0; j < 4; ++j)
+        transform[i+j] = view[i]*inv[j] + view[i+1]*inv[j+4] + view[i+2]*inv[j+8];
+      transform[i+3] += view[i+3];
+    }
+  }
+}
+
 void begin_recording(FramePacket& packet, size_t frameSlot) {
+  sCapturing = nullptr;
+  sRacers.clear();
   CHECK(!g_recorder.active(), "A recording session is already active");
   if (g_recorder.normalRequested && webgpu::enable_normal_buffer()) {
     g_recorder.normalRequested = false;
@@ -684,6 +899,11 @@ RecordedFrame end_recording() {
 }
 
 void shutdown_recording() {
+  {
+    const std::lock_guard lock(sSnapshotLock);
+    sSnapshots.clear();
+    sRaceEpoch = 0;
+  }
   for (auto& pool : g_passSnapshotPools) {
     pool = {};
   }
@@ -1275,6 +1495,20 @@ bool push_encoder_task_from_fifo(EncoderTaskId type, const void* payload, size_t
 
 template <>
 void push_draw_command(gx::DrawData data) {
+  if (sCapturing && data.instanceCount == 1 && g_recorder.currentRenderPass < current_render_passes().size()) {
+    sCapturing->commands.push_back(current_render_passes()[g_recorder.currentRenderPass].commands.size());
+    if (sRaceEpoch && sCurrentConfig && !sCurrentConfig->shaderConfig.fogRangeEnabled) {
+      auto& part = sCapturing->parts.emplace_back();
+      part.config = *sCurrentConfig;
+      const auto& state = gx::g_gxState;
+      for (size_t i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
+        if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) continue;
+        const auto& array = state.arrays[i];
+        const auto* src = static_cast<const uint8_t*>(array.data);
+        if (src && array.size) part.arrays[i - GX_VA_POS].assign(src, src + array.size);
+      }
+    }
+  }
   push_draw_command(make_draw_command<gx::render>(data));
 }
 
@@ -1317,7 +1551,9 @@ Range push_verts(const uint8_t* data, size_t length, size_t alignment) {
   if (!check_recording("push_verts")) {
     return {};
   }
-  return push(current_frame_packet().verts, data, length, alignment);
+  const auto range = push(current_frame_packet().verts, data, length, alignment);
+  if (capturing_racer()) sVertices.append(range, data);
+  return range;
 }
 
 Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
@@ -1325,7 +1561,9 @@ Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
   if (!check_recording("push_indices")) {
     return {};
   }
-  return push(current_frame_packet().indices, data, length, alignment);
+  const auto range = push(current_frame_packet().indices, data, length, alignment);
+  if (capturing_racer()) sIndices.append(range, data);
+  return range;
 }
 
 Range push_uniform(const uint8_t* data, size_t length) {
@@ -1333,7 +1571,9 @@ Range push_uniform(const uint8_t* data, size_t length) {
   if (!check_recording("push_uniform")) {
     return {};
   }
-  return push(current_frame_packet().uniforms, data, length, resources().limits.minUniformBufferOffsetAlignment);
+  const auto range = push(current_frame_packet().uniforms, data, length, resources().limits.minUniformBufferOffsetAlignment);
+  if (capturing_racer()) sUniforms.append(range, data);
+  return range;
 }
 
 std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {

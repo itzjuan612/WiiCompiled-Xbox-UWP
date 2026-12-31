@@ -153,7 +153,7 @@ printf 'MKWCBUILD:STEP:validate-disc Checking the selected disc image\n'
 disc_info=$("$nodtool" info "$game") || fail 'nodtool could not read the disc image'
 game_id=$(awk '/^Game ID: / { print $3; exit }' <<<"$disc_info")
 [[ -n "$game_id" ]] || fail 'nodtool did not report the disc game ID'
-project=$(mkw_project_for_game "$workspace" "$game_id") || fail "disc $game_id is not a supported Mario Kart Wii release"
+project=$(mkw_project_for_game "$workspace" "$game_id") || fail "wrong game version: the disc is $(mkw_version_name "$game_id"). MKW100 needs $(mkw_version_name RMCP01)"
 expected_dol_sha256=$(mkw_project_pin "$project" dol)
 expected_rel_sha256=$(mkw_project_pin "$project" rel)
 [[ -n "$expected_dol_sha256" && -n "$expected_rel_sha256" ]] || fail "$project does not pin the clean $game_id digests"
@@ -182,6 +182,9 @@ rel="$stage/DATA/files/rel/StaticR.rel"
 [[ -f "$rel" ]] || fail 'nodtool extraction did not contain files/rel/StaticR.rel'
 dol_sha=$(sha256 "$dol")
 rel_sha=$(sha256 "$rel")
+if [[ $dol_sha != "$expected_dol_sha256" || $rel_sha != "$expected_rel_sha256" ]]; then
+    mkw_game_files_problem "$workspace" "$(dirname "$(dirname "$dol")")" '' '' >&2
+fi
 [[ $dol_sha == "$expected_dol_sha256" ]] || fail "main.dol does not match the clean $game_id image (expected $expected_dol_sha256, got $dol_sha)"
 [[ $rel_sha == "$expected_rel_sha256" ]] || fail "StaticR.rel does not match the clean $game_id image (expected $expected_rel_sha256, got $rel_sha)"
 

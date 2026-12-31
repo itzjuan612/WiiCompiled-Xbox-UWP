@@ -15,6 +15,7 @@
 #include "guest_small_data.h"
 #include "os_internal.h"
 #include "guest_function_imports.h"
+#include "save_state.h"
 
 // ============================================================================
 // Alarm queue helpers
@@ -28,6 +29,7 @@ namespace {
 constexpr uint32_t kAlarmPrevOffset = 0x10u;
 constexpr uint32_t kAlarmNextOffset = 0x14u;
 thread_local int g_alarmProcessDepth = 0;
+MKW_SAVE_STATE(g_alarmProcessDepth);  // the game thread's
 
 struct AlarmProcessScope {
     AlarmProcessScope() { ++g_alarmProcessDepth; }

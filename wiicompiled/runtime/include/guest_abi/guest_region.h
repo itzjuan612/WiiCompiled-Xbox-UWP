@@ -13,6 +13,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "guest_abi/rr_versions.h"
+
 namespace GuestRegion {
 
 enum class Id : uint8_t {
@@ -105,10 +107,24 @@ namespace GuestRegion {
 
 inline Id Current() noexcept { return static_cast<Id>(kMkwGuestRegion); }
 
+[[noreturn]] void FatalUnknownAddress(uint32_t pal) noexcept;
+
+// For hand-written registrations, which name the PAL address. mkw100: a Retro Rewind address
+// names Retro Rewind 6.13.5's (guest_abi/rr_versions.h) and moves to the running build's first.
+inline uint32_t Translate(uint32_t pal) noexcept {
+    const Mapping mapping = Map(RrVersions::Map(pal), Current());
+    if (!mapping.found) {
+        FatalUnknownAddress(pal);
+    }
+    return mapping.address;
+}
+
 template <uint32_t Pal>
 inline uint32_t Address() noexcept {
     constexpr Row row = RowOf(Pal);
-    if constexpr (row.address[1] == Pal && row.address[2] == Pal) {
+    if constexpr (RrVersions::InModule(Pal)) {
+        return Translate(Pal);
+    } else if constexpr (row.address[1] == Pal && row.address[2] == Pal) {
         return Pal;
     } else {
         return row.In(Current());
@@ -123,16 +139,6 @@ inline bool Is(uint32_t target) noexcept {
            target == row.In(Current());
 }
 
-[[noreturn]] void FatalUnknownAddress(uint32_t pal) noexcept;
-
-// For hand-written registrations, which name the PAL address.
-inline uint32_t Translate(uint32_t pal) noexcept {
-    const Mapping mapping = Map(pal, Current());
-    if (!mapping.found) {
-        FatalUnknownAddress(pal);
-    }
-    return mapping.address;
-}
 
 struct Facts {
     const char* gameId;

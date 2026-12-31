@@ -2,6 +2,7 @@
 #include "guest_abi/guest_region.h"
 
 #include "memory.h"
+#include "save_state.h"
 
 #include <array>
 #include <atomic>
@@ -54,6 +55,7 @@ uint32_t g_soundPlayerArray = 0;
 std::array<float, kSoundPlayerCount> g_requestedSoundPlayerVolumes{};
 std::array<float, kSoundPlayerCount> g_lastAppliedSoundPlayerVolumes{};
 std::array<bool, kSoundPlayerCount> g_haveSoundPlayerVolumes{};
+MKW_SAVE_STATE(g_soundPlayerArray, g_requestedSoundPlayerVolumes, g_lastAppliedSoundPlayerVolumes, g_haveSoundPlayerVolumes);
 
 uint32_t FloatBits(float value) noexcept {
     static_assert(sizeof(float) == sizeof(uint32_t));

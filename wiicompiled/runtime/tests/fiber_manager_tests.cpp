@@ -6,6 +6,7 @@
 #include <thread>
 #include "hle_stubs.h"
 #include "memory_slow_test_support.h"
+#include "race_recorder.h"
 
 // Count native stack lifetimes while exercising the platform's real handoff.
 #define HostContext FiberTestBackend
@@ -15,8 +16,11 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 extern "C" void OSExitThread_HLE_801aa0f0(CpuContext*);
 extern "C" void OSCancelThread_HLE_801aa1d4(CpuContext*);
@@ -26,6 +30,7 @@ bool NandProcessPendingCallbacks(CpuContext*, int);
 void LogNandError(const char*, const char*, ...) { std::abort(); }
 
 extern "C" const uint8_t kMkwGuestRegion = 0;
+extern "C" const uint8_t kMkwRetroRewindBuild = 0;
 extern "C" uint32_t PPC_Cntlzw(uint32_t value) { return PPC_CntlzwInline(value); }
 
 namespace {
@@ -765,11 +770,132 @@ void TestNullAmbientAndSameFiber()
     CHECK(OS_HLE_InterruptsEnabled());
     CHECK(g_liveStacks.empty());
 }
+
+// Save states: main and a worker go on from where they were when the state was kept, though both have gone further since.
+const void* g_mainTop = nullptr;
+int g_savesReturned = 0;
+bool g_stateKept = false;
+decltype(g_memory) g_keptMemory{};
+CpuContext g_keptCpu{};
+
+void CountingWorker(CpuContext* cpu)
+{
+    for (volatile int step = 1; step < 4; step = step + 1) {  // on the stack that is copied
+        g_stage = step;
+        Switch(kMain, cpu);
+    }
+    g_stage = 4;
+    cpu->gpr[3] = kExitValue;
+}
+
+void KeepState()
+{
+    g_stateKept = Manager::SaveStateTake(g_mainTop);
+    g_keptMemory = g_memory;
+    g_keptCpu = g_cpu;
+}
+
+void PutStateBack()
+{
+    Manager::SaveStatePut();
+    g_memory = g_keptMemory;
+    g_cpu = g_keptCpu;
+}
+
+[[gnu::noinline]] void KeepAndPutBack()
+{
+    Switch(kWorker, &g_cpu);
+    CHECK(g_stage == 1);
+    const uint64_t threads = Manager::SaveStateThreads();
+    CHECK(Manager::SaveStateBusy() == nullptr);
+    CHECK(Manager::SaveStateBeside(KeepState));
+    ++g_savesReturned;  // once for the save, and once more for the load
+    CHECK(g_stateKept == FiberTestBackend::CanCopy());
+    CHECK(TryGetCpuContext() == &g_cpu);
+    CHECK(Manager::SaveStateThreads() == threads);
+    Switch(kWorker, &g_cpu);
+    CHECK(g_stage == 2);
+    if (g_stateKept && g_savesReturned == 1) {
+        Switch(kWorker, &g_cpu);
+        CHECK(g_stage == 3);
+        Manager::SaveStateBeside(PutStateBack);
+        CHECK(false);  // it goes on after the save
+    }
+    CHECK(g_savesReturned == (g_stateKept ? 2 : 1));
+    Switch(kWorker, &g_cpu);
+    CHECK(g_stage == 3);
+    Enqueue(kMain);
+    Switch(kWorker, &g_cpu);
+    CHECK(g_stage == 4);
+    CHECK(Manager::IsTerminated(kWorker));
+    CHECK(Manager::SaveStateThreads() != threads);
+    Manager::SaveStateDrop();
+}
+
+void TestSaveState()
+{
+    Fixture fixture;
+#if (defined(_WIN32) && defined(__x86_64__)) || (defined(__APPLE__) && defined(__aarch64__))
+    CHECK(FiberTestBackend::CanCopy());
+#else
+    CHECK(!FiberTestBackend::CanCopy());  // not written for the others: no state, and the game goes on
+#endif
+    g_savesReturned = 0;
+    Register(kEntry, CountingWorker);
+    Create(kWorker, kEntry, 0, 3);
+    volatile char top = 0;
+    g_mainTop = const_cast<const char*>(&top);
+    KeepAndPutBack();
+    g_mainTop = nullptr;
+}
 } // namespace
 
 namespace HostContext {
 using Handle = void*;
 using Entry = void (*)(void*);
+struct Copied {  // as in host_context.h, which has the other name here
+    Handle context = nullptr;
+    std::uintptr_t from = 0;
+    std::vector<unsigned char> stack;
+    std::vector<unsigned char> registers;
+};
+bool Copy(Handle handle, const void* top, Copied& out)
+{
+    FiberTestBackend::Copied copied;
+    if (!FiberTestBackend::Copy(handle, top, copied)) return false;
+    out = {copied.context, copied.from, std::move(copied.stack), std::move(copied.registers)};
+    return true;
+}
+void PutBack(const Copied& copied)
+{
+    FiberTestBackend::PutBack({copied.context, copied.from, copied.stack, copied.registers});
+}
+struct Place {
+    std::string name;
+    std::uintptr_t from = 0;
+    std::uint64_t size = 0;
+    std::uint64_t stamp = 0;
+};
+struct Move {
+    std::uintptr_t from = 0;
+    std::uint64_t size = 0;
+    std::uintptr_t by = 0;
+};
+Place StackOf(Handle handle)
+{
+    const FiberTestBackend::Place place = FiberTestBackend::StackOf(handle);
+    return {place.name, place.from, place.size, place.stamp};
+}
+bool CanPutMoved(const Copied& copied, Handle handle, const void* top)
+{
+    return FiberTestBackend::CanPutMoved({copied.context, copied.from, copied.stack, copied.registers}, handle, top);
+}
+void PutMoved(const Copied& copied, Handle handle, const void* top, const std::vector<Move>& moves)
+{
+    std::vector<FiberTestBackend::Move> same;
+    for (const Move& move : moves) same.push_back({move.from, move.size, move.by});
+    FiberTestBackend::PutMoved({copied.context, copied.from, copied.stack, copied.registers}, handle, top, same);
+}
 bool InitializeScheduler(Handle* scheduler) { return FiberTestBackend::InitializeScheduler(scheduler); }
 void ShutdownScheduler(Handle scheduler) { FiberTestBackend::ShutdownScheduler(scheduler); }
 Handle Create(size_t size, Entry entry, void* argument)
@@ -791,6 +917,72 @@ void Destroy(Handle handle)
 }
 void Switch(Handle target) { FiberTestBackend::Switch(target); }
 } // namespace HostContext
+
+// States on disk: the worker has ended and its stack is gone, so it goes on from its first yield on another one.
+#include "fiber_state.h"
+
+namespace {
+Fiber::GuestThreadsKept g_threadsKept;
+std::vector<HostContext::Place> g_placesKept;
+std::vector<HostContext::Move> g_threadMoves;
+
+void TakeStateOut()
+{
+    g_stateKept = Manager::SaveStateTakeOut(g_mainTop, g_threadsKept, g_placesKept);
+    g_keptMemory = g_memory;
+    g_keptCpu = g_cpu;
+}
+
+void PutStateIn()
+{
+    Manager::SaveStatePutIn(g_threadsKept, g_mainTop, g_threadMoves);
+    g_memory = g_keptMemory;
+    g_cpu = g_keptCpu;
+}
+
+[[gnu::noinline]] void TakeOutAndPutIn()
+{
+    Switch(kWorker, &g_cpu);
+    CHECK(g_stage == 1);
+    CHECK(Manager::SaveStateBeside(TakeStateOut));
+    ++g_savesReturned;
+    CHECK(g_stateKept == FiberTestBackend::CanCopy());
+    CHECK(TryGetCpuContext() == &g_cpu);
+    Switch(kWorker, &g_cpu);
+    CHECK(g_stage == 2);
+    Switch(kWorker, &g_cpu);
+    CHECK(g_stage == 3);
+    Enqueue(kMain);
+    Switch(kWorker, &g_cpu);
+    CHECK(g_stage == 4);
+    CHECK(Manager::IsTerminated(kWorker));
+    if (g_stateKept && g_savesReturned == 1) {
+        std::vector<HostContext::Place> now;
+        CHECK(Manager::SaveStateMakeRoom(g_threadsKept, g_mainTop, now) == nullptr);
+        CHECK(now.size() == g_placesKept.size());
+        for (size_t i = 0; i < now.size(); ++i) {
+            CHECK(now[i].name == g_placesKept[i].name);
+            const HostContext::Place& before = g_placesKept[i];
+            g_threadMoves.push_back({before.from, before.size, now[i].from + now[i].size - (before.from + before.size)});
+        }
+        Manager::SaveStateBeside(PutStateIn);
+        CHECK(false);  // it goes on after the save
+    }
+    CHECK(g_savesReturned == (g_stateKept ? 2 : 1));
+}
+
+void TestSaveStateOnDisk()
+{
+    Fixture fixture;
+    g_savesReturned = 0;
+    Register(kEntry, CountingWorker);
+    Create(kWorker, kEntry, 0, 3);
+    volatile char top = 0;
+    g_mainTop = const_cast<const char*>(&top);
+    TakeOutAndPutIn();
+    g_mainTop = nullptr;
+}
+} // namespace
 
 CpuContext& GetPersistentCpuContext() { return g_cpu; }
 const TranslatedFunctionInfo* TranslatedFunctionRegistry::FindByAddressPtr(uint32_t address)
@@ -910,9 +1102,16 @@ Entry BaseTranslation(uint32_t address)
 } // namespace GuestFunctions
 void VI_HLE_ForceRetrace(CpuContext*) {}
 void VI_HLE_PollRetrace(CpuContext*) {}
+void VI_HLE_IdlePollRetrace(CpuContext*) {}
 void VI_HLE_WaitForNextRetracePoll() { std::abort(); }
 bool VI_HLE_IsAdvancingRetrace() { return false; }
 void Audio_HLE_Poll(CpuContext*) {}
+uint32_t Audio_HLE_BlocksDelivered() { return 0; }
+bool RaceRecorder::SoundFollowsRace() { return false; }
+namespace KartWorkers {
+int CurrentThread() { return -1; }
+uint32_t CurrentKart() { return 0; }
+}
 
 int main()
 {
@@ -933,6 +1132,8 @@ int main()
     TestDisabledSchedulerFallback(false);
     TestDisabledSchedulerFallback(true);
     TestNullAmbientAndSameFiber();
+    TestSaveState();
+    TestSaveStateOnDisk();
     TestHostCall(true);
     TestHostCall(false);
     OsHostCall::Shutdown();

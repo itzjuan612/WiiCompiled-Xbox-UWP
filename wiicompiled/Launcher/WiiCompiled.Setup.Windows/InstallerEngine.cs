@@ -960,9 +960,8 @@ internal sealed class InstallerEngine
 
         if (mismatches.Count > 0)
             throw new InvalidDataException(
-                $"The disc is {release.GameId} but its game data does not match the supported clean revision: " +
-                string.Join("; ", mismatches) + ". " +
-                "Patched or otherwise modified game code cannot be installed safely.");
+                GameFilesProblem.WrongFiles(release.GameId, dataRoot) + " Details: " +
+                string.Join("; ", mismatches) + ".");
     }
 
     private static void ValidateInstallDirectory(string path) =>

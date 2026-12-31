@@ -42,6 +42,8 @@ void Stop();
 // Stops without running queued work; bounded, for fatal exits.
 void Abandon();
 
+inline constinit bool g_vtxDescUnknown = true;
+
 inline bool Active() noexcept { return detail::g_active.load(std::memory_order_relaxed); }
 inline bool OnWorker() noexcept { return detail::t_onWorker; }
 // True when a GX entry point on this thread must be recorded instead of executed.

@@ -34,6 +34,7 @@ void observe_copy(TextureHandle target, ClipRect rect, bool clearColor, bool cle
 
 extern "C" {
 const uint8_t kMkwGuestRegion = 0;
+const uint8_t kMkwRetroRewindBuild = 0;
 int g_gxFrameCount = 0;
 }
 TexCopyState g_texCopyState;

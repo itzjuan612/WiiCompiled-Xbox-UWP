@@ -4,6 +4,7 @@
 #include "isa/ppc_isa_cr.h"
 #include "memory.h"
 #include "runtime_log.h"
+#include "save_state.h"
 #include "silent_abort.h"
 #include "timebase_contract.h"
 
@@ -86,13 +87,19 @@ uint64_t InitialTimeBase()
 }
 
 const uint64_t g_timeBaseOrigin = InitialTimeBase();
+// Save states: a race that is put back goes on at its own time. The game's alarms and timers count on it.
+uint64_t g_timeBaseBack = 0, g_timeBaseKept = 0;
 
 uint64_t GetTimeBase() {
     const auto elapsed = std::chrono::steady_clock::now() - g_timeBaseStart;
     const auto nanoseconds =
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
-    return g_timeBaseOrigin + TimeBaseContract::NanosecondsToTicks(static_cast<uint64_t>(nanoseconds));
+    return g_timeBaseOrigin + TimeBaseContract::NanosecondsToTicks(static_cast<uint64_t>(nanoseconds)) - g_timeBaseBack;
 }
+
+MKW_SAVE_STATE(g_sprShadow, g_reservationAddr, g_hasReservation);
+MKW_SAVE_STATE_KEPT(g_timeBaseKept);
+MKW_SAVE_STATE_PART("clock", nullptr, [] { g_timeBaseKept = GetTimeBase(); }, [] { g_timeBaseBack += GetTimeBase() - g_timeBaseKept; });
 
 constexpr uint32_t kFpscrFx = 1u << 31;
 constexpr uint32_t kFpscrFex = 1u << 30;

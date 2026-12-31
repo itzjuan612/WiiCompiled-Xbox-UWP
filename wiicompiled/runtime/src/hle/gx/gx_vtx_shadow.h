@@ -411,7 +411,7 @@ public:
     }
 
 private:
-    static constexpr uint32_t kSets = 2048;
+    static constexpr uint32_t kSets = 8192;
     static constexpr uint32_t kWays = 2;
 
     static uint32_t Set(uint32_t addr, uint32_t size) {

@@ -12,6 +12,8 @@
 #include "aurora/gfx.h"
 #include <SDL3/SDL.h>
 #include "perf_stats.h"
+#include "race_recorder.h"
+#include "save_state.h"
 #include "late_tick_start.h"
 
 #include <dolphin/vi.h>
@@ -34,6 +36,7 @@
 #endif
 
 #include <aurora/aurora.h>
+#include <aurora/gfx.h>
 
 // Forward declaration for OSWakeupThread - used to wake threads on VI retrace queue
 extern "C" void OSWakeupThread_HLE_801aaaa4(CpuContext* ctx);
@@ -56,6 +59,17 @@ namespace {
 
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
+
+// mkw100 lockstep (M1b), see VI_HLE_EnableLockstep in hle_stubs.h.
+std::atomic<bool> s_lockstep{false};
+// Retraces earned by presented frames and not yet delivered.
+std::atomic<uint32_t> s_lockstepCredits{0};
+// Retraces delivered by the stall fallback instead of a credit.
+std::atomic<uint32_t> s_lockstepFallbacks{0};
+// A guest idle this long past a retrace boundary with no credit is waiting on a retrace that no
+// present will earn (a frame without GXCopyDisp), so one is delivered anyway and counted. 250 ms
+// is 15 retraces: no race frame idles that long, so in a race this never fires.
+constexpr auto kLockstepStallFallback = 250ms;
 
 constexpr uint32_t kGuestGxRenderModeCopyBytes = 0x39;
 
@@ -137,6 +151,21 @@ struct ViState {
 
 std::mutex g_viMutex;
 ViState g_vi;
+
+// Save states: the next retrace comes a whole interval after the load.
+ViState g_viKept;
+void KeepViState() {
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    g_viKept = g_vi;
+}
+void PutViStateBack() {
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    g_vi = g_viKept;
+    g_vi.lastRetrace = Clock::now();
+}
+MKW_SAVE_STATE(s_lockstepCredits);
+MKW_SAVE_STATE_KEPT(g_viKept);  // but for its time point, which a load sets anew, it is just bytes
+MKW_SAVE_STATE_PART("video timing", nullptr, KeepViState, PutViStateBack);
 
 
 // Guest-side state addresses used by the SDK's VI globals.
@@ -271,12 +300,20 @@ static std::atomic<bool> s_inAdvanceRetrace{false};
 // end the freshly pre-warmed empty frame and show it as a black frame group.
 static std::atomic<bool> s_presentSequenceActive{false};
 
+// A guest thread may wait inside of both, see SwitchToThread.
+MKW_SAVE_STATE(s_inAdvanceRetrace, s_presentSequenceActive);
+
+// The next retrace is due as soon as the guest idles, see VI_HLE_RetraceWhenIdle. Game thread only.
+bool s_retraceWhenIdle = false;
+MKW_SAVE_STATE(s_retraceWhenIdle);
+
 void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool serviceAurora) {
     // Prevent re-entry - this can happen if OSWakeupThread triggers SelectThread
     // which goes idle and calls ProcessTimerEvents again
     if (s_inAdvanceRetrace.exchange(true)) {
         return;
     }
+    s_retraceWhenIdle = false;
     
     uint32_t preCb = 0;
     uint32_t postCb = 0;
@@ -394,6 +431,11 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
 
 bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)
 {
+    // Lockstep delivers retraces only from the idle loop (VI_HLE_IdlePollRetrace); a busy-point
+    // poll mid-frame is exactly the wall-clock delivery lockstep exists to remove.
+    if (s_lockstep.load(std::memory_order_acquire)) {
+        return false;
+    }
     bool advancedAny = false;
 
     for (int catchUpCount = 0; catchUpCount < maxToProcess; ++catchUpCount) {
@@ -431,6 +473,76 @@ void VI_HLE_ForceRetrace(CpuContext* ctx) {
         target = g_vi.lastRetrace + g_vi.retraceInterval;
     }
     AdvanceRetrace(ctx, target, true);
+}
+
+void VI_HLE_EnableLockstep() {
+    if (!s_lockstep.exchange(true, std::memory_order_acq_rel)) {
+        // The frame in flight was presented before lockstep existed and earned nothing; without
+        // this credit its retrace waited out the stall fallback (measured: once per run).
+        s_lockstepCredits.fetch_add(1, std::memory_order_acq_rel);
+        RT_LOGF("vi", "lockstep enabled: one retrace per presented frame\n");
+    }
+}
+
+void VI_HLE_SetTurbo(bool on) {
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    EnsureInitializedLocked();
+    g_vi.retraceInterval = on ? std::chrono::microseconds(1000) : IntervalForFormat(g_vi.tvFormat);
+    // From now on: no burst of the retraces a longer period "missed".
+    g_vi.lastRetrace = Clock::now();
+    RT_LOGF("vi", "turbo %s: a retrace every %lld us\n", on ? "on" : "off", (long long)g_vi.retraceInterval.count());
+}
+
+bool VI_HLE_TurboEnabled() {
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    return g_vi.initialized && g_vi.retraceInterval == std::chrono::microseconds(1000);
+}
+
+bool VI_HLE_LockstepEnabled() {
+    return s_lockstep.load(std::memory_order_acquire);
+}
+
+// For a guest that is about to wait for a retrace though its frame is late already.
+void VI_HLE_RetraceWhenIdle() {
+    if (!s_lockstep.load(std::memory_order_acquire)) s_retraceWhenIdle = true;
+}
+
+void VI_HLE_IdlePollRetrace(CpuContext* ctx) {
+    if (!s_lockstep.load(std::memory_order_acquire)) {
+        VI_HLE_PollRetrace(ctx);
+        if (s_retraceWhenIdle) {
+            // The clock's own retraces stay where they are.
+            Clock::time_point last;
+            {
+                std::lock_guard<std::mutex> lock(g_viMutex);
+                last = g_vi.lastRetrace;
+            }
+            AdvanceRetrace(ctx, last, true);
+        }
+        return;
+    }
+    Clock::time_point target;
+    {
+        std::lock_guard<std::mutex> lock(g_viMutex);
+        if (!g_vi.initialized) {
+            return;
+        }
+        target = g_vi.lastRetrace + g_vi.retraceInterval;
+    }
+    uint32_t credits = s_lockstepCredits.load(std::memory_order_acquire);
+    while (credits != 0 &&
+           !s_lockstepCredits.compare_exchange_weak(credits, credits - 1, std::memory_order_acq_rel)) {
+    }
+    if (credits == 0) {
+        if (Clock::now() < target + kLockstepStallFallback) {
+            return;
+        }
+        const uint32_t fallbacks = s_lockstepFallbacks.fetch_add(1, std::memory_order_relaxed) + 1;
+        RT_LOGF("vi", "lockstep stall fallback #%u: delivering a retrace no present earned\n", fallbacks);
+    }
+    // The stamp only records when this retrace happened; lockstep never compares it to a deadline
+    // except for the stall fallback above.
+    AdvanceRetrace(ctx, std::max(target, Clock::now()), true);
 }
 
 bool VI_HLE_IsAdvancingRetrace() {
@@ -500,11 +612,13 @@ namespace {
 // against the VI timeline, not a second clock: it only answers "did a retrace
 // already elapse while this frame was being produced?". Producer-thread only.
 uint32_t s_lastPacedRetraceCount = ~0u;
+MKW_SAVE_STATE(s_lastPacedRetraceCount);
 
 // Last presentation anchor handed to Aurora, in nanoseconds on the VI retrace
 // grid. Guarantees consecutive sealed frames never share an anchor (see the
 // comment at the stamping site). Producer-thread only, like the memo above.
 uint64_t s_lastPresentAnchorNanos = 0;
+thread_local Clock::time_point s_raceFrameStart{};
 
 // Sleeps to the same VI retrace boundary VIWaitForRetrace targets, servicing alarms every 1 ms so audio
 // DMA and timers keep running, then delivers that retrace so guest logic starts exactly on the grid.
@@ -585,6 +699,19 @@ void HoldForLateTickStart(uint32_t retracesElapsed) {
 
 } // namespace
 
+// two game ticks share one display deadline. carry small overruns into the next frame.
+void VI_HLE_PaceLargeRace() {
+    static thread_local Clock::time_point deadline{};
+    const auto now = Clock::now();
+    Audio_HLE_PollDeferred();
+    if (now > deadline + 100ms) deadline = now;
+    HoldUntil(deadline);
+    s_raceFrameStart = deadline;
+    VI_HLE_ProcessRetracesDeferred(2);
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    deadline += 2 * g_vi.retraceInterval;
+}
+
 // Single owner of the Aurora frame presentation sequence: seals the active frame, optionally paces the
 // producer to the VI retrace boundary, and pre-warms the next frame. Paced from GXCopyDisp; unpaced for
 // the retrace-context black/boot present path in AdvanceRetrace.
@@ -646,6 +773,12 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         // heavy scene at e.g. 50 fps instead of hard 30.
         retracesElapsed = retraceCount - s_lastPacedRetraceCount;
         paceThisFrame = retracesElapsed == 0;
+        if (s_lockstep.load(std::memory_order_acquire)) {
+            // The frame earns its retrace instead of sleeping to a wall-clock boundary: the guest
+            // gets it as soon as it idles, so lockstep runs as fast as the host can produce frames.
+            s_lockstepCredits.fetch_add(1, std::memory_order_acq_rel);
+            paceThisFrame = false;
+        }
         s_lastPacedRetraceCount = retraceCount;
         // aurora_report_producer_paced needs a different signal than the pace-wait above: the guest
         // self-paces via VIWaitForRetrace, so one retrace per produced frame is the healthy locked-60
@@ -655,6 +788,14 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         timing.retracesElapsed = retracesElapsed;
         timing.slackMs = std::chrono::duration<float, std::milli>(paceDeadline - sequenceStart).count();
         aurora_report_producer_paced(!timing.missedRetrace);
+        // give the render worker the same two-retrace grid as the simulation.
+        if (s_raceFrameStart != Clock::time_point{} && !aurora_get_frame_interpolation_fps()) {
+            intervalNanos *= 2;
+            baseNanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                s_raceFrameStart.time_since_epoch()).count();
+            s_lastPresentAnchorNanos = 0;
+        }
+        s_raceFrameStart = {};
         // advance at least one tick even if two frames finish before the same retrace.
         uint64_t anchorNanos = baseNanos + intervalNanos;
         if (s_lastPresentAnchorNanos != 0 && anchorNanos <= s_lastPresentAnchorNanos) {
@@ -671,6 +812,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         aurora_set_present_schedule(0, 0);
     }
 
+    RaceRecorder::BeforePresent(presentedXfb);
     const auto endFrameStart = Clock::now();
     // A paced present is GXCopyDisp's: the guest's next GXDrawDone is where it waits for the GPU.
     const bool beginDeferred = EndAuroraFrame(/*deferSync=*/paceToRetrace);

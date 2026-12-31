@@ -154,7 +154,7 @@ copy_clean "$script_dir/sync-workspace.command" "$resources/sync-workspace.comma
 # output directories, local disc extraction, and developer-only packaging.
 mkdir -p "$resources/workspace"
 # No translator/ sources: setup.command and wiicompiled-setup both run the bundled Translator.Cli.
-for source in aurora-main projects runtime; do
+for source in aurora-main patches projects runtime; do
     [[ -d "$workspace/$source" ]] || fail "required workspace directory is missing: $source"
     [[ "$source" != aurora-main || -f "$workspace/$source/CMakeLists.txt" ]] ||
         fail "aurora-main is empty; run git submodule update --init --recursive"

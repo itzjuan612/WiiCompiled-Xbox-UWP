@@ -106,6 +106,15 @@ void InvalidateEfbCopyDestinationsForRange(uint32_t addr, uint32_t size) {
     }
 }
 
+std::vector<std::pair<uint32_t, uint32_t>> GxCopies::List() {
+    std::lock_guard<std::mutex> guard(g_efbCopyDestinationsMutex);
+    return {g_efbCopyDestinations.begin(), g_efbCopyDestinations.end()};
+}
+
+void GxCopies::Retire(uint32_t address, uint32_t size) {
+    GxWorker::Run([address, size] { InvalidateEfbCopyDestinationsForRange(address, size); });
+}
+
 // ============================================================================
 // Display Copy Source/Destination
 // ============================================================================

@@ -49,6 +49,7 @@ int TestRecvFrom(NetworkHle::NativeSocket fd, char* data, int length, int flags,
 #include "../src/hle/net/network_deferred.cpp"
 
 extern "C" const uint8_t kMkwGuestRegion = 0;
+extern "C" const uint8_t kMkwRetroRewindBuild = 0;
 Memory::AccessViolation::AccessViolation(uint32_t address, size_t length, std::string_view reason)
     : std::runtime_error(std::string(reason)), address_(address), length_(length), reason_(reason) {}
 bool Memory::Contains(uint32_t address, size_t length) {

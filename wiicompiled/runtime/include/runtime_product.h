@@ -3,6 +3,8 @@
 #include <span>
 #include <string_view>
 
+namespace RecompMod { bool HasGeckoCodes(); }
+
 namespace RuntimeProduct {
 
 enum class Kind {
@@ -24,8 +26,10 @@ const Descriptor& Active() noexcept;
 std::span<const unsigned char> IconPng() noexcept;
 #endif
 
+// The mod product, whatever its pack. mkw100: with only the player's own Gecko codes built in it is the
+// base game in every other way (docs/mkw100/gecko-codes.md), so it counts as that.
 inline bool IsRetroRewind() noexcept {
-    return Active().kind == Kind::RetroRewind;
+    return Active().kind == Kind::RetroRewind && !RecompMod::HasGeckoCodes();
 }
 
 } // namespace RuntimeProduct

@@ -254,6 +254,9 @@ struct FramePacket {
   std::shared_ptr<void> stagingToken;
   wgpu::CommandEncoder encoder;
   std::vector<AfterSubmitCallback> afterSubmitCallbacks;
+  // Racer meshes this frame draws, kept until it is submitted. Only the recording thread adds to this list: the one above belongs
+  // to the render worker, which adds to it while the frame is still being recorded.
+  std::vector<std::shared_ptr<void>> heldMeshes;
   uint64_t frameId = 0;
   uint32_t frameIndex = 0;
   AuroraStats stats{};

@@ -113,6 +113,8 @@ typedef struct {
 } AuroraPresentSample;
 
 const AuroraStats* aurora_get_stats();
+// mkw100: how full the fullest geometry buffer was in the last encoded frame, 0 to 1.
+float aurora_get_frame_buffer_use();
 float aurora_get_fps();
 void aurora_get_present_timing(AuroraPresentTiming* timing);
 // Copies up to `capacity` of the most recent presents, oldest first; returns how many were copied.
@@ -125,6 +127,27 @@ uint64_t aurora_get_late_interpolation_slots();
 // A vblank time (may lie ahead) and the refresh period of the window's display, steady clock ns, as
 // reported right now. False where there is no report.
 bool aurora_get_display_vblank(uint64_t* vblankNanos, uint64_t* periodNanos);
+
+// mkw100: the functions that our patches add are there (runtime/include/aurora_extras.h).
+#define AURORA_MKW100 1
+// mkw100: race recording (lib/gfx/capture.cpp). The finished picture of a frame, without the overlay, in memory:
+// NV12, BT.709 with the video range (16 to 235).
+typedef struct {
+  const uint8_t* data; // height rows of luma, then height / 2 rows of chroma pairs; NULL if it could not be copied
+  uint32_t stride;     // bytes from one row to the next, in both
+  uint32_t width;      // even, and the same for a whole series
+  uint32_t height;
+  uint64_t stamp;      // as given to aurora_capture_frame
+} AuroraCapturedFrame;
+// Called once for every captured frame, in order, on the render thread. Taking long in it holds the game back.
+typedef void (*AuroraCaptureCallback)(const AuroraCapturedFrame* frame, void* user);
+// Starts a series: pictures as large as the game's picture is drawn or shown at the first one, whichever is more,
+// at most maxWidth x maxHeight.
+void aurora_begin_capture(AuroraCaptureCallback callback, void* user, uint32_t maxWidth, uint32_t maxHeight);
+// The next frame that ends is captured.
+void aurora_capture_frame(uint64_t stamp);
+// Any thread: keeps the callbacks coming while no more frames are drawn.
+void aurora_poll_captures();
 
 // Interpolation health: the per-frame fields describe the last frame, the counters accumulate
 // since it was configured.

@@ -1013,10 +1013,14 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
         .maxTextureArrayLayers = supportedLimits.maxTextureArrayLayers == 0 ? WGPU_LIMIT_U32_UNDEFINED
                                                                             : supportedLimits.maxTextureArrayLayers,
         .maxStorageBuffersPerShaderStage = 2,
+        // mkw100: past 2048 racers the storage buffer (192 MiB) is past WebGPU's 128 MiB default.
+        .maxStorageBufferBindingSize = supportedLimits.maxStorageBufferBindingSize,
         .minUniformBufferOffsetAlignment =
             supportedLimits.minUniformBufferOffsetAlignment < 64 ? 64 : supportedLimits.minUniformBufferOffsetAlignment,
         .minStorageBufferOffsetAlignment =
             supportedLimits.minStorageBufferOffsetAlignment < 16 ? 16 : supportedLimits.minStorageBufferOffsetAlignment,
+        // mkw100: the staging buffers hold every per-frame buffer (312 MiB), past WebGPU's 256 MiB default.
+        .maxBufferSize = supportedLimits.maxBufferSize,
         .maxImmediateSize = sizeof(gx::DrawImmediateData),
     };
     Log.info(

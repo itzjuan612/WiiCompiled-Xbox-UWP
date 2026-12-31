@@ -63,6 +63,10 @@
 #include "abi_bridge.h"
 #include "audio_backend.h"
 #include "boot_race.h"
+#include "local_vs.h"
+#include "hle/netplay.h"
+#include "runtime_exit.h"
+#include "guest_abi/access_trace.h"
 #include "guest_abi/guest_region.h"
 #include "guest_flat_memory.h"
 #include "gx_guest_write.h"
@@ -85,10 +89,12 @@
 #include "linux_graphics_retry.h"
 #endif
 #include "runtime_product.h"
+#include "save_state.h"
 #include "recomp_mod_loader.h"
 #include <aurora/aurora.h>
 #include <SDL3/SDL_hints.h>
 #include <aurora/gfx.h>
+#include "aurora_extras.h"
 #include <dolphin/gx/GXAurora.h>
 #include <dolphin/vi.h>
 #if !defined(_WIN32)
@@ -194,6 +200,7 @@ private:
 } // namespace
 
 extern const char* const kMkwSetupVersion;
+extern const char* const kMkw100Version;
 
 namespace {
 
@@ -538,6 +545,8 @@ void InitializeProcessTranscript(int argc, char** argv) {
 #endif
         state.file << "[runtime] WiiCompiled "
                    << (setupVersion.empty() ? "version unknown" : setupVersion) << "\n";
+        state.file << "[runtime] MKW100 "
+                   << (*kMkw100Version ? kMkw100Version : "version unknown") << "\n";
         state.file << "[runtime] process transcript started\n";
         state.file << "[runtime] pid=" << pid << "\n";
         // omit the executable path, which can use the windows ansi code page
@@ -1381,6 +1390,10 @@ LONG CALLBACK SehLogger(EXCEPTION_POINTERS* info) {
         (info->ExceptionRecord->ExceptionCode & 0x20000000u) != 0) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    // Codes without the error bit are no crashes: Windows' own code raises plain error numbers and handles them itself (0x6BF, "the
+    // remote procedure call failed", as a recorded race closed: a fatal error window after the video was complete, 23.12.2026).
+    // What nobody handles still reaches UnhandledSehFilter.
+    if ((info->ExceptionRecord->ExceptionCode & 0x80000000u) == 0) return EXCEPTION_CONTINUE_SEARCH;
     if (g_suppressSehReporting && g_sehJumpTarget) {
         g_sehLastExceptionCode = info->ExceptionRecord->ExceptionCode;
         g_sehLastExceptionAddress = reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress);
@@ -1738,6 +1751,22 @@ static void TerminateHandler() {
     std::_Exit(EXIT_FAILURE);
 }
 
+// Teardown for RuntimeMain's error paths, which can run before any subsystem started.
+// Every step is a no-op on a subsystem that never started except aurora_shutdown: it
+// dereferences renderer state that only aurora_initialize creates, so a startup error
+// used to fault there (read at 0xB0) and leave a crash report after its own message.
+static void ShutDownAfterRuntimeError() {
+    Fiber::GuestFiberManager::Shutdown();
+    WindowPlacementPersistence::Flush(true);
+    Wiimote::Shutdown();
+    if (g_auroraInitialized.load(std::memory_order_acquire)) {
+        GxWorker::Stop();
+        aurora_shutdown();
+    }
+    DiscordPresence::Shutdown();
+    ShutdownProcessTranscript();
+}
+
 // Runtime entry point: loads the configuration, brings up aurora and runs the game.
 int RuntimeMain(int argc, char** argv) {
 #if defined(_MSC_VER)
@@ -1768,6 +1797,9 @@ int RuntimeMain(int argc, char** argv) {
     std::set_terminate(TerminateHandler);
     
     std::string currentEntryLabel;
+    // Set just before the guest entry runs. An exception before that is a startup error
+    // (bad argument, refused netplay join, no graphics backend): no guest state exists yet.
+    bool guestStarted = false;
 
     // `--headless`: with a boot race, run without a window, sound or dialogs.
     g_headless = std::any_of(argv + 1, argv + argc,
@@ -1775,13 +1807,34 @@ int RuntimeMain(int argc, char** argv) {
 
     try {
         for (int i = 1; i < argc; ++i) {
-            if (std::string_view(argv[i]) != "--headless" && !BootRace::ParseArgument(argv[i])) {
+            if (std::string_view(argv[i]) == "--headless") continue;
+            // mkw100: a race from a file starts with the options it had (save_state.h).
+            constexpr std::string_view kContinue = "--continue-race";
+            if (std::string_view arg = argv[i]; arg == kContinue || (arg.starts_with(kContinue) && arg[kContinue.size()] == '=')) {
+                if (argc > (g_headless ? 3 : 2)) throw std::invalid_argument("--continue-race goes on with the race as it was, without other options");
+                arg.remove_prefix(std::min(arg.size(), kContinue.size() + 1));
+                for (const std::string& option : SaveState::Continue(arg)) {
+                    if (!BootRace::ParseArgument(option)) throw std::invalid_argument("The saved race has an option this game does not know: " + option);
+                    SaveState::RememberArgument(option);
+                }
+                continue;
+            }
+            if (BootRace::ParseArgument(argv[i])) {
+                SaveState::RememberArgument(argv[i]);
+            } else if (!Netplay::ParseArgument(argv[i])) {
                 throw std::invalid_argument(std::string("Unknown command-line option '") + argv[i] +
-                                            "'; the game runtime only accepts --race[=<course id>], --race-cpu and --headless, use Config.toml through the installed host.");
+                                            "'. If the start window or a launcher started the game, the game is older than its files: run Install-MKW100.cmd again to rebuild it. Options of the game: --race[=<course id>], --race-cpu, --race-auto, --race-teams, --race-players=N, --lockstep, --heap-check, --netplay-* and --headless, use Config.toml through the installed host.");
             }
         }
-        if (g_headless && !BootRace::Requested()) {
-            throw std::invalid_argument("--headless needs --race[=<course id>] or --race-cpu");
+        Netplay::Validate(argc, argv);
+        if (Netplay::Active() && !BootRace::Requested()) {
+            throw std::invalid_argument("--netplay-* needs a boot race (--race, --race-auto) for now");
+        }
+        if (g_headless && !BootRace::Requested() && !BootRace::BootMenu()) {
+            throw std::invalid_argument("--headless needs --race[=<course id>], --race-cpu, --race-auto or --boot-menu");
+        }
+        if (BootRace::Lockstep() && !BootRace::Scripted()) {
+            throw std::invalid_argument("--lockstep needs --race-cpu or --race-auto");
         }
         if (g_headless) {
             AudioBackend::Instance().SetSilenced(true);
@@ -1828,6 +1881,8 @@ int RuntimeMain(int argc, char** argv) {
         if (!g_headless && RuntimeConfigFile::DiscordPresenceEnabled()) {
             DiscordPresence::Initialize(RuntimeConfigFile::DiscordClientId(), "Mario Kart Wii");
         }
+        // mkw100: past 4096 racers the race scene needs the second extra RAM (guest_abi/memory.h).
+        if (LocalVs::PlanStart(BootRace::Players()) > 4096) Memory::UseExtraRam2();
         SystemBridge::Initialize();
         TranslatedFunctionRegistry::Finalize();
 
@@ -1854,6 +1909,12 @@ int RuntimeMain(int argc, char** argv) {
         }
 #endif
         const auto applicationDataDirectory = RuntimeConfigFile::ApplicationDataDirectory();
+        // An optional window title a pack can place beside Config.toml, one UTF-8 line: one product runs several packs.
+        static std::string windowTitle;
+        if (std::ifstream titleFile{applicationDataDirectory / "window-title.txt"};
+            titleFile && std::getline(titleFile, windowTitle) && !windowTitle.empty()) {
+            auroraConfig.appName = windowTitle.c_str();
+        }
         const auto rendererCacheDirectory = applicationDataDirectory / "Cache";
         std::error_code rendererPathError;
         std::filesystem::create_directories(rendererCacheDirectory, rendererPathError);
@@ -1966,6 +2027,11 @@ int RuntimeMain(int argc, char** argv) {
         // is the only provider, and its driver in SDL is opt-in via this hint (default off).
         SDL_SetHint(SDL_HINT_JOYSTICK_WGI, "1");
 
+        // mkw100: how large they are depends on the number of racers; made once, here.
+        const LocalVs::FrameBuffers frameBuffers = LocalVs::StartFrameBuffers();
+        aurora_set_frame_buffers(frameBuffers.vertex, frameBuffers.uniform, frameBuffers.index, frameBuffers.storage,
+                                 frameBuffers.staging);
+
 #if defined(__linux__)
         auto& transcript = GetProcessTranscriptState();
         g_graphicsRetry.Arm(argv, {transcript.savedStdoutFd, transcript.stdoutPipeWriteFd},
@@ -2044,6 +2110,7 @@ int RuntimeMain(int argc, char** argv) {
         currentEntryLabel = label;
         g_lastEntryLabel = currentEntryLabel;
 
+        guestStarted = true;
         {
             GuestWait::GuestThreadScope guestThreadScope;
             InvokeIndirectCpu(entry->address, &cpu);
@@ -2054,6 +2121,7 @@ int RuntimeMain(int argc, char** argv) {
         // Shutdown fiber system
         Fiber::GuestFiberManager::Shutdown();
         WindowPlacementPersistence::Flush(true);
+        RaceRecorder::Finish();
         Wiimote::Shutdown();
         SteamInputLayout::Release();
         GxWorker::Stop();
@@ -2074,28 +2142,26 @@ int RuntimeMain(int argc, char** argv) {
         ShowRuntimeFatalPopup("a guest memory access was out of bounds", details.str());
         WriteFatalLogImpl("access_violation", details.str());
         SetRuntimeExitCodeImpl(1);
-        Fiber::GuestFiberManager::Shutdown();
-        WindowPlacementPersistence::Flush(true);
-        Wiimote::Shutdown();
-        GxWorker::Stop();
-        aurora_shutdown();
-        DiscordPresence::Shutdown();
-        ShutdownProcessTranscript();
+        ShutDownAfterRuntimeError();
         return 1;
     } catch (const std::exception& ex) {
         std::cerr << "Runtime error: " << ex.what() << std::endl;
+        if (!guestStarted) {
+            // The message is the whole report: there are no registers or guest memory to
+            // dump, and marking it reported keeps AtExitHandler from writing crash_exitcode.
+            SteamInputLayout::Release();
+            ShowRuntimeFatalPopup("it could not start", ex.what());
+            g_fatalErrorReported.store(true, std::memory_order_release);
+            SetRuntimeExitCodeImpl(1);
+            ShutDownAfterRuntimeError();
+            return 1;
+        }
         SystemBridge::DumpCpuState(TryGetCpuContext());
         SteamInputLayout::Release();
         ShowRuntimeFatalPopup("a runtime exception occurred", ex.what());
         WriteFatalLogImpl("exception");
         SetRuntimeExitCodeImpl(1);
-        Fiber::GuestFiberManager::Shutdown();
-        WindowPlacementPersistence::Flush(true);
-        Wiimote::Shutdown();
-        GxWorker::Stop();
-        aurora_shutdown();
-        DiscordPresence::Shutdown();
-        ShutdownProcessTranscript();
+        ShutDownAfterRuntimeError();
         return 1;
     }
 }
@@ -2104,3 +2170,13 @@ int main(int argc, char** argv) {
     return RuntimeMain(argc, argv);
 }
 extern "C" bool g_dynamicAspectRatioEnabled = false;
+
+void RuntimeFlushAndExit(int code) {
+    RaceRecorder::Finish();
+    PerfStats::FlushTrace();
+    AccessTrace::Dump();
+    std::fflush(stdout);
+    std::fflush(stderr);
+    ShutdownProcessTranscript();
+    std::_Exit(code);
+}

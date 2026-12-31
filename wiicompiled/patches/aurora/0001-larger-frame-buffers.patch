@@ -1,0 +1,210 @@
+diff --git a/include/aurora/aurora.h b/include/aurora/aurora.h
+index 06d0234..e757b33 100644
+--- a/include/aurora/aurora.h
++++ b/include/aurora/aurora.h
+@@ -181,6 +181,11 @@ void aurora_set_present_schedule(uint64_t baseNanos, uint64_t intervalNanos);
+ // diagnostics. Only paced presents may report.
+ void aurora_report_producer_paced(bool paced);
+ 
++// mkw100: the per-frame geometry buffers' sizes in bytes (0 keeps one), and how many staging buffers
++// hold all of them together (2 to 5, 5 unless set): fewer take less memory, and the producer waits for
++// the GPU sooner. Once, before aurora_initialize.
++void aurora_set_frame_buffers(uint64_t vertex, uint64_t uniform, uint64_t index, uint64_t storage,
++                              uint32_t stagingBuffers);
+ void aurora_set_log_level(AuroraLogLevel level);
+ void aurora_set_pause_on_focus_lost(bool value);
+ void aurora_set_background_input(bool value);
+diff --git a/include/aurora/gfx.h b/include/aurora/gfx.h
+index 4273b2d..6ec095b 100644
+--- a/include/aurora/gfx.h
++++ b/include/aurora/gfx.h
+@@ -71,6 +71,8 @@ typedef struct {
+ } AuroraPresentSample;
+ 
+ const AuroraStats* aurora_get_stats();
++// mkw100: how full the fullest geometry buffer was in the last encoded frame, 0 to 1.
++float aurora_get_frame_buffer_use();
+ float aurora_get_fps();
+ void aurora_get_present_timing(AuroraPresentTiming* timing);
+ // Copies up to `capacity` of the most recent presents, oldest first; returns how many were copied.
+@@ -84,6 +86,27 @@ uint64_t aurora_get_late_interpolation_slots();
+ // reported right now. False where there is no report.
+ bool aurora_get_display_vblank(uint64_t* vblankNanos, uint64_t* periodNanos);
+ 
++// mkw100: the functions that our patches add are there (runtime/include/aurora_extras.h).
++#define AURORA_MKW100 1
++// mkw100: race recording (lib/gfx/capture.cpp). The finished picture of a frame, without the overlay, in memory:
++// NV12, BT.709 with the video range (16 to 235).
++typedef struct {
++  const uint8_t* data; // height rows of luma, then height / 2 rows of chroma pairs; NULL if it could not be copied
++  uint32_t stride;     // bytes from one row to the next, in both
++  uint32_t width;      // even, and the same for a whole series
++  uint32_t height;
++  uint64_t stamp;      // as given to aurora_capture_frame
++} AuroraCapturedFrame;
++// Called once for every captured frame, in order, on the render thread. Taking long in it holds the game back.
++typedef void (*AuroraCaptureCallback)(const AuroraCapturedFrame* frame, void* user);
++// Starts a series: pictures as large as the game's picture is drawn or shown at the first one, whichever is more,
++// at most maxWidth x maxHeight.
++void aurora_begin_capture(AuroraCaptureCallback callback, void* user, uint32_t maxWidth, uint32_t maxHeight);
++// The next frame that ends is captured.
++void aurora_capture_frame(uint64_t stamp);
++// Any thread: keeps the callbacks coming while no more frames are drawn.
++void aurora_poll_captures();
++
+ // Interpolation health: the per-frame fields describe the last frame, the counters accumulate
+ // since it was configured.
+ typedef struct {
+diff --git a/lib/aurora.cpp b/lib/aurora.cpp
+index 9079ea7..b8ef3e0 100644
+--- a/lib/aurora.cpp
++++ b/lib/aurora.cpp
+@@ -10,6 +10,7 @@
+ #include <dolphin/gx.h>
+ #include <aurora/texture.hpp>
+ #include "gfx/frame.hpp"
++#include "gfx/capture.hpp"
+ #include "gfx/depth_peek.hpp"
+ #include "gfx/recording.hpp"
+ #include "gfx/render_worker.hpp"
+@@ -546,8 +547,9 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
+   const bool black = video::is_black();
+   const float brightness = video::brightness();
+   const bool metalfxEnabled = g_metalfxRequested.load();
++  const auto captureRequest = gfx::capture::take_request();
+   gfx::end_frame([black, brightness, metalfxEnabled, rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, presentSource,
+-                  displayCopy = std::move(displayCopy), schedule,
++                  displayCopy = std::move(displayCopy), schedule, captureRequest,
+                   imguiDrawData = std::move(imguiDrawData)](
+                      wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks,
+                      const gfx::InterpolationReplay& replay) {
+@@ -563,6 +565,9 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
+     const bool headless = window::is_headless();
+     // When the last present called Present, 0 if it did not.
+     uint64_t lastPresentCallNanos = 0;
++    if (captureRequest) {
++      gfx::capture::encode(encoder, *captureRequest, presentSource, viewport, black);
++    }
+     // Only once: later it would take what the next frame has encoded for submitted as well.
+     bool afterSubmitDone = false;
+     const auto after_submit = [&] {
+@@ -574,6 +579,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
+           callback();
+         }
+       }
++      gfx::capture::after_submit();
+       gfx::depth_peek::after_submit();
+     };
+     // Set for the last picture of a frame: how long after it the next one comes. Meanwhile that frame can be encoded.
+@@ -1021,6 +1027,10 @@ const AuroraBackend* aurora_get_available_backends(size_t* count) {
+   return aurora::PreferredBackendOrder.data();
+ }
+ 
++void aurora_set_frame_buffers(uint64_t vertex, uint64_t uniform, uint64_t index, uint64_t storage,
++                              uint32_t stagingBuffers) {
++  aurora::gfx::set_frame_buffers(vertex, uniform, index, storage, stagingBuffers);
++}
+ void aurora_set_log_level(AuroraLogLevel level) { aurora::g_config.logLevel = level; }
+ 
+ void aurora_set_pause_on_focus_lost(bool value) { aurora::g_config.pauseOnFocusLost = value; }
+diff --git a/lib/gfx/frame.cpp b/lib/gfx/frame.cpp
+index db1c268..d2a42f3 100644
+--- a/lib/gfx/frame.cpp
++++ b/lib/gfx/frame.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "pipeline_cache.hpp"
+ #include "readback/readback.hpp"
++#include "capture.hpp"
+ #include "depth_peek.hpp"
+ #include "color_peek.hpp"
+ #include "presentation.hpp"
+@@ -48,6 +49,7 @@ using webgpu::g_queue;
+ 
+ namespace {
+ constexpr Module Log{"aurora::gfx"};
++std::atomic<float> sFrameBufferUse{0.f};
+ 
+ Resources g_resources;
+ std::mutex g_progressMutex;
+@@ -78,7 +80,7 @@ struct StagingPool {
+   // Size of every buffer, the ones in use included.
+   size_t totalBytes = 0;
+   uint64_t frame = 0;
+-  render_worker::FrameSlotPool frameSlots{StagingFrameCount};
++  render_worker::FrameSlotPool frameSlots{StagingBuffersUsed};
+ };
+ 
+ std::shared_ptr<StagingPool> g_stagingPool;
+@@ -585,6 +587,7 @@ void initialize() {
+   createBuffer(g_resources.storageBuffer, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst, DeviceStorageSize,
+                "Shared Storage Buffer");
+ 
++  for (auto& frame : g_framePackets) frame = {};
+   g_stagingPool = std::make_shared<StagingPool>();
+   for (size_t i = 0; i < StagingWarmChunks; ++i) {
+     g_stagingPool->free.push_back({create_staging_buffer(StagingChunkSize), StagingChunkSize});
+@@ -702,6 +705,7 @@ void shutdown() {
+ 
+   shutdown_pipeline_cache();
+   color_peek::shutdown();
++  capture::shutdown();
+   depth_peek::shutdown();
+   readback::shutdown();
+   tex_copy_conv::shutdown();
+@@ -898,7 +902,10 @@ void end_frame(EndFrameCallback callback) {
+     g_resources.stats.lastIndexSize = stats.lastIndexSize;
+     g_resources.stats.lastStorageSize = stats.lastStorageSize;
+     g_resources.stats.lastTextureUploadSize = stats.lastTextureUploadSize;
+-
++    const auto use = [](uint32_t used, uint64_t size) { return static_cast<float>(used) / static_cast<float>(size); };
++    sFrameBufferUse.store(std::max({use(stats.lastVertSize, VertexBufferSize), use(stats.lastUniformSize, UniformBufferSize),
++                                    use(stats.lastIndexSize, IndexBufferSize), use(stats.lastStorageSize, StorageBufferSize)}),
++                          std::memory_order_relaxed);
+     if (callback) {
+       callback(encoder, std::move(afterSubmitCallbacks), replay);
+     }
+@@ -964,4 +971,6 @@ float calculate_fps() noexcept {
+ 
+ const AuroraStats* aurora_get_stats() { return &aurora::gfx::detail::resources().stats; }
+ 
++float aurora_get_frame_buffer_use() { return aurora::gfx::sFrameBufferUse.load(std::memory_order_relaxed); }
++
+ float aurora_get_fps() { return aurora::gfx::calculate_fps(); }
+diff --git a/lib/gfx/resources.hpp b/lib/gfx/resources.hpp
+index f01fa3e..75de3ba 100644
+--- a/lib/gfx/resources.hpp
++++ b/lib/gfx/resources.hpp
+@@ -4,14 +4,26 @@
+ 
+ namespace aurora::gfx {
+ inline constexpr bool UseTextureBuffer = true;
+-inline constexpr uint64_t UniformBufferSize = 25165824; // 24 MiB
+-inline constexpr uint64_t VertexBufferSize = 5242880;   // 5 MiB
+-inline constexpr uint64_t IndexBufferSize = 2097152;    // 2 MiB
+-inline constexpr uint64_t StorageBufferSize = 8388608;  // 8 MiB
+-inline constexpr uint64_t DeviceStorageSize = 3 * StorageBufferSize;
++// mkw100: enough for 2048 racers. set_frame_buffers (aurora_set_frame_buffers) sets them, before initialize().
++inline uint64_t UniformBufferSize = 100663296; // 96 MiB (mkw100: 24 overflowed at 128 racers)
++inline uint64_t VertexBufferSize = 67108864;   // 64 MiB (mkw100: was 5; 16 overflowed in 4P; 2048 racers used 44)
++inline uint64_t IndexBufferSize = 33554432;    // 32 MiB (mkw100: was 2, overflowed at 128 racers; 2048 used 27)
++inline uint64_t StorageBufferSize = 100663296; // 96 MiB (mkw100: was 8; 16 overflowed in 4P; 48 overflowed at 2048 racers)
++inline uint64_t DeviceStorageSize = 3 * StorageBufferSize;
++inline uint32_t StagingBuffersUsed = 5;
++inline void set_frame_buffers(uint64_t vertex, uint64_t uniform, uint64_t index, uint64_t storage,
++                              uint32_t stagingBuffers) noexcept {
++  if (vertex != 0) VertexBufferSize = vertex;
++  if (uniform != 0) UniformBufferSize = uniform;
++  if (index != 0) IndexBufferSize = index;
++  if (storage != 0) StorageBufferSize = storage;
++  DeviceStorageSize = 3 * StorageBufferSize;
++  if (stagingBuffers >= 2 && stagingBuffers <= 5) StagingBuffersUsed = stagingBuffers;
++}
++
+ 
+ namespace detail {
+-constexpr uint32_t next_storage_base(uint32_t base, uint32_t staged, uint32_t alignment) noexcept {
++inline uint32_t next_storage_base(uint32_t base, uint32_t staged, uint32_t alignment) noexcept {
+   const uint32_t next = AURORA_ALIGN(base + staged, alignment);
+   return next + StorageBufferSize <= DeviceStorageSize ? next : 0;
+ }
