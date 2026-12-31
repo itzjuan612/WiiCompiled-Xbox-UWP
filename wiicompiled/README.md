@@ -21,6 +21,28 @@ A fork of the WiiCompiled Mario Kart Wii (PAL) recompiler for big offline races:
 </tr>
 </table>
 
+## Experimental UWP / Xbox fork (this branch)
+
+This branch (`experiment-mkw100`) in [itzjuan612/WiiCompiled-Xbox-UWP](https://github.com/itzjuan612/WiiCompiled-Xbox-UWP) combines the MKW100 1.2.0 features with the UWP / Xbox Series port of WiiCompiled. It is an experimental integration branch: the base game and Retro Rewind are both packaged as UWP apps that run on Xbox Series in Developer Mode and as a packaged app on Windows.
+
+### What this fork adds
+
+- **Both products in one package**: `WiiCompiled.exe` (base game) and `RetroRewind.exe` (Retro Rewind 6.14.3, with MKW100's pack fixes enabled), built from the translator outputs regenerated for this merge, under one `AppxManifest.xml` (currently package version `1.0.0.24`).
+- **MKW100 features on UWP**: the MKW100 big-field runtime, translator changes, site tables, F10 settings menu, save states, item/team/chaos options, rank icons, speedometer and the rest of the MKW100 1.2.0 code are merged under `wiicompiled/`. The five `patches/aurora` changes are applied directly to the inline `wiicompiled/aurora-main` tree (larger frame buffers, splitscreen ports, max buffer size, race recording, racer instances).
+- **UWP/Xbox port kept intact**: MSVC/UWP build toolchain, WinRT SDL3-uwp fork, Direct3D 12 through Dawn, Xbox pipeline worker cap and memory prewarm parking, memory-margin handling, UWP texture cache/upload spill behavior, WinRT surface handling and the UWP package layout all remain from the base UWP fork.
+- **UWP build flow**: the UWP product is configured/built with `Launcher/configure-uwp-msvc.ps1` and `Launcher/build-uwp-msvc.ps1` (using `Launcher/seed-cache-uwp-msvc.ps1`), and packaged from `Launcher/uwp-appx/package/`. The generated shard tree (`generated/`) and dependency cache (`Launcher/artifacts/`) are local build inputs and are not committed.
+
+### UWP-specific behavior and current limitations
+
+- **Race video recording (MP4)** is desktop-only in this build: Media Foundation capture is guarded out for the UWP AppContainer, so F10 hides the recording controls and marks video recording unavailable. In-memory save states (F5/F8) are implemented; disk save states and `Start-Race`/`Continue-Race` files use a UWP-compatible stdio path in app data and still need validation on Xbox hardware.
+- **"Open folder" buttons** are no-ops under UWP (desktop `ShellExecute` is guarded out); use the folder path directly under the package's app data folder.
+- **Debug helpers** `MKW100_WATCH_WRITE` (hardware write watch) and `MKW100_TEST_PROFILE` (sampling profiler) are desktop-only. The access-trace analysis option remains off by default.
+- **Netplay**: the UWP manifest declares `internetClient`, `internetClientServer` and `privateNetworkClientServer`. The MKW100 netplay code is present, but online/netplay hosting is not yet validated on Xbox; Retro Rewind remains offline.
+- **Filesystem paths**: packaged builds can only write inside their app data folder. The config lives at `%LOCALAPPDATA%\Packages\<package family>\AC\WiiCompiled\Config.toml`; keep `[paths]` (`dvd_root`, `retro_rewind_root`), `my_stuff_folder`, skins, Miis and save-state folders in app data or in read-only locations reachable by the package. The install directory itself is read-only.
+- **Desktop MKW100 scripts** (`Install-MKW100.ps1`, `Play-*.cmd`, `Start-Race.cmd`, etc.) build unpackaged desktop products and are not the deployment path for the UWP package. UWP installation uses the signed `.appx` produced from `Launcher/uwp-appx/package/` (see the root `README.md` of this fork for the general UWP deployment notes).
+
+**Status:** the UWP `WiiCompiled` and `RetroRewind` products build and have been smoke-tested on Windows UWP (the packaged apps boot to the game with `MKW100 1.2.0` and Retro Rewind 6.14.3 pack fixes). Xbox Series hardware, controller/input, netplay and disk save-state persistence still need on-target testing.
+
 ## What it does
 
 - **VS race**: 1 to 255 racers. Set the count in the new **Racers** row on the VS rules page, or in F10 → Race. Both also go [past 255](#more-than-255-racers-experimental).
@@ -49,6 +71,9 @@ The same checkout can also build a Retro Rewind version from your Retro Rewind 6
 Character skin packs that install into the Retro Rewind folder, such as **Character Expansion** (YouthfulAngelF), need no installer option: install them into your `RetroRewind6` folder as their readme says, then run the installer with that folder. The game log lists how many skins it found per character. The racer fixes are measured on the WheelWizard RetroRewind6 `Code.pul`; with another build they switch themselves off (and the build warns).
 
 ## Installing on Windows
+
+> [!NOTE]
+> The instructions in this section cover the unpackaged desktop MKW100 build. This experimental branch also produces a packaged UWP build for Windows and Xbox; see [Experimental UWP / Xbox fork](#experimental-uwp--xbox-fork-this-branch) above.
 
 Step by step for a new PC: [INSTALL.md](INSTALL.md).
 
