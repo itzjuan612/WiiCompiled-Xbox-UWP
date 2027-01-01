@@ -1,6 +1,6 @@
 // mkw100: the Retro Rewind builds MKW100 supports, and where its Retro Rewind addresses moved.
 //
-// MKW100's hand-written Retro Rewind hooks (rr_skins.cpp, rr_voices.cpp, rr_ko_modes.cpp,
+// MKW100's hand-written Retro Rewind hooks (rr_skins.cpp, rr_voices.cpp, rr_ko_modes.cpp, rr_sections.cpp,
 // local_vs.cpp, boot_race.cpp, array_overflow.h) name addresses in the first build below,
 // Retro Rewind 6.13.5. An exe built from another listed build moves every address listed here to
 // that build's: GuestRegion::Translate / MKW_GADDR do it for registrations and MKW_GUEST_NEXT,
@@ -57,7 +57,12 @@ MKW_RR_ADDR(81834588, 8183A1E8, 8183A42C)  // InitCharacterVoiceRanges (rr_voice
 MKW_RR_ADDR(8184EC74, 818554F0, 81855EDC)  // Pulsar boot section parse (boot_race)
 MKW_RR_ADDR(8184FED8, 81856794, 81857180)  // ExpCharacterSelect::OnActivate (Mii Outfit C, rr_skins)
 MKW_RR_ADDR(81859FDC, 818616FC, 818620E0)  // fillLeaderboardResult (local_vs)
+// Only in newer builds. A hook has to name a 6.13.5 address all the same: the last words of that build's static memory, where neither
+// it nor 6.14.0 has a function (a hook there never runs).
+MKW_RR_ADDR(818AFA90, 818AFA90, 81855750)  // sections: a new race (rr_sections)
+MKW_RR_ADDR(818AFA94, 818AFA94, 81855898)  // sections: a racer's checkpoint (rr_sections)
 // Retro Rewind data
+MKW_RR_ADDR(818AFA98, 818AFA98, 818B0F1C)  // sections: flags of the checkpoint the sound code has yet to see (rr_sections); no such data before
 MKW_RR_ADDR(81877CF8, 8187DA60, 81881C74)  // u8 [24][101] skin exists (rr_skins)
 MKW_RR_ADDR(81878670, 8187E3D8, 818825EC)  // u8 [4][24] local player's skin (rr_skins)
 MKW_RR_ADDR(8189E6F8, 818A1250, 818A5448)  // Pulsar::System::sInstance (rr_ko_modes)

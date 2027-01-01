@@ -161,8 +161,12 @@ REGISTER_NATIVE_WRAPPER_AS(0x807125D4, TvSound_RaceState_807125d4, "TvSound_Race
 
 // Effects::Player's hit by another kart (this, place, the other racer): it plays the knock too, but only where it has a spark to show
 // (+0x29C), and only the player's racer has one. For the racer filmed: the knock without the spark, a sixth of a second apart.
+// The spark goes into the list that all effects share, so with karts on several threads it waits its turn like those in kart_gates.cpp.
+// Until 1.2.0 it did not: two karts that bumped the player at once could close that list to a circle, and the game stood still (found by
+// IchNukeDichWeg, 4 of 16 races of 400 racers on a busy Mac).
 extern "C" void TvSound_KartsBump_806a6428(CpuContext* ctx) {
     const uint32_t effects = ctx->gpr[3];
+    if (Memory::Read32(effects + 0x29C) != 0) KartWorkers::WaitForEarlier();
     MKW_GUEST_NEXT(806A6428)(ctx);
     const int shown = TvCamera::Shown();
     if (shown <= 0 || Memory::Read32(effects + 0x29C) != 0 || !TvsWanted()) return;

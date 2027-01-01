@@ -24,7 +24,8 @@ again, so it would run as slowly as the race. A video is smooth on every PC.
 
 One file per race, from the first step of the race (the camera's flight over the course) until ten seconds after the
 finish, the way to the next part of the game, or a restart. The pause menu is not recorded: the video goes on where the
-race goes on. Course introductions and award ceremonies are not recorded. A game that watches an online race it joined
+race goes on. With "Results scroll by themselves" (more than 12 racers) the video goes on until the list has reached the winner,
+and in a team race also shows the next page, where the teams stand above the first place. Course introductions and award ceremonies are not recorded. A game that watches an online race it joined
 late starts recording once it has caught up.
 
 ## The file

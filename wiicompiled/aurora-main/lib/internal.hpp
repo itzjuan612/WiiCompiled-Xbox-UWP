@@ -302,9 +302,14 @@ public:
     m_length += size;
   }
 
+  // The size is known here: a few moves in place, where the one above is two calls. A draw's uniform block takes about 45 of these.
   template <typename T>
   void append(const T& obj) {
-    append(&obj, sizeof(T));
+    if (sizeof(T) > m_capacity - m_length && !resize(m_length + sizeof(T), false)) {
+      return;
+    }
+    memcpy(m_data + m_length, &obj, sizeof(T));
+    m_length += sizeof(T);
   }
 
   void append_zeroes(size_t size) {

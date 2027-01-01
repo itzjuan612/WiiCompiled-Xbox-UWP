@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
@@ -86,6 +87,8 @@ thread_local uint32_t t_drawLight = 0;
 uint32_t g_numberLights[kLightNumbers] = {};                     // the real light for each number
 bool g_numberLightSet[kLightNumbers] = {};                       // has its colours: the course's are there by the first use
 std::mutex g_ownLightsLock;
+std::atomic<uint32_t> g_lightChanges{0};                         // LightPool::Changes
+MKW_SAVE_STATE_PART(.name = "kart lights shown", .load = [] { ++g_lightChanges; });
 uint32_t g_lightTemplate = 0, g_lightKarts = 0;                  // the real light ours are copies of; karts so far
 bool g_kartInit = false;                                         // inside Kart::Player::Init,
 uint32_t g_kartInitLights = 0, g_kartInitOwn = 0;                // so many lights so far, and the one of ours
@@ -121,6 +124,7 @@ void LightNoteModel(uint32_t model, uint32_t light) {
 }
 void LightForgetAll() {
     const std::lock_guard lock(g_ownLightsLock);
+    ++g_lightChanges;
     g_ownLights.clear();
     g_drawLights.clear();
 }
@@ -147,11 +151,14 @@ uint32_t LightOfOurOwn(CpuContext* ctx) {
     for (uint32_t i = 0; i < kLightSize; i += 4) Memory::Write32(light + i, Memory::Read32(g_lightTemplate + i));
     Memory::Write8(light + kLightSet, Memory::Read8(g_numberLights[0] + kLightSet));
     const std::lock_guard lock(g_ownLightsLock);
+    ++g_lightChanges;
     g_ownLights[light] = {};
     return light;
 }
 
 } // namespace
+
+uint32_t LightPool::Changes() { return g_lightChanges.load(std::memory_order_relaxed); }
 
 void LightPool::Show(CpuContext* ctx, uint32_t light, uint32_t number) {
     static std::vector<uint32_t> models;
@@ -160,6 +167,7 @@ void LightPool::Show(CpuContext* ctx, uint32_t light, uint32_t number) {
         const auto own = g_ownLights.find(light);
         if (own == g_ownLights.end() || number >= kLightNumbers || own->second.number == number) return;
         own->second.number = number;
+        ++g_lightChanges;
         models = own->second.plain;
     }
     const uint32_t r3 = ctx->gpr[3];

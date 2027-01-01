@@ -1,5 +1,7 @@
 # Frame rate at high racer counts: where it goes and where it stops
 
+> **Old working notes.** The speeds in this file are from early test builds and no longer true. How fast each size runs today: [README](../../README.md#more-than-255-racers).
+
 Measured 17.11.2026 on branch `perf-high-count` (from `8262bb3`): AMD Ryzen 7 PRO 6850U laptop
 (8 cores, Radeon 680M iGPU), windowed 1920x1111, course 0x08, CPU-only races, base game with
 low-detail CPUs on (`0939b73`), Retro Rewind with its skins (no low-detail models there until 22.12.2026, see the last section). Every
@@ -326,6 +328,12 @@ if other gains get them close.
   every kart, driver and item reads its position and state through several pointers in a row. The actors come in the
   same order every step, so their data is now asked for a few places ahead: 9.4% to 7.0% of the game thread's time at
   1024 racers (1.1.0, M5 Pro, three profiles each). `MKW100_TEST_OLD_LOOPS=1` leaves it out, and the faster HUD sort too.
+- `FarCpu_UpdateSoundActors` (`far_cpu.cpp`) walks the list of all sound sources in every step, 7,579 of them with 1,000
+  racers, and spent most of its time waiting for memory. It now remembers what it read at each place of the list and
+  asks for it 16 places ahead. Which sources are heard and their order stay the same (compared step by step at 255 and
+  1,000 racers, near sounds on and off, and with the player knocked out). Steps a second on the M5 Pro, 8 kart threads,
+  no window, while other programs used some of the Mac: 49.4 to 54.0 at 2,500 (five pairs), 23.8 to 27.7 at 5,000
+  (three pairs), faster in every pair. At 1,000 both reach 60.
 - Muting all but the 12 nearest CPUs (`MKW100_TEST_FAR_PARTS=sound`) gains nothing at 1024: 7.97 against
   7.92 Hz. `Audio::KartActor::Update` is 2.9 ms of a 135 ms frame there. (At 255 it gave 10%, see above.)
 - All sound is 11 ms (8%): 5.3 ms the sound thread, 4.9 ms the race's sound logic. That is the most that

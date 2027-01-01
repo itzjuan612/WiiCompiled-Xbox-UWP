@@ -8,7 +8,7 @@ struct CpuContext;
 
 // mkw100 chaos options: speed, gravity, size and weight of the karts, items and more, for offline races. Everything is at its
 // normal value by default, and then nothing here touches the game. The ranges are wide on purpose: what is far out may well
-// break a race (docs/mkw100/race-studio.md). F10 (Chaos and Items), Config.toml [chaos], and --chaos=<name>:<value>,... for one run.
+// break a race (docs/mkw100/race-studio.md). F10 (Items, Elimination and Chaos), Config.toml [chaos], and --chaos=<name>:<value>,... for one run.
 namespace Chaos {
 
 enum Option : uint32_t {

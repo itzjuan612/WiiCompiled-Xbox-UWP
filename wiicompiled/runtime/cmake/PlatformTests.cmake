@@ -580,7 +580,7 @@ if(MKW_PLATFORM_MACOS)
         "${MKW_TEST_RUNTIME_DIR}/tests/macos_guest_flat_memory_tests.cpp"
         "${MKW_TEST_RUNTIME_DIR}/src/guest_flat_memory_macos.cpp")
     target_include_directories(mkw_macos_guest_flat_memory_tests PRIVATE "${MKW_TEST_RUNTIME_DIR}/include")
-    target_compile_features(mkw_macos_guest_flat_memory_tests PRIVATE cxx_std_17)
+    target_compile_features(mkw_macos_guest_flat_memory_tests PRIVATE cxx_std_20)
     add_test(NAME mkw_macos_guest_flat_memory_tests COMMAND mkw_macos_guest_flat_memory_tests)
 
     add_executable(mkw_macos_external_audio_tests

@@ -198,6 +198,12 @@ require_command "$cmake_bin" cmake
 require_command "$ninja_bin" ninja
 require_command "$cc_bin" cc
 require_command "$cxx_bin" cxx
+if [[ -z "$native_prebuilt_dir" ]]; then
+    # For aurora with MKW100's patches (mkw_patched_aurora).
+    for tool in git rsync; do
+        command -v "$tool" >/dev/null 2>&1 || fail "required tool '$tool' was not found on PATH"
+    done
+fi
 
 if [[ -n "$native_prebuilt_dir" ]]; then
     assert_file "$native_prebuilt_dir/native_prebuilt.cmake" "Native prebuilt package"
@@ -555,7 +561,9 @@ fi
 if [[ -n "$native_prebuilt_dir" ]]; then
     configure_args+=(-DMKW_NATIVE_PREBUILT_DIR="$native_prebuilt_dir" -DMKW_AURORA_DIR="$workspace/aurora-main")
 else
-    configure_args+=(-UMKW_NATIVE_PREBUILT_DIR)
+    # As in local-build-macos.command. Without the patches, parts of the picture are missing in big races.
+    aurora=$(mkw_patched_aurora "$workspace") || fail "the patches for aurora could not be applied"
+    configure_args+=(-UMKW_NATIVE_PREBUILT_DIR -DMKW_AURORA_DIR="$aurora")
 fi
 if [[ -n "$sysroot" ]]; then
     configure_args+=(-DCMAKE_SYSROOT="$sysroot")

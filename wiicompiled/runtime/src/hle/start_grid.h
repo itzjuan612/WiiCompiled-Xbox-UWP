@@ -47,6 +47,11 @@ bool Meets(CpuContext* ctx, float x, float y, float z, float radius);
 bool WallAhead(CpuContext* ctx, const Place& from, const Place& to, float most);
 // A straight way with floor all along and no wall, up to the floor `to` is on.
 bool WayFree(CpuContext* ctx, const Place& from, const Place& to);
+// Straight on from `from` (y: the floor there) to (x, z): false when a wall or a gap is in the way. floor: its height there (battle_grid.cpp).
+bool Reach(CpuContext* ctx, const Place& from, float x, float z, float& floor);
+// Whether a kart can stand on that floor: it goes on for `edge` units on all sides, with no wall, no fall boundary and nothing that
+// boosts a kart or throws it up.
+bool CanStand(CpuContext* ctx, float x, float floor, float z, float edge);
 // Places on the road: `rows` rows round the lap, evenly but not within 1500 units of `taken`, with up to `across` places each,
 // from one side of the road to the other. y is the floor there. Fewer where there is no room (extra_boxes.cpp).
 std::vector<Place> AcrossRoad(CpuContext* ctx, uint32_t rows, uint32_t across, std::vector<Place> taken);

@@ -181,7 +181,7 @@ std::atomic_bool g_strapInputAccepted = false;
 std::atomic_uint64_t g_startupDismissFrame = UINT64_MAX;
 constexpr uint64_t kStrapTransitionCoverFrames = 60;
 std::atomic_bool g_bootShadersReady = false;
-bool g_bootShaderNotice = false;
+std::atomic_bool g_bootShaderNotice = false;
 Clock::time_point g_bootShaderWaitStart{};
 constexpr uint32_t kBootShaderNoticeThreshold = 100;
 constexpr auto kBootShaderWaitLimit = std::chrono::minutes(3);
@@ -2018,6 +2018,7 @@ void DrawStartupScreen() {
         return;
     }
 
+    const SettingsMenu::Look look;
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->Pos, ImGuiCond_Always);
     ImGui::SetNextWindowSize(viewport->Size, ImGuiCond_Always);
@@ -2032,29 +2033,27 @@ void DrawStartupScreen() {
                                         ImGuiWindowFlags_NoSavedSettings |
                                         ImGuiWindowFlags_NoBringToFrontOnFocus;
     if (ImGui::Begin("Wiicompiled Startup", nullptr, kFlags)) {
-        ImGui::SetWindowFontScale(1.25f);
-        constexpr const char* kTitle = "WiiCompiled";
-        const ImVec2 titleSize = ImGui::CalcTextSize(kTitle);
-        const float titleX = std::max(0.0f, (viewport->Size.x - titleSize.x) * 0.5f);
-        const float startY = std::max(0.0f, (viewport->Size.y - titleSize.y) * 0.5f);
-        ImGui::SetCursorPos(ImVec2(titleX, startY));
-        ImGui::TextUnformatted(kTitle);
-        float nextY = startY + titleSize.y + 12.0f;
+        // For minutes the only thing on the screen: in the menu's font, as big as the picture allows.
+        SettingsMenu::PushBig();
+        const float room = std::min(viewport->Size.y, viewport->Size.x * 0.6f);
+        float y = viewport->Size.y * 0.5f - room * 0.1f;
+        const auto centred = [&](const char* text, float share) {
+            ImGui::SetWindowFontScale(1.0f);
+            ImGui::SetWindowFontScale(room * share / std::max(1.0f, ImGui::GetFontSize()));
+            const ImVec2 size = ImGui::CalcTextSize(text);
+            ImGui::SetCursorPos(ImVec2(std::max(0.0f, (viewport->Size.x - size.x) * 0.5f), y));
+            ImGui::TextUnformatted(text);
+            y += size.y * 1.3f;
+        };
+        centred("WiiCompiled", 0.075f);
         if (g_bootShaderNotice && !g_bootShadersReady.load(std::memory_order_relaxed)) {
-            ImGui::SetWindowFontScale(0.9f);
             char line[96];
             std::snprintf(line, sizeof(line), "Compiling shaders, please hold on: %u remaining",
                           aurora_get_queued_pipeline_count());
-            const float lineX = std::max(0.0f, (viewport->Size.x - ImGui::CalcTextSize(line).x) * 0.5f);
-            ImGui::SetCursorPos(ImVec2(lineX, startY + titleSize.y * 1.8f));
-            ImGui::TextUnformatted(line);
-            nextY = ImGui::GetCursorPosY() + 4.0f;
+            centred(line, 0.05f);
         }
-        constexpr const char* kHint = "Press F10 to open settings";
-        ImGui::SetWindowFontScale(0.8f);
-        const ImVec2 hintSize = ImGui::CalcTextSize(kHint);
-        ImGui::SetCursorPos(ImVec2(std::max(0.0f, (viewport->Size.x - hintSize.x) * 0.5f), nextY));
-        ImGui::TextUnformatted(kHint);
+        centred("Press F10 to open settings", 0.035f);
+        SettingsMenu::PopBig();
     }
     ImGui::End();
     ImGui::PopStyleVar();
@@ -2191,7 +2190,9 @@ void UpdateBootShaderState() {
         g_bootShaderWaitStart = now;
     }
     const uint32_t queued = aurora_get_queued_pipeline_count();
-    g_bootShaderNotice |= queued > kBootShaderNoticeThreshold;
+    if (queued > kBootShaderNoticeThreshold) {
+        g_bootShaderNotice.store(true, std::memory_order_release);
+    }
     if (queued == 0 || now - g_bootShaderWaitStart > kBootShaderWaitLimit) {
         g_bootShadersReady.store(true, std::memory_order_release);
     }
@@ -2238,11 +2239,16 @@ std::pair<std::string, std::string> VersionAndBuild() {
 }
 
 void DrawSettingsMenu() {
-    // MKW100_TEST_SHOW=<group, such as chaos> or odds: the menu open there, for a picture of it (=panel: race_studio.cpp).
-    static const std::string_view show = [] { const char* v = std::getenv("MKW100_TEST_SHOW"); return std::string_view(v != nullptr ? v : ""); }();
-    static constexpr std::array<std::pair<std::string_view, SettingsMenu::Group>, 10> kShow{{
+    // MKW100_TEST_SHOW=<group, such as chaos> or odds: the menu open there, for a picture of it (=panel: race_studio.cpp). With -advanced
+    // behind the group (chaos-advanced): scrolled down to its Advanced part, open.
+    static const std::string_view wanted = [] { const char* v = std::getenv("MKW100_TEST_SHOW"); return std::string_view(v != nullptr ? v : ""); }();
+    static constexpr std::string_view kEnd = "-advanced";
+    static const bool advanced = wanted.ends_with(kEnd);
+    static const std::string_view show = advanced ? wanted.substr(0, wanted.size() - kEnd.size()) : wanted;
+    static constexpr std::array<std::pair<std::string_view, SettingsMenu::Group>, 11> kShow{{
         {"race", SettingsMenu::Group::Race}, {"localvs", SettingsMenu::Group::Race}, {"racers", SettingsMenu::Group::Racers}, {"items", SettingsMenu::Group::Items},
-        {"odds", SettingsMenu::Group::Items}, {"chaos", SettingsMenu::Group::Chaos}, {"screen", SettingsMenu::Group::Screen},
+        {"odds", SettingsMenu::Group::Items}, {"elimination", SettingsMenu::Group::Elimination}, {"chaos", SettingsMenu::Group::Chaos},
+        {"screen", SettingsMenu::Group::Screen},
         {"controls", SettingsMenu::Group::Controls}, {"recording", SettingsMenu::Group::Recording}, {"online", SettingsMenu::Group::Online}}};
     static const auto shown = std::find_if(kShow.begin(), kShow.end(), [](const auto& entry) { return entry.first == show; });
     if (shown != kShow.end()) g_topBarVisible = true;
@@ -2260,7 +2266,7 @@ void DrawSettingsMenu() {
         BindSaveStates();
         BindPicture();
         BindControls();
-        if (shown != kShow.end()) SettingsMenu::Show(shown->second, show == "odds" ? "local_vs.item_odds" : nullptr);
+        if (shown != kShow.end()) SettingsMenu::Show(shown->second, advanced ? SettingsMenu::kAdvanced : show == "odds" ? "local_vs.item_odds" : nullptr);
     }
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::GetBackgroundDrawList()->AddRectFilled(viewport->Pos,
@@ -2522,6 +2528,10 @@ bool StartupScreenVisible() noexcept {
     return !g_strapInputAccepted.load(std::memory_order_acquire) ||
            !g_bootShadersReady.load(std::memory_order_acquire) ||
            g_presentedFrame < g_startupDismissFrame.load(std::memory_order_relaxed);
+}
+
+bool PreparingShaders() noexcept {
+    return g_bootShaderNotice.load(std::memory_order_acquire) && !g_bootShadersReady.load(std::memory_order_acquire);
 }
 
 void NotifyStrapInputAccepted() noexcept {

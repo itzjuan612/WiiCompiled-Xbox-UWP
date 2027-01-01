@@ -309,7 +309,7 @@ private:
         RT_LOGF("recorder", "%s: %.1f s, %u pictures (%u left out), %.1f MB, completed in %.1f s; the game waited %.2f s for the encoder\n",
                 RuntimeConfigFile::PathToUtf8(video_.path.filename()).c_str(), double(length) / kStepsPerSecond, pictures_, leftOut,
                 double(video_.bytes) / 1e6, took, waited);
-        if (!good) RT_LOGF("recorder", "the file could not be completed (%s); it stays as it was written\n", file_.Error().c_str());
+        if (!good) Notice("The video could not be completed (" + file_.Error() + "). It stays as it was recorded; some players can't jump in it.");
         if (video_.parts.size() > 1) Join();
     }
 
@@ -470,6 +470,18 @@ std::filesystem::path PartPath(const std::filesystem::path& first) {
     }
 }
 
+// The first free name of these: "<name>.mp4", "<name> (2).mp4" and so on. A list of moments keeps its name too, and so does a video that
+// is still being completed: its file may not be there yet.
+std::filesystem::path FreePath(const std::filesystem::path& folder, const std::string& name) {
+    for (uint32_t number = 1;; ++number) {
+        const auto path = folder / RuntimeConfigFile::PathFromUtf8(name + (number > 1 ? " (" + std::to_string(number) + ")" : "") + ".mp4");
+        std::error_code error;
+        if (std::filesystem::exists(path, error) || std::filesystem::exists(std::filesystem::path(path).replace_extension(".txt"), error)) continue;
+        std::lock_guard lock(g_videosMutex);
+        if (std::none_of(g_videos.begin(), g_videos.end(), [&](const Video* video) { return video->path == path || video->whole == path; })) return path;
+    }
+}
+
 // Null: from the race's first step.
 bool Start(uint32_t racedata, const Kept* before = nullptr) {
     const auto folder = Folder();
@@ -488,13 +500,13 @@ bool Start(uint32_t racedata, const Kept* before = nullptr) {
     g_stepsFinished = 0;
     g_soundSamples = 0;
     if (before == nullptr) {
-        video->path = folder / RuntimeConfigFile::PathFromUtf8(NameOf(racedata) + ".mp4");
+        video->path = FreePath(folder, NameOf(racedata));
         video->list = std::filesystem::path(video->path).replace_extension(".txt");
     } else {
         const auto first = RuntimeConfigFile::PathFromUtf8(before->parts.front().path);
         video->path = PartPath(first);
-        video->whole = first.parent_path() / first.stem();
-        video->whole += " (whole race).mp4";
+        // A race can be continued from the same save again: the video of the first time stays.
+        video->whole = FreePath(first.parent_path(), RuntimeConfigFile::PathToUtf8(first.stem()) + " (whole race)");
         video->list = std::filesystem::path(video->whole).replace_extension(".txt");
         video->parts = before->parts;
         video->from = before->step + 1;

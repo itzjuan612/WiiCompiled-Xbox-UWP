@@ -1,7 +1,104 @@
+diff --git a/lib/gfx/frame.cpp b/lib/gfx/frame.cpp
+--- a/lib/gfx/frame.cpp
++++ b/lib/gfx/frame.cpp
+@@ -29,6 +29,7 @@
+ #include <bit>
+ #include <chrono>
+ #include <cstdint>
++#include <cstdlib>
+ #include <deque>
+ #include <iterator>
+ #include <memory>
+@@ -335,11 +336,26 @@ void submit_staging(const FramePacket& frame) {
+                                  std::min(AURORA_ALIGN(region.size - at, 4), StagingChunkSize));
+     }
+   }
++  // Earlier frames are submitted by now, so a mesh may be written where they drew its former self from.
++  unmap_staging(frame.meshes.chunks);
++  const std::array meshBuffers{g_resources.vertexBuffer, g_resources.indexBuffer, g_resources.storageBuffer};
++  static_assert(MeshVertices == 0 && MeshIndices == 1 && MeshArrays == 2);
++  for (const auto& copy : frame.meshCopies) {
++    const size_t size = AURORA_ALIGN(copy.size, 4);
++    for (size_t done = 0; done < size;) {
++      const size_t at = copy.from + done;
++      const size_t bytes = std::min(size - done, StagingChunkSize - at % StagingChunkSize);
++      encoder.CopyBufferToBuffer(frame.meshes.chunks[at / StagingChunkSize].buffer, at % StagingChunkSize,
++                                 meshBuffers[copy.buffer], copy.to + done, bytes);
++      done += bytes;
++    }
++  }
+   const auto commands = encoder.Finish();
+   g_queue.Submit(1, &commands);
+   for (const auto& upload : uploads) {
+     recycle_staging(upload.region.chunks, frame.stagingToken);
+   }
++  recycle_staging(frame.meshes.chunks, frame.stagingToken);
+ }
+ 
+ // Frees what a load burst left behind, one buffer per frame. The list is ordered by last use, so a steady load never
+@@ -575,16 +591,29 @@ void initialize() {
+     out = g_device.CreateBuffer(&descriptor);
+   };
+ 
++  const auto patterns = gx::fifo::static_indices();
++  // Bound whole, so the meshes have to fit in one binding with the frame's part.
++  const std::array<uint64_t, MeshBuffers> meshBegins{VertexBufferSize, AURORA_ALIGN(IndexBufferSize + patterns.size_bytes(), 256),
++                                                     DeviceStorageSize};
++  const uint64_t largest = std::min({g_resources.limits.maxStorageBufferBindingSize, g_resources.limits.maxBufferSize,
++                                     uint64_t{UINT32_MAX}});
++  bool keepMeshes = keeps_racer_meshes();
++  if (const char* v = std::getenv("MKW100_TEST_KEEP_MESHES")) keepMeshes = keepMeshes && *v != '0';
++  for (size_t i = 0; i < MeshBuffers; ++i) keepMeshes = keepMeshes && meshBegins[i] + MeshRegionSizes[i] <= largest;
++  for (size_t i = 0; i < MeshBuffers; ++i)
++    g_resources.meshes[i] = {static_cast<uint32_t>(meshBegins[i]), keepMeshes ? MeshRegionSizes[i] : 0};
++
+   createBuffer(g_resources.uniformBuffer, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, UniformBufferSize,
+                "Shared Uniform Buffer");
+   createBuffer(g_resources.vertexBuffer,
+-               wgpu::BufferUsage::Storage | wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst, VertexBufferSize,
++               wgpu::BufferUsage::Storage | wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst,
++               VertexBufferSize + g_resources.meshes[MeshVertices].size,
+                "Shared Vertex Buffer");
+-  const auto patterns = gx::fifo::static_indices();
+   createBuffer(g_resources.indexBuffer, wgpu::BufferUsage::Index | wgpu::BufferUsage::CopyDst,
+-               IndexBufferSize + patterns.size_bytes(), "Shared Index Buffer");
++               meshBegins[MeshIndices] + g_resources.meshes[MeshIndices].size, "Shared Index Buffer");
+   g_queue.WriteBuffer(g_resources.indexBuffer, IndexBufferSize, patterns.data(), patterns.size_bytes());
+-  createBuffer(g_resources.storageBuffer, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst, DeviceStorageSize,
++  createBuffer(g_resources.storageBuffer, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst,
++               DeviceStorageSize + g_resources.meshes[MeshArrays].size,
+                "Shared Storage Buffer");
+ 
+   for (auto& frame : g_framePackets) frame = {};
 diff --git a/lib/gfx/frame_packet.hpp b/lib/gfx/frame_packet.hpp
 --- a/lib/gfx/frame_packet.hpp
 +++ b/lib/gfx/frame_packet.hpp
-@@ -254,6 +254,9 @@ struct FramePacket {
+@@ -231,6 +231,14 @@ struct FrameOp {
+ 
+ using RenderPassList = std::deque<RenderPass>;
+ 
++// Bytes in the frame's mesh staging that go to where a racer mesh stays (see MeshRegion).
++struct MeshCopy {
++  uint32_t buffer = 0; // MeshBuffer
++  uint32_t from = 0;
++  uint32_t to = 0;
++  uint32_t size = 0;
++};
++
+ struct FramePacket {
+   RenderPassList renderPasses;
+   std::deque<TextureCopy> textureCopies;
+@@ -247,6 +255,9 @@ struct FramePacket {
+   StagingRegion indices{.capacity = IndexBufferSize};
+   StagingRegion storage{.capacity = StorageBufferSize};
+   uint32_t storageBase = 0;
++  // Racer meshes that are new or changed.
++  StagingRegion meshes{.capacity = SIZE_MAX};
++  std::vector<MeshCopy> meshCopies;
+   // Texture uploads are cut from the last buffer.
+   std::vector<StagingBuffer> textureStaging;
+   size_t textureStagingUsed = 0;
+@@ -254,6 +265,9 @@ struct FramePacket {
    std::shared_ptr<void> stagingToken;
    wgpu::CommandEncoder encoder;
    std::vector<AfterSubmitCallback> afterSubmitCallbacks;
@@ -12,7 +109,6 @@ diff --git a/lib/gfx/frame_packet.hpp b/lib/gfx/frame_packet.hpp
    uint32_t frameIndex = 0;
    AuroraStats stats{};
 diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
-index e676d76..297935a 100644
 --- a/lib/gfx/recording.cpp
 +++ b/lib/gfx/recording.cpp
 @@ -24,6 +24,9 @@
@@ -25,7 +121,7 @@ index e676d76..297935a 100644
  #include <array>
  #include <cstring>
  #include <new>
-@@ -562,7 +565,182 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
+@@ -562,7 +565,259 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
                                       [packet = &frame, op] { encode_op(packet->encoder, *packet, *op); });
  }
  
@@ -39,6 +135,8 @@ index e676d76..297935a 100644
 +  wgpu::BindGroup textures;
 +  std::vector<uint8_t> vertices, indices, uniforms;
 +  std::array<std::vector<uint8_t>, gx::MaxIndexAttr> arrays;
++  // The bytes above are on the card and the draw points at them there: a frame that draws it copies its uniforms only.
++  bool kept = false;
 +};
 +struct RacerMesh {
 +  RacerTransform inverse{};
@@ -86,6 +184,71 @@ index e676d76..297935a 100644
 +};
 +RacerBytes sVertices, sIndices, sUniforms;
 +
++std::array<uint32_t, MeshBuffers> sMeshUsed{};
++uint64_t sMeshFrame = UINT64_MAX; // the last frame that drew or changed a kept mesh
++uint32_t sCopiedParts = 0;
++
++// Puts a mesh's bytes where they stay for the race. Taken anew every 64 frames, a mesh is as a rule the same as before: then
++// nothing is copied. Of another content but the same size it takes the place of the one before, which only frames that are
++// submitted by then drew: a frame's first use of a key either takes the mesh anew or repeats it, never one after the other.
++void keep_racer(FramePacket& frame, RacerSnapshot& now, const RacerSnapshot* before) {
++  const auto& card = resources().meshes;
++  if (card[MeshVertices].size == 0) return;
++  const uint32_t arrayAlignment = std::max<uint32_t>(resources().limits.minStorageBufferOffsetAlignment, 4);
++  const auto upload = [&](uint32_t buffer, uint32_t to, const std::vector<uint8_t>& bytes) {
++    if (bytes.empty()) return;
++    const auto from = push(frame.meshes, bytes.data(), bytes.size(), 4);
++    frame.meshCopies.push_back({.buffer = buffer, .from = from.offset, .to = to, .size = from.size});
++  };
++  for (size_t p = 0; p < now.parts.size(); ++p) {
++    auto& part = now.parts[p];
++    const auto* old = before && p < before->parts.size() && before->parts[p].kept ? &before->parts[p] : nullptr;
++    if (old) {
++      bool fits = old->vertices.size() == part.vertices.size() && old->indices.size() == part.indices.size();
++      for (size_t i = 0; i < part.arrays.size(); ++i) fits = fits && old->arrays[i].size() == part.arrays[i].size();
++      if (!fits) old = nullptr;
++    }
++    uint32_t vertices, indices;
++    std::array<uint32_t, gx::MaxIndexAttr> arrays{};
++    if (old) {
++      vertices = old->draw.vertRange.offset;
++      indices = old->draw.idxRange.offset;
++      for (size_t i = 0; i < arrays.size(); ++i) arrays[i] = old->draw.immediateData.arrayStart[i];
++    } else {
++      auto used = sMeshUsed;
++      const auto take = [&](uint32_t buffer, size_t size, uint32_t alignment) {
++        const uint32_t at = AURORA_ALIGN(used[buffer], alignment);
++        used[buffer] = at + static_cast<uint32_t>(AURORA_ALIGN(size, 4));
++        return card[buffer].begin + at;
++      };
++      vertices = take(MeshVertices, part.vertices.size(), 4);
++      indices = take(MeshIndices, part.indices.size(), 4);
++      for (size_t i = 0; i < arrays.size(); ++i)
++        if (!part.arrays[i].empty()) arrays[i] = take(MeshArrays, part.arrays[i].size(), arrayAlignment);
++      bool full = false;
++      for (size_t i = 0; i < MeshBuffers; ++i) full = full || used[i] > card[i].size;
++      if (full) {
++        static bool told = false;
++        if (!std::exchange(told, true)) Log.warn("no more room for racer meshes on the card: the others are copied every frame");
++        continue;
++      }
++      sMeshUsed = used;
++    }
++    if (!old || old->vertices != part.vertices) upload(MeshVertices, vertices, part.vertices);
++    if (!old || old->indices != part.indices) upload(MeshIndices, indices, part.indices);
++    for (size_t i = 0; i < arrays.size(); ++i)
++      if (!old || old->arrays[i] != part.arrays[i]) upload(MeshArrays, arrays[i], part.arrays[i]);
++    auto& draw = part.draw;
++    draw.vertRange.offset = vertices;
++    draw.immediateData.vtxStart = vertices;
++    if (!part.indices.empty()) draw.idxRange.offset = indices;
++    for (size_t i = 0; i < arrays.size(); ++i)
++      if (!part.arrays[i].empty()) draw.immediateData.arrayStart[i] = arrays[i];
++    part.kept = true;
++  }
++  sMeshFrame = frame.frameId;
++}
++
 +// a rigid cpu mesh uses static vertex arrays and fixed materials. save the finished
 +// draw after any merged strips and keep the bind group alive until submission.
 +void save_racer(uint32_t key, RacerMesh& mesh) {
@@ -110,6 +273,8 @@ index e676d76..297935a 100644
 +        (draw.idxRange.offset < IndexBufferSize && !sIndices.copy(part.indices, draw.idxRange)) ||
 +        !sUniforms.copy(part.uniforms, draw.uniformRange)) return;
 +  }
++  const auto before = sSnapshots.find(key); // only this thread changes the map
++  keep_racer(frame, *snapshot, before != sSnapshots.end() ? before->second.get() : nullptr);
 +  const std::lock_guard lock(sSnapshotLock);
 +  sSnapshots[key] = std::move(snapshot);
 +}
@@ -134,19 +299,25 @@ index e676d76..297935a 100644
 +    if (layout.key != snapshot.layout) draw.pipeline = find_pipeline(part.config, layout, true);
 +    size_t storage = 0;
 +    for (const auto& a : part.arrays) storage += a.size();
-+    if (!draw_space_available(part.vertices.size(), part.indices.size(), storage, part.arrays.size(), 2 * gx::MaxUniformSize)) {
++    if (part.kept ? !draw_space_available(0, 0, 0, 0, 2 * gx::MaxUniformSize)
++                  : !draw_space_available(part.vertices.size(), part.indices.size(), storage, part.arrays.size(), 2 * gx::MaxUniformSize)) {
 +      Log.warn("insufficient staging for racer mesh {}", key);
 +      return;
 +    }
 +    // same layout as build_uniform for triangles
 +    std::memcpy(part.uniforms.data() + 16, &projection, sizeof(projection));
-+    draw.vertRange = push_verts(part.vertices.data(), part.vertices.size(), 4);
-+    draw.immediateData.vtxStart = draw.vertRange.offset;
-+    if (!part.indices.empty()) draw.idxRange = push_indices(part.indices.data(), part.indices.size(), 4);
 +    draw.uniformRange = push_uniform(part.uniforms.data(), part.uniforms.size());
-+    for (size_t i = 0; i < part.arrays.size(); ++i) {
-+      const auto& a = part.arrays[i];
-+      if (!a.empty()) draw.immediateData.arrayStart[i] = push_storage(a.data(), a.size()).offset;
++    if (part.kept) {
++      sMeshFrame = frame.frameId;
++    } else {
++      ++sCopiedParts;
++      draw.vertRange = push_verts(part.vertices.data(), part.vertices.size(), 4);
++      draw.immediateData.vtxStart = draw.vertRange.offset;
++      if (!part.indices.empty()) draw.idxRange = push_indices(part.indices.data(), part.indices.size(), 4);
++      for (size_t i = 0; i < part.arrays.size(); ++i) {
++        const auto& a = part.arrays[i];
++        if (!a.empty()) draw.immediateData.arrayStart[i] = push_storage(a.data(), a.size()).offset;
++      }
 +    }
 +    mesh.commands.push_back(frame.renderPasses[g_recorder.currentRenderPass].commands.size());
 +    push_draw_command(make_draw_command<gx::render>(draw));
@@ -200,7 +371,9 @@ index e676d76..297935a 100644
 +  static uint32_t incomplete = 0;
 +  const bool tell = missing != 0 && (++incomplete & (incomplete - 1)) == 0;
 +  if (tell || (missing != 0 && audit) || (submitted && (audit || (log && ++passes % 60 == 0))))
-+    Log.info("racer pass: {} model instances in {} gpu draws, {} without a mesh", submitted, draws, missing);
++    Log.info("racer pass: {} model instances in {} gpu draws, {} without a mesh; {} KiB of meshes on the card, {} parts copied",
++             submitted, draws, missing, (sMeshUsed[0] + sMeshUsed[1] + sMeshUsed[2]) >> 10, sCopiedParts);
++  sCopiedParts = 0;
 +}
 +
  void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
@@ -208,7 +381,7 @@ index e676d76..297935a 100644
    seal_pass(frame, passIndex);
    auto& pass = frame.renderPasses[passIndex];
    pass.captureDepthSnapshot = pass.captureDepthSnapshot && depth_peek::claim_snapshot();
-@@ -575,7 +753,44 @@ void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
+@@ -575,7 +830,46 @@ void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
  
  namespace detail {
  
@@ -223,6 +396,8 @@ index e676d76..297935a 100644
 +      const std::lock_guard lock(sSnapshotLock);
 +      sSnapshots.clear();
 +      sRaceEpoch = key;
++      // The next race's meshes go where this one's were, unless the frame being recorded still draws those.
++      if (g_recorder.active() && g_recorder.frame().frameId != sMeshFrame) sMeshUsed = {};
 +    }
 +  } else if (action == 1) {
 +    sVertices.bytes.clear();
@@ -253,7 +428,7 @@ index e676d76..297935a 100644
    CHECK(!g_recorder.active(), "A recording session is already active");
    if (g_recorder.normalRequested && webgpu::enable_normal_buffer()) {
      g_recorder.normalRequested = false;
-@@ -652,6 +867,11 @@ RecordedFrame end_recording() {
+@@ -652,6 +946,13 @@ RecordedFrame end_recording() {
  }
  
  void shutdown_recording() {
@@ -261,11 +436,13 @@ index e676d76..297935a 100644
 +    const std::lock_guard lock(sSnapshotLock);
 +    sSnapshots.clear();
 +    sRaceEpoch = 0;
++    sMeshUsed = {};
++    sMeshFrame = UINT64_MAX;
 +  }
    for (auto& pool : g_passSnapshotPools) {
      pool = {};
    }
-@@ -1235,6 +1455,20 @@ bool push_encoder_task_from_fifo(EncoderTaskId type, const void* payload, size_t
+@@ -1235,6 +1536,20 @@ bool push_encoder_task_from_fifo(EncoderTaskId type, const void* payload, size_t
  
  template <>
  void push_draw_command(gx::DrawData data) {
@@ -286,7 +463,7 @@ index e676d76..297935a 100644
    push_draw_command(make_draw_command<gx::render>(data));
  }
  
-@@ -1277,7 +1511,9 @@ Range push_verts(const uint8_t* data, size_t length, size_t alignment) {
+@@ -1277,7 +1592,9 @@ Range push_verts(const uint8_t* data, size_t length, size_t alignment) {
    if (!check_recording("push_verts")) {
      return {};
    }
@@ -297,7 +474,7 @@ index e676d76..297935a 100644
  }
  
  Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
-@@ -1285,7 +1521,9 @@ Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
+@@ -1285,7 +1602,9 @@ Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
    if (!check_recording("push_indices")) {
      return {};
    }
@@ -308,7 +485,7 @@ index e676d76..297935a 100644
  }
  
  Range push_uniform(const uint8_t* data, size_t length) {
-@@ -1293,7 +1531,9 @@ Range push_uniform(const uint8_t* data, size_t length) {
+@@ -1293,7 +1612,9 @@ Range push_uniform(const uint8_t* data, size_t length) {
    if (!check_recording("push_uniform")) {
      return {};
    }
@@ -320,7 +497,6 @@ index e676d76..297935a 100644
  
  std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
 diff --git a/lib/gfx/recording.hpp b/lib/gfx/recording.hpp
-index a3a1573..902b4eb 100644
 --- a/lib/gfx/recording.hpp
 +++ b/lib/gfx/recording.hpp
 @@ -10,6 +10,8 @@
@@ -342,8 +518,45 @@ index a3a1573..902b4eb 100644
  
  // A region of the frame that was recorded last.
  class StagedRegion final : public StagedBytes {
+diff --git a/lib/gfx/resources.hpp b/lib/gfx/resources.hpp
+--- a/lib/gfx/resources.hpp
++++ b/lib/gfx/resources.hpp
+@@ -2,6 +2,8 @@
+ 
+ #include "types.hpp"
+ 
++#include <array>
++
+ namespace aurora::gfx {
+ inline constexpr bool UseTextureBuffer = true;
+ // mkw100: enough for 2048 racers. set_frame_buffers (aurora_set_frame_buffers) sets them, before initialize().
+@@ -28,6 +30,17 @@ inline uint32_t next_storage_base(uint32_t base, uint32_t staged, uint32_t align
+   return next + StorageBufferSize <= DeviceStorageSize ? next : 0;
+ }
+ 
++// mkw100: racer meshes that stay on the card for a whole race lie behind the frame's part of the same three buffers.
++enum MeshBuffer : uint32_t { MeshVertices, MeshIndices, MeshArrays, MeshBuffers };
++struct MeshRegion {
++  uint32_t begin = 0;
++  uint32_t size = 0; // 0: no room for them, they are copied every frame
++};
++// 24 characters with 12 vehicles each fill about half of it. Fields up to 255 racers, which have smaller buffers, draw no
++// racers as instances.
++inline constexpr std::array<uint32_t, MeshBuffers> MeshRegionSizes{16u << 20, 8u << 20, 24u << 20};
++inline bool keeps_racer_meshes() noexcept { return StorageBufferSize >= 96u << 20; }
++
+ struct Resources {
+   wgpu::Buffer vertexBuffer;
+   wgpu::Buffer uniformBuffer;
+@@ -38,6 +51,7 @@ struct Resources {
+   wgpu::BindGroupLayout uniformBindGroupLayout;
+   wgpu::BindGroup uniformBindGroup;
+   wgpu::Limits limits;
++  std::array<MeshRegion, MeshBuffers> meshes{};
+   AuroraStats stats{};
+ };
+ 
 diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
-index 240a9a8..385dc03 100644
 --- a/lib/gx/command_processor.cpp
 +++ b/lib/gx/command_processor.cpp
 @@ -7,6 +7,7 @@
@@ -408,7 +621,6 @@ index 240a9a8..385dc03 100644
 +  finish_draw();
 +}
 diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
-index e36883a..7f663a8 100644
 --- a/lib/gx/gx.hpp
 +++ b/lib/gx/gx.hpp
 @@ -80,7 +80,7 @@ struct DrawImmediateData {
@@ -421,7 +633,6 @@ index e36883a..7f663a8 100644
  };
  static_assert(std::has_unique_object_representations_v<DrawImmediateData>);
 diff --git a/lib/gx/pipeline.cpp b/lib/gx/pipeline.cpp
-index 1ad3876..0ec7f11 100644
 --- a/lib/gx/pipeline.cpp
 +++ b/lib/gx/pipeline.cpp
 @@ -11,6 +11,7 @@
@@ -467,7 +678,6 @@ index 1ad3876..0ec7f11 100644
  
  } // namespace aurora::gx
 diff --git a/lib/gx/pipeline.hpp b/lib/gx/pipeline.hpp
-index 7e2af55..9d9a093 100644
 --- a/lib/gx/pipeline.hpp
 +++ b/lib/gx/pipeline.hpp
 @@ -20,7 +20,7 @@ struct DrawData {
@@ -480,7 +690,6 @@ index 7e2af55..9d9a093 100644
    uint32_t version = GXPipelineConfigVersion;
    uint32_t msaaSamples = 1; // deprecated
 diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
-index de7398b..2d01139 100644
 --- a/lib/gx/shader.cpp
 +++ b/lib/gx/shader.cpp
 @@ -1086,8 +1086,8 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
@@ -544,7 +753,6 @@ index de7398b..2d01139 100644
  var<uniform> ubuf: Uniform;{1}
  
 diff --git a/tests/gx_test_stubs.cpp b/tests/gx_test_stubs.cpp
-index 3d76c25..1627d21 100644
 --- a/tests/gx_test_stubs.cpp
 +++ b/tests/gx_test_stubs.cpp
 @@ -49,6 +49,9 @@ auto fmt::formatter<AuroraLogLevel>::format(AuroraLogLevel level, format_context

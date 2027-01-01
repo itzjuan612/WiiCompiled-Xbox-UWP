@@ -604,6 +604,8 @@ struct RacerPart {
   wgpu::BindGroup textures;
   std::vector<uint8_t> vertices, indices, uniforms;
   std::array<std::vector<uint8_t>, gx::MaxIndexAttr> arrays;
+  // The bytes above are on the card and the draw points at them there: a frame that draws it copies its uniforms only.
+  bool kept = false;
 };
 struct RacerMesh {
   RacerTransform inverse{};
@@ -651,6 +653,71 @@ struct RacerBytes {
 };
 RacerBytes sVertices, sIndices, sUniforms;
 
+std::array<uint32_t, MeshBuffers> sMeshUsed{};
+uint64_t sMeshFrame = UINT64_MAX; // the last frame that drew or changed a kept mesh
+uint32_t sCopiedParts = 0;
+
+// Puts a mesh's bytes where they stay for the race. Taken anew every 64 frames, a mesh is as a rule the same as before: then
+// nothing is copied. Of another content but the same size it takes the place of the one before, which only frames that are
+// submitted by then drew: a frame's first use of a key either takes the mesh anew or repeats it, never one after the other.
+void keep_racer(FramePacket& frame, RacerSnapshot& now, const RacerSnapshot* before) {
+  const auto& card = resources().meshes;
+  if (card[MeshVertices].size == 0) return;
+  const uint32_t arrayAlignment = std::max<uint32_t>(resources().limits.minStorageBufferOffsetAlignment, 4);
+  const auto upload = [&](uint32_t buffer, uint32_t to, const std::vector<uint8_t>& bytes) {
+    if (bytes.empty()) return;
+    const auto from = push(frame.meshes, bytes.data(), bytes.size(), 4);
+    frame.meshCopies.push_back({.buffer = buffer, .from = from.offset, .to = to, .size = from.size});
+  };
+  for (size_t p = 0; p < now.parts.size(); ++p) {
+    auto& part = now.parts[p];
+    const auto* old = before && p < before->parts.size() && before->parts[p].kept ? &before->parts[p] : nullptr;
+    if (old) {
+      bool fits = old->vertices.size() == part.vertices.size() && old->indices.size() == part.indices.size();
+      for (size_t i = 0; i < part.arrays.size(); ++i) fits = fits && old->arrays[i].size() == part.arrays[i].size();
+      if (!fits) old = nullptr;
+    }
+    uint32_t vertices, indices;
+    std::array<uint32_t, gx::MaxIndexAttr> arrays{};
+    if (old) {
+      vertices = old->draw.vertRange.offset;
+      indices = old->draw.idxRange.offset;
+      for (size_t i = 0; i < arrays.size(); ++i) arrays[i] = old->draw.immediateData.arrayStart[i];
+    } else {
+      auto used = sMeshUsed;
+      const auto take = [&](uint32_t buffer, size_t size, uint32_t alignment) {
+        const uint32_t at = AURORA_ALIGN(used[buffer], alignment);
+        used[buffer] = at + static_cast<uint32_t>(AURORA_ALIGN(size, 4));
+        return card[buffer].begin + at;
+      };
+      vertices = take(MeshVertices, part.vertices.size(), 4);
+      indices = take(MeshIndices, part.indices.size(), 4);
+      for (size_t i = 0; i < arrays.size(); ++i)
+        if (!part.arrays[i].empty()) arrays[i] = take(MeshArrays, part.arrays[i].size(), arrayAlignment);
+      bool full = false;
+      for (size_t i = 0; i < MeshBuffers; ++i) full = full || used[i] > card[i].size;
+      if (full) {
+        static bool told = false;
+        if (!std::exchange(told, true)) Log.warn("no more room for racer meshes on the card: the others are copied every frame");
+        continue;
+      }
+      sMeshUsed = used;
+    }
+    if (!old || old->vertices != part.vertices) upload(MeshVertices, vertices, part.vertices);
+    if (!old || old->indices != part.indices) upload(MeshIndices, indices, part.indices);
+    for (size_t i = 0; i < arrays.size(); ++i)
+      if (!old || old->arrays[i] != part.arrays[i]) upload(MeshArrays, arrays[i], part.arrays[i]);
+    auto& draw = part.draw;
+    draw.vertRange.offset = vertices;
+    draw.immediateData.vtxStart = vertices;
+    if (!part.indices.empty()) draw.idxRange.offset = indices;
+    for (size_t i = 0; i < arrays.size(); ++i)
+      if (!part.arrays[i].empty()) draw.immediateData.arrayStart[i] = arrays[i];
+    part.kept = true;
+  }
+  sMeshFrame = frame.frameId;
+}
+
 // a rigid cpu mesh uses static vertex arrays and fixed materials. save the finished
 // draw after any merged strips and keep the bind group alive until submission.
 void save_racer(uint32_t key, RacerMesh& mesh) {
@@ -675,6 +742,8 @@ void save_racer(uint32_t key, RacerMesh& mesh) {
         (draw.idxRange.offset < IndexBufferSize && !sIndices.copy(part.indices, draw.idxRange)) ||
         !sUniforms.copy(part.uniforms, draw.uniformRange)) return;
   }
+  const auto before = sSnapshots.find(key); // only this thread changes the map
+  keep_racer(frame, *snapshot, before != sSnapshots.end() ? before->second.get() : nullptr);
   const std::lock_guard lock(sSnapshotLock);
   sSnapshots[key] = std::move(snapshot);
 }
@@ -699,19 +768,25 @@ void replay_racer(uint32_t key, RacerMesh& mesh) {
     if (layout.key != snapshot.layout) draw.pipeline = find_pipeline(part.config, layout, true);
     size_t storage = 0;
     for (const auto& a : part.arrays) storage += a.size();
-    if (!draw_space_available(part.vertices.size(), part.indices.size(), storage, part.arrays.size(), 2 * gx::MaxUniformSize)) {
+    if (part.kept ? !draw_space_available(0, 0, 0, 0, 2 * gx::MaxUniformSize)
+                  : !draw_space_available(part.vertices.size(), part.indices.size(), storage, part.arrays.size(), 2 * gx::MaxUniformSize)) {
       Log.warn("insufficient staging for racer mesh {}", key);
       return;
     }
     // same layout as build_uniform for triangles
     std::memcpy(part.uniforms.data() + 16, &projection, sizeof(projection));
-    draw.vertRange = push_verts(part.vertices.data(), part.vertices.size(), 4);
-    draw.immediateData.vtxStart = draw.vertRange.offset;
-    if (!part.indices.empty()) draw.idxRange = push_indices(part.indices.data(), part.indices.size(), 4);
     draw.uniformRange = push_uniform(part.uniforms.data(), part.uniforms.size());
-    for (size_t i = 0; i < part.arrays.size(); ++i) {
-      const auto& a = part.arrays[i];
-      if (!a.empty()) draw.immediateData.arrayStart[i] = push_storage(a.data(), a.size()).offset;
+    if (part.kept) {
+      sMeshFrame = frame.frameId;
+    } else {
+      ++sCopiedParts;
+      draw.vertRange = push_verts(part.vertices.data(), part.vertices.size(), 4);
+      draw.immediateData.vtxStart = draw.vertRange.offset;
+      if (!part.indices.empty()) draw.idxRange = push_indices(part.indices.data(), part.indices.size(), 4);
+      for (size_t i = 0; i < part.arrays.size(); ++i) {
+        const auto& a = part.arrays[i];
+        if (!a.empty()) draw.immediateData.arrayStart[i] = push_storage(a.data(), a.size()).offset;
+      }
     }
     mesh.commands.push_back(frame.renderPasses[g_recorder.currentRenderPass].commands.size());
     push_draw_command(make_draw_command<gx::render>(draw));
@@ -765,7 +840,9 @@ void finish_racers(RenderPass& pass) {
   static uint32_t incomplete = 0;
   const bool tell = missing != 0 && (++incomplete & (incomplete - 1)) == 0;
   if (tell || (missing != 0 && audit) || (submitted && (audit || (log && ++passes % 60 == 0))))
-    Log.info("racer pass: {} model instances in {} gpu draws, {} without a mesh", submitted, draws, missing);
+    Log.info("racer pass: {} model instances in {} gpu draws, {} without a mesh; {} KiB of meshes on the card, {} parts copied",
+             submitted, draws, missing, (sMeshUsed[0] + sMeshUsed[1] + sMeshUsed[2]) >> 10, sCopiedParts);
+  sCopiedParts = 0;
 }
 
 void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
@@ -793,6 +870,8 @@ void racer_model(uint32_t action, uint32_t key, const float* view) {
       const std::lock_guard lock(sSnapshotLock);
       sSnapshots.clear();
       sRaceEpoch = key;
+      // The next race's meshes go where this one's were, unless the frame being recorded still draws those.
+      if (g_recorder.active() && g_recorder.frame().frameId != sMeshFrame) sMeshUsed = {};
     }
   } else if (action == 1) {
     sVertices.bytes.clear();
@@ -903,6 +982,8 @@ void shutdown_recording() {
     const std::lock_guard lock(sSnapshotLock);
     sSnapshots.clear();
     sRaceEpoch = 0;
+    sMeshUsed = {};
+    sMeshFrame = UINT64_MAX;
   }
   for (auto& pool : g_passSnapshotPools) {
     pool = {};
@@ -944,9 +1025,9 @@ bool is_offscreen_cached(uint32_t width, uint32_t height, wgpu::TextureFormat co
 
 } // namespace testing
 
-void increment_merged_draw_count() noexcept {
+void increment_merged_draw_count(uint32_t count) noexcept {
   if (g_recorder.active()) {
-    ++g_recorder.mergedDrawCallCount;
+    g_recorder.mergedDrawCallCount += count;
   }
 }
 

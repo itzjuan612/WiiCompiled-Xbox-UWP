@@ -39,8 +39,11 @@
 #include "runtime_log.h"
 #include "save_state.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
+#include <vector>
 
 extern "C" uint32_t MKW100_PlayerSlotOffset(uint32_t index);
 
@@ -54,6 +57,12 @@ constexpr uint32_t KartLod_HandleMergedKart = 0x11;   // Kart::BRRESHandle: u8, 
 constexpr uint32_t KartLod_HandleSplitLocal = 0x12;   // Kart::BRRESHandle: u8, a split-screen local player
 constexpr uint32_t KartLod_HandleRacer = 0x13;        // Kart::BRRESHandle: u8 racer
 constexpr uint32_t KartLod_DriverCpuModel = 0xA8;     // DriverController: u8, build "model_cpu"
+constexpr uint32_t KartLod_Screens = 0x27;            // Racedata: u8, screens in this race
+constexpr uint32_t KartLod_Kmp = 0x809BD6E8;          // KMP::Manager*
+constexpr uint32_t KartLod_ObjectScreens = 0x3A;      // a raw GOBJ entry: u16, for how many screens it is
+constexpr uint32_t KartLod_BrresExists = 0x8055BA00;  // ModelDirector::BRRESExists(archive, name)
+constexpr uint32_t KartLod_CourseModelName = 0x808A4BF7;  // "course_d_model.brres"
+constexpr uint16_t KartLod_FixedParts[] = {0x12F, 0x131, 0x153, 0x161};  // castletree1, castletree2, FlagA2, windmill
 constexpr uint32_t KartLod_Racers = PlayerSlots::kMaxPlayers;
 
 bool g_lowDetail[KartLod_Racers];  // racers whose archive was loaded at level 2 here
@@ -124,6 +133,11 @@ void KartLod_OnLoadKartArchive(CpuContext* ctx) {
     }
 }
 
+// A racer who wears a skin (base_skins.cpp): the function above does not run for that one.
+void KartLod_KeepFullDetail(uint32_t racer) {
+    if (racer < KartLod_Racers) g_lowDetail[racer] = false;
+}
+
 // Kart::BRRESHandle::__ct(this, ?, ghost, racer): the merged kart for a low-detail racer.
 extern "C" void KartBRRESHandle_ct_80576b3c(CpuContext* ctx) {
     const uint32_t handle = ctx->gpr[3];
@@ -165,12 +179,52 @@ extern "C" void ArchiveMgr_LoadCourseArchive_80540760(CpuContext* ctx) {
 }
 REGISTER_NATIVE_WRAPPER_AS(0x80540760, ArchiveMgr_LoadCourseArchive_80540760, "ArchiveMgr_LoadCourseArchive_80540760");
 
+// ObjectsMgr::CreateAllObjects(this, ...) places those objects of the course file (KMP, GOBJ) that are meant for the number of
+// screens (Racedata +0x27): raw entry +0x3A, bit 0 one screen, bit 1 two, bit 2 three or four. The split-screen model of Moo Moo
+// Meadows has the start banner, the trees and the windmill as fixed parts, and that of Mario Circuit its trees; their objects are
+// for one screen only. With that model on one screen all of them stood there twice, and the sails of the windmill's object, which
+// take the texture kazari_01 of the course (kazari_01_d in that model), wore whatever was drawn before them. The objects are left
+// out here, as in split screen. None of them is solid, so the race stays the same.
+bool KartLod_SplitScreenCourse(CpuContext* ctx) {
+    const CpuContext saved = *ctx;
+    ctx->gpr[3] = 1;  // the course's archive
+    ctx->gpr[4] = KartLod_CourseModelName;
+    InvokeIndirectCpu(KartLod_BrresExists, ctx);  // what CourseMgr::CreateInstance asks to choose the model
+    const bool there = ctx->gpr[3] != 0;
+    *ctx = saved;
+    return there;
+}
+
+extern "C" void ObjectsMgr_CreateAllObjects_80826e8c(CpuContext* ctx) {
+    std::vector<uint32_t> fixed;  // raw entries of the objects that the course model has already
+    const uint32_t racedata = Memory::Read32(KartLod_Racedata), kmp = Memory::Read32(KartLod_Kmp);
+    const uint32_t section = Memory::IsObjectRam(kmp) ? Memory::Read32(kmp + 0x28) : 0;
+    if (Memory::IsObjectRam(racedata) && Memory::Read8(racedata + KartLod_Screens) == 1 && Memory::IsObjectRam(section) &&
+        KartLod_SplitScreenCourse(ctx)) {
+        const uint32_t holders = Memory::Read32(section), count = Memory::Read16(section + 4);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t holder = Memory::Read32(holders + 4 * i), raw = Memory::IsObjectRam(holder) ? Memory::Read32(holder) : 0;
+            if (raw == 0) continue;
+            const uint16_t id = Memory::Read16(raw), screens = Memory::Read16(raw + KartLod_ObjectScreens);
+            if ((screens & 7) != 1 || std::find(std::begin(KartLod_FixedParts), std::end(KartLod_FixedParts), id) == std::end(KartLod_FixedParts)) continue;
+            Memory::Write16(raw + KartLod_ObjectScreens, uint16_t(screens & ~1));
+            fixed.push_back(raw);
+        }
+        if (!fixed.empty()) RT_LOGF("kart-lod", "%zu objects are left out: the split-screen course model has them already\n", fixed.size());
+    }
+    MKW_GUEST_NEXT(80826E8C)(ctx);
+    // The course file stays in memory when a race is started again.
+    for (const uint32_t raw : fixed) Memory::Write16(raw + KartLod_ObjectScreens, uint16_t(Memory::Read16(raw + KartLod_ObjectScreens) | 1));
+}
+REGISTER_NATIVE_WRAPPER_AS(0x80826E8C, ObjectsMgr_CreateAllObjects_80826e8c, "ObjectsMgr_CreateAllObjects_80826e8c");
+
 // DriverController::CreateModelDirectors(this, ..., handle r6, ghost r7): "model_cpu" for a
 // low-detail racer.
 extern "C" void DriverController_CreateModelDirectors_807d21f8(CpuContext* ctx) {
     const uint32_t handle = ctx->gpr[6];
     if (Memory::IsObjectRam(handle)) {
         const uint32_t racer = WideBytes::Read(handle + KartLod_HandleRacer);
+        BaseSkins::OnCreateDriver(ctx->gpr[3], racer);
         if ((racer < KartLod_Racers && g_lowDetail[racer] && !BaseSkins::FullDriver(racer)) || BaseSkins::LightDriver(racer)) Memory::Write8(ctx->gpr[3] + KartLod_DriverCpuModel, 1);
     }
     MKW_GUEST_NEXT(807D21F8)(ctx);

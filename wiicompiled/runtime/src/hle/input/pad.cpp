@@ -172,7 +172,7 @@ extern "C" uint32_t PAD__Read_HLE(uint32_t statusPtr)
         }
     }
     // DIAG MKW100_TEST_MENU_KEYS="600 A 60 L L R*90 r shot": pad 0 plays this, a step after the other: a number waits that many reads,
-    // A B U D L R S (Start) press that button (l r u d: the stick) for 6 reads or *<reads>, 24 reads apart, any other word goes to the log.
+    // A B U D L R S (Start) T (the L trigger) press that button (l r u d: the stick) for 6 reads or *<reads>, 24 reads apart, any other word goes to the log.
     // 2:A presses on controller 2 (to 4); a controller that has steps counts as connected from the start.
     if (static const char* const keys = std::getenv("MKW100_TEST_MENU_KEYS"); keys != nullptr) {
         struct Step { char key; uint32_t hold, gap; std::string word; uint32_t pad = 0; };
@@ -186,7 +186,7 @@ extern "C" uint32_t PAD__Read_HLE(uint32_t statusPtr)
                     word.erase(0, 2);
                 }
                 const size_t star = word.find('*');
-                const bool key = std::strchr("ABUDLRSudlr", word[0]) != nullptr && (word.size() == 1 || star == 1);
+                const bool key = std::strchr("ABUDLRSTudlr", word[0]) != nullptr && (word.size() == 1 || star == 1);
                 if (std::isdigit(static_cast<unsigned char>(word[0]))) all.push_back({0, 0, uint32_t(std::stoul(word)), ""});
                 else if (key) all.push_back({word[0], star == 1 ? uint32_t(std::stoul(word.substr(2))) : 6u, 24, "", pad});
                 else all.push_back({0, 0, 1, word});
@@ -216,6 +216,7 @@ extern "C" uint32_t PAD__Read_HLE(uint32_t statusPtr)
                 case 'L': pad.button |= PAD_BUTTON_LEFT; break;
                 case 'R': pad.button |= PAD_BUTTON_RIGHT; break;
                 case 'S': pad.button |= PAD_BUTTON_START; break;
+                case 'T': pad.button |= PAD_TRIGGER_L; break;
                 case 'u': pad.stickY = 100; break;
                 case 'd': pad.stickY = -100; break;
                 case 'l': pad.stickX = -100; break;

@@ -12,7 +12,7 @@ For offline races on Windows and on Macs with Apple silicon. Two kinds:
 
 ## On disk
 
-`Continue-Race.cmd` goes on from the newest saved race. `Continue-Race.cmd -File "<file>"` takes another one. The game first sets the race up
+`Continue-Race.cmd` goes on from the newest saved race. `.\Continue-Race.cmd -File "<file>"` takes another one. The game first sets the race up
 as it did the first time, which takes as long as then, and then goes on from the saved moment.
 
 - **Only the build of the game that saved a race can go on with it.** After an update the game says so and does nothing to the file. Finish a
@@ -35,7 +35,7 @@ as it did the first time, which takes as long as then, and then goes on from the
 
 A race that is recorded goes on in a second file, "... (part 2).mp4". When the race is over, the game puts the parts together in
 "... (whole race).mp4", without encoding anything again, and deletes the last part. The first one stays: it may have more of the race than was
-used. Where the two meet, no picture is missing or there twice; the sound can be off by up to a fiftieth of a second. If the parts cannot be
+used. Continue the same save again and the next one is called "... (whole race) (2).mp4"; no video is ever replaced. Where the two meet, no picture is missing or there twice; the sound can be off by up to a fiftieth of a second. If the parts cannot be
 put together, they stay as they are and follow each other without a gap.
 
 ## How it works

@@ -107,6 +107,28 @@ inline uint64_t PpcStorePairPsqFloatBitsPackedInline(uint64_t value)
 #endif
 }
 
+#if defined(__aarch64__)
+// The two functions above for both lanes at once, without a trip to the integer registers. Integer compares, because a
+// finite-math build may drop the ones for NaN and FZ would hide a subnormal.
+MKW_PPC_FORCE_INLINE uint32x2_t PpcLoadPairPsqFloatBitsLanesInline(uint32x2_t lanes)
+{
+    const uint32x2_t nan = vcgt_u32(vshl_n_u32(lanes, 1), vdup_n_u32(0xFF000000u));
+    return vorr_u32(lanes, vand_u32(nan, vdup_n_u32(0x00400000u)));
+}
+
+// A shift by one gives a lane its sign alone: 0x7FFFFFFF where the exponent is zero.
+MKW_PPC_FORCE_INLINE uint32x2_t PpcFlushPairPsqFloatBitsLanesInline(uint32x2_t lanes)
+{
+    const uint32x2_t normal = vtst_u32(lanes, vdup_n_u32(0x7F800000u));
+    return vbic_u32(lanes, vshr_n_u32(vmvn_u32(normal), 1));
+}
+
+MKW_PPC_FORCE_INLINE uint32x2_t PpcStorePairPsqFloatBitsLanesInline(uint32x2_t lanes)
+{
+    return PpcFlushPairPsqFloatBitsLanesInline(PpcLoadPairPsqFloatBitsLanesInline(lanes));
+}
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64)
 inline __m128i PpcPsqSwapPairBytesInline(__m128i lanes)
 {
@@ -128,15 +150,10 @@ inline double PpcLoadPairPsqFloatFromHostInline(const uint8_t* host)
     return PpcM128ToPsInline(_mm_castsi128_ps(
         PpcLoadPairPsqFloatBitsLanesInline(PpcPsqSwapPairBytesInline(raw))));
 #elif defined(__aarch64__)
-    // The x86 path's full 8-byte pshufb reversal plus a same-endian load is,
-    // taken together, exactly a 64-bit byteswap of a plain little-endian load:
-    // it turns the on-disk [ps0 big-endian][ps1 big-endian] byte layout into a
-    // native uint64 with low 32 bits = ps1, high 32 bits = ps0 (this file's
-    // documented packed-double lane convention).
-    uint64_t raw = 0;
-    std::memcpy(&raw, host, sizeof(raw));
-    const uint64_t swapped = __builtin_bswap64(raw);
-    return PpcBitCastToDoubleInline(PpcLoadPairPsqFloatBitsPackedInline(swapped));
+    // A reversal of all 8 bytes turns [ps0 big-endian][ps1 big-endian] into this file's packed-double
+    // lanes: low 32 bits = ps1, high 32 bits = ps0.
+    const uint32x2_t lanes = vreinterpret_u32_u8(vrev64_u8(vld1_u8(host)));
+    return PpcM128ToPsInline(vreinterpret_f32_u32(PpcLoadPairPsqFloatBitsLanesInline(lanes)));
 #endif
 }
 
@@ -148,11 +165,9 @@ inline void PpcStorePairPsqFloatToHostInline(uint8_t* host, double value)
         _mm_castps_si128(PpcPsToM128Inline(value)));
     _mm_storel_epi64(reinterpret_cast<__m128i*>(host), PpcPsqSwapPairBytesInline(lanes));
 #elif defined(__aarch64__)
-    // Inverse of the load path above: bswap64 is its own inverse, so applying
-    // it to the quieted packed value reproduces the on-disk big-endian bytes.
-    const uint64_t quieted = PpcStorePairPsqFloatBitsPackedInline(PpcBitCastToU64Inline(value));
-    const uint64_t swapped = __builtin_bswap64(quieted);
-    std::memcpy(host, &swapped, sizeof(swapped));
+    // The reversal of the load path is its own inverse.
+    const uint32x2_t lanes = PpcStorePairPsqFloatBitsLanesInline(vreinterpret_u32_f32(PpcPsToM128Inline(value)));
+    vst1_u8(host, vrev64_u8(vreinterpret_u8_u32(lanes)));
 #endif
 }
 
@@ -997,7 +1012,16 @@ inline uint64_t PpcScalarPairPsqFloatStoreBytesInline(double scalar)
     const __m128i order = _mm_setr_epi8(3, 2, 1, 0, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     return static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_shuffle_epi8(lanes, order)));
 #else
-    const uint32_t lane = PpcStorePsqFloatBitsInline(PpcBitCastToU32Inline(static_cast<float>(scalar)));
+#if defined(__aarch64__)
+    scalar = PpcFpModeOperandInline(scalar);  // as below
+#endif
+    uint32_t lane = PpcBitCastToU32Inline(static_cast<float>(scalar));
+#if defined(__aarch64__)
+    if ((lane & 0x7F800000u) == 0u)
+        lane &= 0x80000000u;
+#else
+    lane = PpcStorePsqFloatBitsInline(lane);
+#endif
     const uint64_t word = __builtin_bswap32(lane);
     return (word << 32) | word;
 #endif
@@ -1005,6 +1029,13 @@ inline uint64_t PpcScalarPairPsqFloatStoreBytesInline(double scalar)
 
 inline void PpcStorePairPsqFloatToHostFromScalarInline(uint8_t* host, double scalar)
 {
+#if defined(__aarch64__)
+    // FCVT has already made a NaN quiet. The barrier keeps the compiler from folding it into the float the double came from.
+    const uint32x2_t lanes = PpcFlushPairPsqFloatBitsLanesInline(
+        vreinterpret_u32_f32(vdup_n_f32(static_cast<float>(PpcFpModeOperandInline(scalar)))));
+    vst1_u8(host, vrev32_u8(vreinterpret_u8_u32(lanes)));
+    return;
+#endif
     const uint64_t bytes = PpcScalarPairPsqFloatStoreBytesInline(scalar);
     std::memcpy(host, &bytes, sizeof(bytes));
 }

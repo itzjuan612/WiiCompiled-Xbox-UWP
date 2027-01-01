@@ -572,8 +572,6 @@ void TestDeferredRanges() {
 }
 
 void TestDeferredEndpoint() {
-#if !defined(__APPLE__)
-    // The macOS mapping backend has no deferred-read fault handler.
     if (GuestFlat::RequiresCheckedAccess()) return;
     unsigned calls = 0;
     Require(Memory::RegisterDeferredRead(UINT32_MAX, 1, CountRead, &calls) != 0,
@@ -584,7 +582,6 @@ void TestDeferredEndpoint() {
     Require(MemoryInline::ResolveDeferredReads(UINT32_MAX, 1) && calls == 1,
             "last-byte fault left a pending callback");
     Memory::ClearDeferredReads();
-#endif
 }
 
 struct SingleCase { uint32_t single; uint64_t widened; };
@@ -1200,7 +1197,6 @@ void TestDisplacementForms() {
 // Runs in its own process with neither wrap block mapped: a first touch through either the alias
 // or the block commits one zero-filled store both views share, as an unmapped touch did before.
 void TestWrapUnmapped() {
-#if !defined(__APPLE__)
     if constexpr (!GuestFlat::kFlatFoldsDisplacement) return;
     const auto before = GuestFlat::Counters();
     // Low block, first touched through the upper alias.
@@ -1227,11 +1223,9 @@ void TestWrapUnmapped() {
     Require(MemoryInline::FlatRead32(0xCBFFFFFCu) == 0x11223344u &&
                 MemoryInline::FlatReadFloat64(0xCE000000u) == -3.25,
             "near-MMIO stores bypassed flat memory");
-#endif
 }
 // Runs in its own process: once armed, every translated access below 64 KiB traps first.
 void TestNullGuard() {
-#if !defined(__APPLE__)
     if (GuestFlat::RequiresCheckedAccess()) return;
     Memory::Write32(0x38u, 0x97DC0000u);
     GuestFlat::NullDereference first;
@@ -1243,12 +1237,11 @@ void TestNullGuard() {
     Require(GuestFlat::FirstNullDereference(first) && first.address == 0x38u && !first.isWrite,
             "the NULL read was not recorded");
     Require(MemoryInline::FlatRead32(0x38u) == 0x97DC0000u, "the NULL read did not see the memory behind it");
-    Require(GuestFlat::HandleAccessViolation(MKW_FLAT_GUEST_BASE + 0x2008u, true),
+    Require(GuestFlat::HandleAccessViolation(MKW_FLAT_GUEST_BASE + 0x8008u, true),
             "a NULL write on another page was not handled");
     Require(GuestFlat::FirstNullDereference(first) && first.address == 0x38u,
             "a later NULL dereference replaced the first");
     Require(GuestFlat::Counters().nullDereferences == 2u, "each trapping page must be reported once");
-#endif
 }
 } // namespace
 

@@ -205,19 +205,19 @@ void RaceFrame(uint32_t raceinfo) {
 
 extern "C" void GMData_EndRaceIfAllOut_80533c34(CpuContext* ctx) {
     namespace ff = forced_finish;
-    if (!WideBytes::Enabled()) {
+    const uint32_t finished = ctx->gpr[4];
+    const uint32_t racers = ctx->gpr[5];
+    // The race itself past 255 racers: WideBytes is also on when the settings ask for more.
+    if (!WideBytes::Enabled() || racers <= 0xFF) {
         MKW_GUEST_NEXT(80533C34)(ctx);
         return;
     }
-    const uint32_t finished = ctx->gpr[4];
-    const uint32_t racers = ctx->gpr[5];
     if (ff::g_depth > 0 && finished < racers) {
         ++ff::g_flattened;
         ctx->gpr[3] = 0;
         return;
     }
-    // The race itself past 255 racers (WideBytes is also on when the settings ask for more).
-    const bool outer = ff::g_depth == 0 && finished < racers && racers > 0xFF;
+    const bool outer = ff::g_depth == 0 && finished < racers;
     const auto before = outer ? ff::StillOut(racers) : std::vector<std::pair<uint32_t, float>>{};
     ++ff::g_depth;
     MKW_GUEST_NEXT(80533C34)(ctx);

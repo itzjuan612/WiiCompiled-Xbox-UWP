@@ -10,6 +10,19 @@ Double-click **Pick-GeckoCodes.cmd** and open the list you downloaded (**python*
 shows every code, says which can't be used and why, and builds the game with the ones you tick. Next time
 the same codes are ticked again. The picked codes are kept in `GeckoCodes\picked\my-codes.txt`.
 
+- **Search** finds a code by its name. **Tick all** and **Tick none** go for the rows you see, so after a
+  search they take only what was found.
+- **Double-click** a code to give it your own name. It is remembered; an empty name brings the old one back.
+- A code that can't be used is grey, with a short reason next to it. Click it for the exact one, and for what
+  the list says about blanks to fill in. **Only codes that work** hides those codes.
+
+**A `.gct` file holds no names**, only the lines of all its codes one after the other. The `.txt` or Dolphin
+`.ini` of the same list shows them: open the `.gct`, then choose that list with **Get names from a list**.
+The window compares the lines, puts the pieces of each code together again and remembers the list for next
+time. If you have the text list anyway, you can also open just that. Without names you can take everything
+in the file that works. **Advanced: single parts** shows the parts one by one, with a few words on what
+each changes, but a part can be half of a code.
+
 MKW100 downloads no codes itself: they belong to the people who wrote them.
 
 ## Adding codes by hand

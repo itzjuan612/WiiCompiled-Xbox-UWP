@@ -60,11 +60,12 @@ $NativeBuild = Join-Path $Repo 'native-build-win'
 $BuildMarker = Join-Path $Logs 'build_success.txt'
 $BuildLog = Join-Path $Logs 'build_steps.txt'
 $RunStartedAt = Get-Date
+$BuildTitle = Get-BuildTitle $Repo $(if ($ItemFeverItems) { 'Retro Rewind and Item Fever''s items' } elseif ($ModPack) { $ModName } else { '' })
 New-Item -ItemType Directory -Force -Path $Logs | Out-Null
 function Record([string]$Text) {
     $line = '[mkw100] ' + $Text
     Write-Host $line
-    Add-Content -LiteralPath $BuildLog -Value $line -Encoding UTF8
+    Add-Content -LiteralPath $BuildLog -Value (Hide-UserFolder $line) -Encoding UTF8
 }
 function Require([string]$File, [string]$Description) {
     if (-not (Test-Path -LiteralPath $File)) { throw ('Missing ' + $Description + ': ' + $File) }
@@ -81,18 +82,30 @@ function InvokeTool([string]$Executable, [string[]]$Arguments, [string]$Name) {
         if ($_.Contains('"')) { throw ('Unsupported quote in native argument: ' + $_) }
         '"' + ($_ -replace '(\\+)$', '$1$1') + '"'
     })
-    $child = Start-Process -FilePath $Executable -ArgumentList $quoted `
-        -NoNewWindow -PassThru -WorkingDirectory $Repo `
-        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -ErrorAction Stop
-    try {
-        $handle = $child.Handle
-        $child.WaitForExit()
-        $code = [int]$child.ExitCode
-    } finally {
-        $child.Dispose()
+    # A program that is over before its handle is taken here leaves no exit code, and none would count as 0, a success.
+    # Only one that fails at once is that quick: it runs again.
+    $code = $null
+    for ($try = 0; $null -eq $code -and $try -lt 5; $try++) {
+        $child = Start-Process -FilePath $Executable -ArgumentList $quoted `
+            -NoNewWindow -PassThru -WorkingDirectory $Repo `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr -ErrorAction Stop
+        try {
+            $handle = $child.Handle
+            $child.WaitForExit()
+            $code = $child.ExitCode
+        } finally {
+            $child.Dispose()
+        }
     }
+    if ($null -eq $code) { $code = -1 }
     $tail = @(Get-Content -LiteralPath $stdout -Tail 12 -ErrorAction SilentlyContinue)
-    if ($code -ne 0) { $tail += @(Get-Content -LiteralPath $stderr -Tail 35 -ErrorAction SilentlyContinue) }
+    if ($code -ne 0) {
+        $tail += @(Get-Content -LiteralPath $stderr -Tail 35 -ErrorAction SilentlyContinue)
+        # The compiler goes on with other files after an error, so the reason can be far above the last lines.
+        $KeptOutput.Clear()
+        foreach ($match in @(Select-String -LiteralPath $stdout,$stderr -Pattern '\berror\b|\bfatal\b|\bFAILED\b' | Select-Object -First 12)) { $KeptOutput.Add($match.Line) }
+        foreach ($line in $tail) { if (-not $KeptOutput.Contains($line)) { $KeptOutput.Add($line) } }
+    }
     foreach ($line in $tail) { Write-Host $line }
     if ($code -ne 0) { throw ($Name + ' failed with exit ' + $code + ' (see ' + $Logs + ')') }
     Record ('Completed ' + $Name)
@@ -124,13 +137,14 @@ function SyncPatchedAurora([string]$Shared, [string]$Private, [object[]]$Patches
         Record ('Patched aurora up to date: ' + $Private)
         return
     }
-    & robocopy.exe $Shared $Private /MIR /XD .git /XF .git /NFL /NDL /NJH /NJS /NP | Out-Null
+    Invoke-Kept 'robocopy.exe' @($Shared,$Private,'/MIR','/XD','.git','/XF','.git','/NFL','/NDL','/NJH','/NJS','/NP') | Out-Null
     if ($LASTEXITCODE -ge 8) { throw ('robocopy of shared aurora failed with exit ' + $LASTEXITCODE) }
+    $KeptOutput.Clear()   # 1 to 7 mean that it copied something
     $git = Get-Command git.exe -ErrorAction SilentlyContinue
     if (-not $git) { throw 'git.exe is needed to apply patches\aurora\*.patch' }
     $rel = [IO.Path]::GetFileName($Private)
     foreach ($patch in $Patches) {
-        & $git.Source -C $Repo apply --whitespace=nowarn ('--directory=' + $rel) $patch.FullName
+        Invoke-Kept $git.Source @('-C',$Repo,'apply','--whitespace=nowarn',('--directory=' + $rel),$patch.FullName) | ForEach-Object { Record $_ }
         if ($LASTEXITCODE -ne 0) { throw ('Aurora patch did not apply: ' + $patch.Name) }
         Record ('Applied aurora patch ' + $patch.Name)
     }
@@ -145,10 +159,12 @@ function GetPinnedAurora([string]$Pinned) {
     $temp = $Pinned + '.download'
     if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force }
     # LF files, whatever this PC's git setting: the patches are LF too. git checks the commit's hash.
-    & $git.Source init --quiet $temp
-    if ($LASTEXITCODE -eq 0) { & $git.Source -C $temp config core.autocrlf false }
-    if ($LASTEXITCODE -eq 0) { & $git.Source -C $temp fetch --quiet --depth 1 https://github.com/patchzyy/aurora-wiicompiled.git $AuroraCommit }
-    if ($LASTEXITCODE -eq 0) { & $git.Source -C $temp -c advice.detachedHead=false checkout --quiet FETCH_HEAD }
+    foreach ($step in @(@('init','--quiet',$temp), @('-C',$temp,'config','core.autocrlf','false'),
+            @('-C',$temp,'fetch','--quiet','--depth','1','https://github.com/patchzyy/aurora-wiicompiled.git',$AuroraCommit),
+            @('-C',$temp,'-c','advice.detachedHead=false','checkout','--quiet','FETCH_HEAD'))) {
+        Invoke-Kept $git.Source $step | ForEach-Object { Record $_ }
+        if ($LASTEXITCODE -ne 0) { break }
+    }
     if ($LASTEXITCODE -ne 0) { throw 'Could not download the aurora graphics library from GitHub. Check the internet connection, then run Install-MKW100.cmd again.' }
     # A virus scanner may still be looking at the new files.
     foreach ($folder in @((Join-Path $temp '.git'), $Pinned)) {
@@ -174,6 +190,7 @@ function CheckSdlVersion([string]$Dependencies, [string]$Aurora) {
 function PackageBuildEvidence { Write-Host ("Build logs: " + $Logs) }
 try {
     ('MKW100 BUILD ATTEMPT: ' + (Get-Date -Format o)) | Set-Content -LiteralPath $BuildLog -Encoding UTF8
+    Record $BuildTitle
     if (Test-Path $BuildMarker) { Remove-Item $BuildMarker -Force }
     if (Test-Path (Join-Path $Logs 'build_failure.txt')) { Remove-Item (Join-Path $Logs 'build_failure.txt') -Force }
     # Aurora: the repo's aurora-main submodule (git clone --recurse-submodules) when it is checked
@@ -243,23 +260,23 @@ try {
         if ($SplitScreen8) {
             $discUi = Join-Path $InstallRoot 'GameAssets\DATA\files\Scene\UI'
             Require (Join-Path $discUi 'MenuMulti.szs') 'disc menu archive (the WiiCompiled install''s GameAssets)'
-            $python = Get-Command python.exe -ErrorAction SilentlyContinue
-            if (-not $python) { throw 'python.exe is needed on PATH to stage MKWii 8P Splitscreen (scripts/mkw100/ss8_stage_pack.py).' }
-            & $python.Source -I (Join-Path $Repo 'scripts\mkw100\ss8_stage_pack.py') --release ([IO.Path]::GetFullPath($SplitScreen8)) `
-                --disc-ui $discUi --out $ModPack | ForEach-Object { Record $_ }
+            $python = Find-Python
+            if (-not $python) { throw "Python is needed for MKWii 8P Splitscreen (scripts/mkw100/ss8_stage_pack.py). $PythonHelp" }
+            Invoke-Kept $python @('-I',(Join-Path $Repo 'scripts\mkw100\ss8_stage_pack.py'),'--release',[IO.Path]::GetFullPath($SplitScreen8),
+                '--disc-ui',$discUi,'--out',$ModPack) | ForEach-Object { Record $_ }
             if ($LASTEXITCODE -ne 0) { throw 'ss8_stage_pack.py failed' }
             $retroPul = [IO.Path]::GetFullPath($stagedPul)
         } elseif ($GeckoCodes) {
             Require $GeckoCodes 'Gecko code list (a .txt, .ini or .gct file, or a folder of them)'
-            $python = Get-Command python.exe -ErrorAction SilentlyContinue
-            if (-not $python) { throw 'python.exe is needed on PATH to convert Gecko codes (scripts/mkw100/gecko_to_kamek.py).' }
+            $python = Find-Python
+            if (-not $python) { throw "Python is needed for Gecko codes (scripts/mkw100/gecko_to_kamek.py). $PythonHelp" }
             $sites = Join-Path $Repo 'projects\mkwii\mkw100'
-            & $python.Source -I (Join-Path $Repo 'scripts\mkw100\gecko_to_kamek.py') --codes ([IO.Path]::GetFullPath($GeckoCodes)) `
-                --dol $dol --rel $rel --map (Join-Path $Repo 'projects\mkwii\MAP.txt') --natives (Join-Path $Repo 'runtime\src') `
-                --sites (Join-Path $sites 'array-sites.txt') --sites (Join-Path $sites 'player-slot-sites.txt') `
-                --out $stagedPul --report (Join-Path $Logs 'gecko_codes.json') |
+            Invoke-Kept $python @('-I',(Join-Path $Repo 'scripts\mkw100\gecko_to_kamek.py'),'--codes',[IO.Path]::GetFullPath($GeckoCodes),
+                '--dol',$dol,'--rel',$rel,'--map',(Join-Path $Repo 'projects\mkwii\MAP.txt'),'--natives',(Join-Path $Repo 'runtime\src'),
+                '--sites',(Join-Path $sites 'array-sites.txt'),'--sites',(Join-Path $sites 'player-slot-sites.txt'),
+                '--out',$stagedPul,'--report',(Join-Path $Logs 'gecko_codes.json')) |
                 ForEach-Object { Record $_ }
-            if ($LASTEXITCODE -eq 2) { throw 'None of the Gecko codes can be used; the reasons are above.' }
+            if ($LASTEXITCODE -eq 2) { throw 'None of the Gecko codes can be used.' }
             if ($LASTEXITCODE -ne 0) { throw 'gecko_to_kamek.py failed' }
             $retroPul = [IO.Path]::GetFullPath($stagedPul)
         } else {
@@ -278,18 +295,13 @@ try {
             if ([IO.Path]::GetFullPath((Join-Path $ifStaged 'Code.pul')) -ne $ifPul) { Copy-Item -LiteralPath $ifPul -Destination (Join-Path $ifStaged 'Code.pul') -Force }
             $combinedDir = Join-Path $Repo 'PulsarPacks\combined\rr-item-fever'
             New-Item -ItemType Directory -Path $combinedDir -Force | Out-Null
-            $python = Get-Command python.exe -ErrorAction SilentlyContinue
-            if (-not $python) { throw 'python.exe is needed for -ItemFeverItems (scripts/mkw100/combine_pul.py).' }
-            # keep-func/own-func entries need the game's function ranges, from an earlier build's manifest.
+            $python = Find-Python
+            if (-not $python) { throw "Python is needed for Item Fever's items in Retro Rewind (scripts/mkw100/combine_pul.py). $PythonHelp" }
+            # Only whether these two versions fit; the module is made before the translation, see below.
             $combineArgs = @('-I', (Join-Path $Repo 'scripts\mkw100\combine_pul.py'), '--rr', $stagedPul, '--if', $ifPul,
-                '--plan', (Join-Path $Repo 'projects\mkwii\mkw100\rr-item-fever.txt'), '--out', (Join-Path $combinedDir 'Code.pul'))
-            $prevManifest = Join-Path $Repo 'build\base\mkwii_base_manifest.json'
-            if (Test-Path -LiteralPath $prevManifest) { $combineArgs += @('--manifest', $prevManifest) }
-            $combineOut = & $python.Source @combineArgs
-            if ($LASTEXITCODE -ne 0) { throw 'combine_pul.py failed' }
-            foreach ($line in $combineOut) { Record ('combine_pul: ' + $line) }
-            $ModProfile = 'rr-item-fever'; $ModName = 'Retro Rewind + Item Fever items'; $ModOut = 'build\mods\rr_item_fever_full_cpp'
-            $retroPul = Join-Path $combinedDir 'Code.pul'
+                '--plan', (Join-Path $Repo 'projects\mkwii\mkw100\rr-item-fever.txt'))
+            Invoke-Kept $python ($combineArgs + '--check') | ForEach-Object { Record $_ }
+            if ($LASTEXITCODE -ne 0) { throw 'These versions of Retro Rewind and Item Fever cannot be combined.' }
         }
         $pulSha = (Get-FileHash -LiteralPath $retroPul -Algorithm SHA256).Hash.ToLowerInvariant()
         Record ($ModName + ' Code.pul staged, SHA256 ' + $pulSha)
@@ -303,6 +315,10 @@ try {
             Write-Warning ($ModName + ' Code.pul is not a build MKW100 was measured on (' +
                 (($knownPul[$ModProfile] | ForEach-Object { $_.Substring(0, 8) }) -join '..., ') +
                 '...). Its racer fixes past 12 are switched off at run time, and translate-mod may stop on its array sites.')
+        }
+        if ($ItemFeverItems) {
+            $ModProfile = 'rr-item-fever'; $ModName = 'Retro Rewind + Item Fever items'; $ModOut = 'build\mods\rr_item_fever_full_cpp'
+            $retroPul = Join-Path $combinedDir 'Code.pul'
         }
     }
     Record ('Incremental fork cache: ' + $NativeBuild)
@@ -360,12 +376,26 @@ try {
     $generated = Join-Path $Repo 'generated'
     New-Item -ItemType Directory -Path $generated,$baseMan -Force | Out-Null
     $threads = [Math]::Max(1,[Math]::Min(16,$Jobs))
-    InvokeTool $dotnet.Source @('--roll-forward','Major',$translatorDll,'translate-recursive','0x800060A4','--project',$project,
+    $translateArgs = @('--roll-forward','Major',$translatorDll,'translate-recursive','0x800060A4','--project',$project,
         '--outdir',$functions,'--output-metadata',$metadata,'--production-source-bundle',
         (Join-Path $generated 'base_translation_sources.bin'),'--no-function-files','--prune-stale',
-        '--threads',"$threads") '02_translate'
-    InvokeTool $dotnet.Source @('--roll-forward','Major',$translatorDll,'emit-base-manifest','--project',$project,'--out',$baseMan,
-        '--functions-dir',$functions,'--translation-output-metadata',$metadata,'--region','P') '03_manifest'
+        '--threads',"$threads")
+    $manifestArgs = @('--roll-forward','Major',$translatorDll,'emit-base-manifest','--project',$project,'--out',$baseMan,
+        '--functions-dir',$functions,'--translation-output-metadata',$metadata,'--region','P')
+    if ($ItemFeverItems) {
+        # The translation must know the combined module, and combining needs the game's functions from a translation's
+        # manifest. Any earlier build has one; the first build of a new folder translates the game once more for it.
+        $manifest = Join-Path $baseMan 'mkwii_base_manifest.json'
+        if (!(Test-Path -LiteralPath $manifest)) {
+            InvokeTool $dotnet.Source $translateArgs '02a_translate_first'
+            InvokeTool $dotnet.Source $manifestArgs '03a_manifest_first'
+        }
+        Invoke-Kept $python ($combineArgs + @('--out',$retroPul,'--manifest',$manifest)) | ForEach-Object { Record ('combine_pul: ' + $_) }
+        if ($LASTEXITCODE -ne 0) { throw 'combine_pul.py failed' }
+        Record ($ModName + ' Code.pul made, SHA256 ' + (Get-FileHash -LiteralPath $retroPul -Algorithm SHA256).Hash.ToLowerInvariant())
+    }
+    InvokeTool $dotnet.Source $translateArgs '02_translate'
+    InvokeTool $dotnet.Source $manifestArgs '03_manifest'
     if ($ModPack) {
         $retroOut = Join-Path $Repo $ModOut
         New-Item -ItemType Directory -Path $retroOut -Force | Out-Null
@@ -435,7 +465,7 @@ try {
 } catch {
     $errorText = $_.Exception.Message
     Write-Host ('[mkw100] BUILD/PREFLIGHT FAILED: ' + $errorText) -ForegroundColor Red
-    ('BUILD_FAILED: '+$errorText) | Set-Content -LiteralPath (Join-Path $Logs 'build_failure.txt') -Encoding UTF8
+    Save-BuildFailure $Logs $errorText $BuildTitle
     PackageBuildEvidence
     exit 1
 }

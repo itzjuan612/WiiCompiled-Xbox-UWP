@@ -27,6 +27,7 @@
 #include "guest_function_imports.h"
 #include "guest_abi/wide_bytes.h"
 #include "memory.h"
+#include "hle/battle_grid.h"
 #include "hle/extra_boxes.h"
 #include "hle/rank_icons.h"
 #include "local_vs.h"
@@ -429,18 +430,18 @@ extern "C" void GMDataBattle_HandlePositionTracking_80538418(CpuContext* ctx) {
     Saved s(ctx);
     const uint32_t raceinfo = Memory::Read32(s.r3 + 4);
     const uint32_t players = Memory::Read32(raceinfo + kRaceinfoPlayers);
-    std::vector<uint8_t> idx(count, 0);
+    std::vector<uint16_t> idx(count, 0);  // racers and places past 255 too (guest_abi/wide_bytes.h)
     std::vector<float> score(count, 0.0f);
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t pl = Memory::Read32(players + 4 * i);
-        const int32_t pos = int32_t(Memory::Read8(pl + kPlayerPosition)) - 1;
+        const int32_t pos = int32_t(WideBytes::Read(pl + kPlayerPosition)) - 1;
         if (pos < 0 || uint32_t(pos) >= count) continue;
-        idx[pos] = uint8_t(i);
+        idx[pos] = uint16_t(i);
         score[pos] = float(Memory::Read16(pl + kPlayerBattleScore));
     }
     for (uint32_t k = 1; k < count; ++k) {
         const float f = score[k];
-        const uint8_t b = idx[k];
+        const uint16_t b = idx[k];
         uint32_t j = k;
         for (; j > 0 && score[j - 1] < f; --j) {
             score[j] = score[j - 1];
@@ -452,7 +453,7 @@ extern "C" void GMDataBattle_HandlePositionTracking_80538418(CpuContext* ctx) {
     for (uint32_t k = 0; k < count; ++k) {
         if (idx[k] >= count) continue;
         WideBytes::Write(Memory::Read32(players + 4 * idx[k]) + kPlayerPosition, k + 1);
-        Memory::Write8(Memory::Read32(raceinfo + kRaceinfoRankTable) + k, idx[k]);
+        WideBytes::Write(Memory::Read32(raceinfo + kRaceinfoRankTable) + k, idx[k]);
     }
     s.Done(s.r3);
 }
@@ -479,6 +480,7 @@ constexpr uint32_t kTimerLimitMs = 0x44;
 
 extern "C" void Raceinfo_ct_805327a0(CpuContext* ctx) {
     RankIcons::NewRace();  // every race, battle or not: the old scene's icon buffers are gone
+    BattleGrid::NewRace();
     MKW_GUEST_NEXT(805327A0)(ctx);
     const uint32_t raceinfo = ctx->gpr[3];
     LocalVs::ExpectStartPlaces(raceinfo);

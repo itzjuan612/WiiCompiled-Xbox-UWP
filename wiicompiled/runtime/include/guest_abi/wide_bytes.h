@@ -27,6 +27,8 @@ void Enable(bool on);
 uint32_t Read(uint32_t address);
 // Writes the low byte of `value` and keeps `value` when it is 0x100..kLimit-1.
 void Write(uint32_t address, uint32_t value);
+// Asks the processor early for the value kept for the byte at `address`, for a loop that comes to it soon. Only a hint.
+void Ask(uint32_t address);
 // Forgets every value kept in [address, address + size): a block given out again.
 void Forget(uint32_t address, uint32_t size);
 // Kept values of [src, src + size) follow a block copy to dst.

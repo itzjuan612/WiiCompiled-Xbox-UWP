@@ -33,6 +33,92 @@ function Get-RunningGames([string[]]$Stages) {
     })
 }
 
+# A Python that runs, or nothing. Windows 11 comes with a python.exe on PATH that only opens the Microsoft Store,
+# and python.org's installer leaves the py launcher even where its own folder is not on PATH.
+$PythonHelp = 'Install Python from python.org with "Add python.exe to PATH" ticked (or run: winget install Python.Python.3.13), close this window and start again.'
+function Find-Python {
+    $preference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    # The Store's py.exe would otherwise download a Python by itself when it is only asked for one.
+    $automatic = $env:PYTHON_MANAGER_AUTOMATIC_INSTALL
+    $env:PYTHON_MANAGER_AUTOMATIC_INSTALL = 'false'
+    try {
+        foreach ($name in @('python.exe', 'py.exe')) {
+            foreach ($tool in @(Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue)) {
+                try {
+                    # In hex: Python prints in Windows' code page and PowerShell reads in the console's, and the two
+                    # have different numbers for the accent in C:\Users\J(o-umlaut)rg.
+                    $hex = [string](@(& $tool.Source -I -c "import sys; print(sys.executable.encode('utf-8').hex() if sys.version_info >= (3, 8) else '')" 2>$null) | Select-Object -Last 1)
+                    if ($LASTEXITCODE -ne 0 -or $hex -notmatch '^([0-9a-f]{2})+$') { continue }
+                    $path = [Text.Encoding]::UTF8.GetString([byte[]]@([regex]::Matches($hex, '..') | ForEach-Object { [Convert]::ToByte($_.Value, 16) }))
+                    if (Test-Path -LiteralPath $path) { return $path }
+                } catch { }
+            }
+        }
+    } finally {
+        $ErrorActionPreference = $preference
+        $env:PYTHON_MANAGER_AUTOMATIC_INSTALL = $automatic
+    }
+    return $null
+}
+
+# A folder as the player typed or dragged it, as a full path without a backslash at the end: Windows PowerShell 5.1
+# hands "D:\My Packs\RetroRewind6\" to a program in a way that joins it with the next argument.
+function Get-TypedPath([string]$Path) {
+    $full = [IO.Path]::GetFullPath($Path.Trim().Trim('"'))
+    if ($full -eq [IO.Path]::GetPathRoot($full)) { return $full }
+    return $full.TrimEnd('\')
+}
+
+# What a step of the installation printed, kept until the next step, so that build-logs\build_failure.txt can say why
+# one failed: players send that file, and the window it was printed in is gone by then.
+$KeptOutput = New-Object 'System.Collections.Generic.List[string]'
+
+# Runs a program and passes its lines on, errors included; the caller asks $LASTEXITCODE. Windows PowerShell 5.1 makes
+# an error record of each line of a program's error output, and 'Stop' would end the script at the first one.
+function Invoke-Kept([string]$Executable, [string[]]$Arguments) {
+    $ErrorActionPreference = 'Continue'
+    $KeptOutput.Clear()
+    $global:LASTEXITCODE = 9009   # a program that is not there leaves the code of the one before it
+    try {
+        & $Executable @Arguments 2>&1 | ForEach-Object {
+            $line = if ($_ -is [Management.Automation.ErrorRecord]) { [string]$_.TargetObject } else { [string]$_ }
+            $KeptOutput.Add($line)
+            $line
+        }
+    } catch { $KeptOutput.Add($_.Exception.Message); throw }
+    if ($LASTEXITCODE -eq 0) { $KeptOutput.Clear() }
+}
+
+# A line for the files that are meant to be sent to others: without the name of the user's own folder, which is often a
+# person's name. The tools write it in several ways: C:\Users\Jane, C:/Users/Jane, C$:/Users/Jane (ninja), C:\\Users\\Jane
+# (Python), C:\Users\JANEDO~1, /c/Users/Jane (git), and with the letters of another code page.
+function Hide-UserFolder([string]$Text) {
+    if ($env:USERPROFILE) {
+        $own = (($env:USERPROFILE.TrimEnd('\').Split('\') | ForEach-Object { [regex]::Escape($_) }) -join '[\\/]+') -replace '^([A-Za-z]):', '$1\$?:'
+        $Text = $Text -replace ($own + '(?=$|[\\/:;,"''\s)\]])'), '%USERPROFILE%'
+    }
+    return $Text -replace '(?i)((?:[a-z]\$?:|/[a-z])[\\/]+Users[\\/]+)(?!Public[\\/])[^\\/:;,"'']+', '$1(you)'
+}
+
+# The failure file: the message, which version and what was being built, and the last lines of the step that failed.
+function Save-BuildFailure([string]$Logs, [string]$Message, [string]$What) {
+    $text = @(('BUILD_FAILED: ' + $Message), $What)
+    $text = @($text | ForEach-Object { Hide-UserFolder $_ })
+    $kept = @($KeptOutput | Where-Object { $_.Trim() } | Select-Object -Last 60 | ForEach-Object { Hide-UserFolder $_ } |
+        ForEach-Object { '  ' + $_.Substring(0, [Math]::Min(400, $_.Length)) })
+    if ($kept.Count -gt 0) { $text += @('What that step printed last:') + $kept }
+    New-Item -ItemType Directory -Force -Path $Logs | Out-Null
+    $text | Set-Content -LiteralPath (Join-Path $Logs 'build_failure.txt') -Encoding UTF8
+}
+
+# "MKW100 1.2.1, with Retro Rewind", for the logs.
+function Get-BuildTitle([string]$Repo, [string]$ModName) {
+    $file = Join-Path $Repo 'VERSION.txt'
+    $version = if (Test-Path -LiteralPath $file) { ([string](Get-Content -LiteralPath $file -TotalCount 1)).Trim() } else { '(no VERSION.txt)' }
+    return 'MKW100 ' + $version + $(if ($ModName) { ', with ' + $ModName } else { ', without a mod' })
+}
+
 $VersionFolders = @('rank_icons', 'mkw100_assets', 'wii_bootstrap')
 
 function Get-VersionFiles([string]$Folder) {

@@ -2,8 +2,10 @@
 
 #include "hle/rivals.h"
 
+#include "hle/base_skins.h"
 #include "hle/mixed_karts.h"
 #include "hle/netplay.h"
+#include "hle/skin_picker.h"
 #include "local_vs.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
@@ -50,7 +52,7 @@ constexpr std::array<const char*, 3> kRivalWeights{{"light", "medium", "heavy"}}
 constexpr std::array<const char*, 3> kRivalAnyOf{{"Any light one", "Any medium one", "Any heavy one"}};
 // The order in which kinds get a team colour of their own: red, blue, yellow, green, orange, and the rest as in teams.cpp.
 constexpr std::array<uint32_t, Teams::kMaxTeams> kRivalTeamOrder{{0, 4, 2, 3, 1, 5, 6, 7, 8, 9, 10, 11}};
-struct RivalKind { int character = kRivalAny, vehicle = kRivalAny; uint32_t share = 1, team = Teams::kNoTeam; };
+struct RivalKind { int character = kRivalAny, vehicle = kRivalAny; uint32_t share = 1, team = Teams::kNoTeam, skin = 0 /* its number, 0: the normal look */; };
 struct RivalMix { std::vector<RivalKind> kinds; bool together = false; };
 
 bool RivalsAreTeams(const RivalMix& mix) {  // two colours at least
@@ -103,6 +105,7 @@ std::optional<RivalMix> RivalsRead(std::string_view text, bool anyVehicle = fals
         }
         const auto weight = std::find(kRivalWeights.begin(), kRivalWeights.end(), character);
         if (weight != kRivalWeights.end()) kind.character = kRivalLight - int(weight - kRivalWeights.begin());
+        else if (uint32_t who = 0; BaseSkins::ParseSkin(character, who, kind.skin)) kind.character = int(who);
         else if (character != "any" && !number(character, int(kRivalCharacters.size()) - 1, kind.character)) return std::nullopt;
         if (vehicle != "any" && !number(vehicle, int(kRivalVehicles.size()) - 1, kind.vehicle)) return std::nullopt;
         if (!number(many, int(kRivalShare), share) || share == 0 || (!anyVehicle && !RivalFits(kind.character, kind.vehicle))) return std::nullopt;
@@ -118,7 +121,7 @@ std::string RivalsWrite(const RivalMix& mix) {
     std::string text;
     const auto id = [](int value) { return value <= kRivalLight ? std::string(kRivalWeights[size_t(kRivalLight - value)]) : value == kRivalAny ? std::string("any") : std::to_string(value); };
     for (const RivalKind& kind : mix.kinds) {
-        text += (text.empty() ? "" : ",") + id(kind.character) + ":" + id(kind.vehicle) + ":" + std::to_string(kind.share);
+        text += (text.empty() ? "" : ",") + (kind.skin != 0 ? BaseSkins::SkinName(uint32_t(kind.character), kind.skin) : id(kind.character)) + ":" + id(kind.vehicle) + ":" + std::to_string(kind.share);
         if (kind.team < Teams::kMaxTeams) text += ":" + std::to_string(kind.team + 1);
     }
     if (mix.together && !text.empty()) text += ",together";
@@ -175,7 +178,7 @@ std::string RivalsName(const RivalKind& kind) {
         return std::string("any ") + kRivalWeights[size_t(kRivalLight - kind.character)] + " one" + (kind.vehicle == kRivalAny ? "" : std::string(" on ") + kRivalVehicles[size_t(kind.vehicle)]);
     }
     if (kind.character == kRivalAny) return kind.vehicle == kRivalAny ? "anybody" : std::string("anybody on ") + kRivalVehicles[size_t(kind.vehicle)];
-    return std::string(kRivalCharacters[size_t(kind.character)]) + (kind.vehicle == kRivalAny ? "" : std::string(" on ") + kRivalVehicles[size_t(kind.vehicle)]);
+    return std::string(kRivalCharacters[size_t(kind.character)]) + (kind.skin == 0 ? "" : " " + BaseSkins::SkinName(uint32_t(kind.character), kind.skin)) + (kind.vehicle == kRivalAny ? "" : std::string(" on ") + kRivalVehicles[size_t(kind.vehicle)]);
 }
 
 std::string RivalsSay(const RivalMix& mix, const std::vector<uint32_t>& many) {
@@ -192,9 +195,25 @@ std::vector<uint8_t> RivalsPlayers(const RivalMix& mix, const std::vector<uint32
     return teams;
 }
 
-std::vector<Rivals::Pick> RivalsDeal(const RivalMix& mix, uint32_t racers, uint32_t seed, const std::vector<uint32_t>& players, bool anyVehicle = false) {
+bool RivalsHaveSkins(const RivalMix& mix) {
+    return std::any_of(mix.kinds.begin(), mix.kinds.end(), [](const RivalKind& kind) { return kind.skin != 0; });
+}
+// What each kind with a skin can have of it in a race of `field`, `many` of each. In F10 too, where the reasons are shown.
+std::vector<BaseSkins::Wearable> RivalsWear(const RivalMix& mix, const std::vector<uint32_t>& many, uint32_t field, uint32_t players) {
+    std::vector<BaseSkins::Wearable> wear(mix.kinds.size());
+    uint32_t room = BaseSkins::FullDriverRoom(field);
+    for (size_t i = 0; i < wear.size(); ++i) {
+        const RivalKind& kind = mix.kinds[i];
+        if (kind.skin != 0) wear[i] = BaseSkins::WearableOn(uint32_t(kind.character), kind.skin, kind.vehicle, many[i], field, players, room);
+    }
+    return wear;
+}
+
+// first: the slot of the first of them.
+std::vector<Rivals::Pick> RivalsDeal(const RivalMix& mix, uint32_t racers, uint32_t seed, const std::vector<uint32_t>& players, uint32_t first, bool anyVehicle = false) {
     std::vector<Rivals::Pick> picks;
     g_rivalsTeams.clear();
+    BaseSkins::Wear({}, first);
     if (mix.kinds.empty() || racers == 0) return picks;
     const bool teams = RivalsAreTeams(mix);
     if (teams) g_rivalsTeams = RivalsPlayers(mix, players);
@@ -213,6 +232,14 @@ std::vector<Rivals::Pick> RivalsDeal(const RivalMix& mix, uint32_t racers, uint3
     for (size_t i = 0; i < many.size(); ++i) order.insert(order.end(), many[i], i);
     if (!mix.together) std::shuffle(order.begin(), order.end(), random);
     picks.reserve(racers);
+    const bool skins = RivalsHaveSkins(mix);
+    const std::vector<BaseSkins::Wearable> wear = skins ? RivalsWear(mix, many, racers + first, first) : std::vector<BaseSkins::Wearable>{};
+    std::vector<std::vector<uint32_t>> drives(wear.size());  // the vehicles each skin is there for
+    std::vector<BaseSkins::Worn> worn;
+    for (size_t i = 0; i < wear.size(); ++i) {
+        for (uint32_t v = 0; v < kRivalVehicles.size(); ++v) if (wear[i].vehicles >> v & 1) drives[i].push_back(v);
+        if (mix.kinds[i].skin != 0 && drives[i].empty()) RT_LOGF("rivals", "%s: the normal look, as %s\n", RivalsName(mix.kinds[i]).c_str(), wear[i].why.c_str());
+    }
     for (uint32_t k = 0; k < racers; ++k) {
         const size_t kind = order[racers - 1 - k];  // the last slot starts in front
         const uint32_t n = given[kind]++, all = uint32_t(who[kind].size()), character = who[kind][n % all];
@@ -221,8 +248,15 @@ std::vector<Rivals::Pick> RivalsDeal(const RivalMix& mix, uint32_t racers, uint3
         const int vehicle = mix.kinds[kind].vehicle;
         const uint32_t any = uint32_t(kRivalClass[character]) + 3 * ((n * 5 + (all == 1 ? 0 : n / all) + shift) % 12);
         picks.push_back({character, vehicle == kRivalAny ? any : uint32_t(vehicle)});
+        if (skins) {
+            const std::vector<uint32_t>& has = drives[kind];
+            uint32_t& drive = picks.back().vehicle;
+            if (!has.empty() && std::find(has.begin(), has.end(), drive) == has.end()) drive = has[(n + shift) % has.size()];
+            worn.push_back({character, drive, uint8_t(has.empty() ? 0 : mix.kinds[kind].skin), 0, !has.empty() && (wear[kind].full >> drive & 1) != 0});
+        }
         if (teams) g_rivalsTeams.push_back(uint8_t(mix.kinds[kind].team));
     }
+    if (skins) BaseSkins::Wear(std::move(worn), first);
     uint64_t vehicles = 0;
     for (const Rivals::Pick& pick : picks) vehicles |= uint64_t(1) << pick.vehicle;
     RT_LOGF("rivals", "%u computer racers: %s%s; %d different vehicles\n", racers, RivalsSay(mix, many).c_str(), mix.together && many.size() > 1 ? ", each kind together" : "", std::popcount(vehicles));
@@ -236,7 +270,7 @@ bool Rivals::ParseArgument(std::string_view arg) {
     if (!arg.starts_with(kStart)) return false;
     const std::optional<RivalMix> mix = RivalsRead(arg.substr(kStart.size()), MixedKarts::On());
     if (!mix || mix->kinds.empty()) {
-        throw std::invalid_argument("--race-rivals expects <character 0 to 23, any, light, medium or heavy>:<vehicle 0 to 35 or any>:<share>,... with vehicles that fit (or --race-any-vehicle before it), and together; for teams a colour 1 to 12 behind the share, or the word teams");
+        throw std::invalid_argument("--race-rivals expects <character 0 to 23, any, light, medium or heavy>:<vehicle 0 to 35 or any>:<share>,... with vehicles that fit (or --race-any-vehicle before it), and together; for teams a colour 1 to 12 behind the share, or the word teams; instead of the character a skin by its files' name, such as fk-23");
     }
     g_rivalsRun = *mix;
     for (const RivalKind& kind : mix->kinds) MixedKarts::Use(kind.character, kind.vehicle);
@@ -244,16 +278,16 @@ bool Rivals::ParseArgument(std::string_view arg) {
 }
 
 std::vector<Rivals::Pick> Rivals::DealForStartedRace(uint32_t racers, const std::vector<uint32_t>& players) {
-    return RivalsDeal(g_rivalsRun, racers, 0, players, MixedKarts::On());
+    return RivalsDeal(g_rivalsRun, racers, 0, players, uint32_t(players.size()), MixedKarts::On());
 }
 
-std::vector<Rivals::Pick> Rivals::DealForMenuRace(uint32_t racers, uint32_t seed, const std::vector<uint32_t>& players) {
+std::vector<Rivals::Pick> Rivals::DealForMenuRace(uint32_t racers, uint32_t seed, const std::vector<uint32_t>& players, uint32_t first) {
     RivalMix mix;
     {
         std::lock_guard lock(g_rivalsMutex);
         mix = RivalsSetting();
     }
-    return RivalsDeal(mix, racers, seed | 1u, players);
+    return RivalsDeal(mix, racers, seed | 1u, players, first);
 }
 
 std::vector<uint8_t> Rivals::TeamColours(uint32_t racers, bool menu) {
@@ -276,6 +310,11 @@ std::vector<uint8_t> Rivals::TeamColours(uint32_t racers, bool menu) {
 bool Rivals::TeamsInMenuRaces() {
     std::lock_guard lock(g_rivalsMutex);
     return RivalsAreTeams(RivalsSetting());
+}
+
+bool Rivals::WithSkins() {
+    std::lock_guard lock(g_rivalsMutex);
+    return RivalsHaveSkins(g_rivalsRun) || RivalsHaveSkins(RivalsSetting());
 }
 
 // ---- The F10 menu. The mix is drawn once: under "Choose who the computer racers are", or, when its kinds are teams, under "Team against team".
@@ -352,17 +391,21 @@ void RivalsDraw(float width, bool forTeams) {
             for (int entry = 0; entry < kBefore + int(kRivalCharacters.size()); ++entry) {
                 const int c = entry < kBefore ? kRivalAny - entry : entry - kBefore;
                 if (!ImGui::Selectable(whoName(c), c == kind.character)) continue;
+                if (kind.character != c) kind.skin = 0;
                 kind.character = c;
                 if (!RivalFits(kind.character, kind.vehicle)) kind.vehicle = kRivalAny;
                 changed = true;
             }
             ImGui::EndCombo();
         }
+        if (kind.skin != 0 || !BaseSkins::Skins().empty()) RivalsBeside(character);
+        changed |= SkinPicker::Draw(kind.character, kind.vehicle, kind.skin, character, whoName, [](int who, uint32_t c) { return who == kRivalAny || who == int(c) || who == kRivalLight - kRivalClass[c]; });
+        const uint64_t there = SkinPicker::Vehicles(kind.character, kind.skin);
         RivalsBeside(vehicle);
         ImGui::SetNextItemWidth(vehicle);
         if (ImGui::BeginCombo("##vehicle", kind.vehicle == kRivalAny ? "Any vehicle" : kRivalVehicles[size_t(kind.vehicle)])) {
             for (int v = kRivalAny; v < int(kRivalVehicles.size()); ++v) {
-                if (!RivalFits(kind.character, v) || !ImGui::Selectable(v == kRivalAny ? "Any vehicle" : kRivalVehicles[size_t(v)], v == kind.vehicle)) continue;
+                if (!RivalFits(kind.character, v) || (v != kRivalAny && !(there >> v & 1)) || !ImGui::Selectable(v == kRivalAny ? "Any vehicle" : kRivalVehicles[size_t(v)], v == kind.vehicle)) continue;
                 kind.vehicle = v;
                 changed = true;
             }
@@ -419,6 +462,14 @@ void RivalsDraw(float width, bool forTeams) {
     const uint32_t others = uint32_t(std::max(LocalVs::DesiredCount() - 1, 0));
     const std::vector<uint32_t> many = RivalsAreTeams(mix) ? RivalsCountTeams(mix, others, {uint8_t(mix.kinds.front().team)}) : RivalsCount(mix, others);
     ImGui::TextWrapped("From the next series on. Against one player%s: %s.", RivalsAreTeams(mix) ? " in the first team" : "", RivalsSay(mix, many).c_str());
+    if (RivalsHaveSkins(mix)) {
+        const std::vector<BaseSkins::Wearable> wear = RivalsWear(mix, many, others + 1, 1);
+        for (size_t i = 0; i < wear.size(); ++i) {
+            if (mix.kinds[i].skin == 0 || wear[i].vehicles != 0) continue;
+            ImGui::TextWrapped("%s has the normal look: %s.", BaseSkins::SkinName(uint32_t(mix.kinds[i].character), mix.kinds[i].skin).c_str(), wear[i].why.c_str());
+        }
+        if (!BaseSkins::VoicesOn() && !BaseSkins::Skins().empty()) ImGui::TextWrapped("Their own voices are there after the next start of the game.");
+    }
     if (changed) RivalsSave(mix);
 }
 

@@ -32,6 +32,7 @@
 #include "abi_bridge.h"
 #include "guest_abi/wide_bytes.h"
 #include "guest_function_imports.h"
+#include "kart_workers.h"
 #include "memory.h"
 #include "runtime_log.h"
 
@@ -267,7 +268,11 @@ REGISTER_NATIVE_WRAPPER_AS(0x80224768, EffectPools_CreateMemoryManager_80224768,
                            "EffectPools_CreateMemoryManager_80224768");
 
 // nw4r::ef::EffectSystem::CreateEffect(this, resource, group, ...) -> Effect* or null
+// Every effect starts here, and takes its place from lists that all effects share. So with karts on several threads (kart_loops.cpp) a kart
+// waits its turn here. kart_gates.cpp covers the effects of the karts themselves; until 1.2.0 those of course objects that a kart touches
+// did not wait: smoke of the mine carts, oil, Cataquacks, boulders, penguins. Two at once could close a list to a circle, a freeze.
 extern "C" void EffectPools_CreateEffect_80027380(CpuContext* ctx) {
+    KartWorkers::WaitForEarlier();
     const uint32_t group = ctx->gpr[5], manager = Memory::Read32(ctx->gpr[3]);
     // Its first emitter and that one's particle manager come with it.
     if (manager != 0 && !(RoomFor(manager, kEffects, group) && RoomFor(manager, kEmitters, group) && RoomFor(manager, kManagers, group))) {

@@ -145,17 +145,29 @@ def main():
     ap.add_argument('--if', dest='if_', required=True)
     ap.add_argument('--plan', required=True)
     ap.add_argument('--manifest', help='base manifest, needed for keep-func')
-    ap.add_argument('--out', required=True)
+    ap.add_argument('--out')
+    ap.add_argument('--check', action='store_true', help='only say whether these two packs can be combined')
     a = ap.parse_args()
+    if not a.check and not a.out:
+        ap.error('--out is needed')
     rr, iff = parse_pul(a.rr), parse_pul(a.if_)
     # The plan and MKW100's site lists hold addresses inside one build of each pack.
     digests = {'retro-rewind': hashlib.sha1(rr['blob']).hexdigest(), 'item-fever': hashlib.sha1(iff['blob']).hexdigest()}
     builds = os.path.join(os.path.dirname(os.path.abspath(a.plan)), 'mod-builds.txt')
-    known = {}
+    known, notes = {}, {}
     for raw in open(builds, encoding='utf-8'):
         fields = raw.split('#', 1)[0].split()
         if len(fields) >= 2:
             known.setdefault(fields[0], set()).add(fields[1].lower())
+            notes.setdefault(fields[0], []).append(raw.partition('#')[2].split('(')[0].strip())
+    if a.check:
+        wrong = [f'This {name} is a version MKW100 does not know. It needs {" or ".join(notes.get(profile, []))}.'
+                 for profile, name in (('retro-rewind', 'Retro Rewind'), ('item-fever', 'Item Fever'))
+                 if digests[profile] not in known.get(profile, set())]
+        if wrong:
+            raise SystemExit('\n'.join(wrong))
+        print('Retro Rewind and Item Fever can be combined.')
+        return
     for profile, digest in digests.items():
         if digest not in known.get(profile, set()):
             raise SystemExit(f'{profile} Code.pul (Kamek code SHA-1 {digest}) is not a build listed in {builds}; '

@@ -35,7 +35,7 @@
 namespace SettingsMenu {
 namespace {
 
-constexpr std::array<const char*, size_t(Group::Count)> kMenuGroups{{"Race", "Racers", "Items", "Chaos", "Screen and sound", "Controls", "Recording", "Online"}};
+constexpr std::array<const char*, size_t(Group::Count)> kMenuGroups{{"Race", "Racers", "Items", "Elimination", "Chaos", "Screen and sound", "Controls", "Recording", "Online"}};
 
 constexpr ImVec4 MenuColour(uint32_t rgb, float alpha = 1.0f) {
     return ImVec4(float(rgb >> 16 & 0xFF) / 255.0f, float(rgb >> 8 & 0xFF) / 255.0f, float(rgb & 0xFF) / 255.0f, alpha);
@@ -369,6 +369,11 @@ void MenuDrawPage() {
         const int own = MenuCount(g_menuGroup, true);
         const std::string title = "Advanced: " + std::to_string(advanced) + (advanced == 1 ? " setting" : " settings") +
                                   (own != 0 ? ", " + std::to_string(own) + " changed" : std::string()) + "###advanced";
+        if (g_menuUnfold == kAdvanced) {
+            ImGui::SetNextItemOpen(true);
+            ImGui::SetScrollHereY(0.0f);
+            g_menuUnfold.clear();
+        }
         if (ImGui::CollapsingHeader(title.c_str())) {
             line = false;
             for (MenuEntry& e : g_menuEntries) {
@@ -412,6 +417,9 @@ void MenuDrawFound() {
 void MenuDrawGroups(bool narrow) {
     const bool searching = g_menuSearch[0] != '\0';
     const float edge = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+    // All of them in view, also in a low window: closer together there.
+    const float gap = ImGui::GetStyle().ItemSpacing.y;
+    const float each = std::floor((ImGui::GetContentRegionAvail().y + gap) / float(Group::Count) - gap);
     for (int i = 0; i < int(Group::Count); ++i) {
         const bool chosen = !searching && g_menuGroup == Group(i);
         const int changed = MenuCount(Group(i));
@@ -428,7 +436,7 @@ void MenuDrawGroups(bool narrow) {
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, chosen ? kMenuOn : kMenuField2);
         ImGui::PushStyleColor(ImGuiCol_Text, chosen ? kMenuOnInk : kMenuText);
         ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
-        const float high = narrow ? ImGui::GetFrameHeight() : Em(2.3f);
+        const float high = narrow ? ImGui::GetFrameHeight() : std::clamp(each, ImGui::GetFrameHeight(), Em(2.3f));
         if (ImGui::Button(kMenuGroups[size_t(i)], ImVec2(wide, high))) MenuSetGroup(Group(i));
         if (chosen && g_menuOpening) ImGui::SetItemDefaultFocus();
         ImGui::PopStyleVar();

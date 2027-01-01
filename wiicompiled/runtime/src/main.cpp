@@ -1557,6 +1557,12 @@ void PosixMemoryFaultHandler(int sig, siginfo_t* info, void* ucontextVoid) {
         isWrite = (uc->uc_mcontext.gregs[REG_ERR] & 0x2) != 0;
 #endif
     }
+#elif defined(__APPLE__) && defined(__aarch64__)
+    // Data abort syndrome, bit 6: the access was a write.
+    if (ucontextVoid != nullptr) {
+        const auto* uc = static_cast<const ucontext_t*>(ucontextVoid);
+        isWrite = uc->uc_mcontext != nullptr && (uc->uc_mcontext->__es.__esr & 0x40) != 0;
+    }
 #endif
 
     // Guest-space faults are the flat memory interception mechanism (MMIO, deferred EFB reads,

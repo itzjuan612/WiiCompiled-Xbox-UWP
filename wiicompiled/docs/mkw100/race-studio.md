@@ -9,15 +9,15 @@ game plays. Everything here is off unless you ask for it.
 or the computer), the other racers and their looks, the camera, recording, and the chaos options below. "Copy as command" gives the same race as one line:
 
 ```
-Start-Race.cmd -Track "Rainbow Road" -Character "Dry Bowser" -Vehicle "Piranha Prowler" -Racers 1024 -Driver computer -Record
-Start-Race.cmd -Racers 1024 -Chaos "size:50,cc:400"
-Start-Race.cmd -Racers 255 -GiveMe bulletfirst -FromLap 1
-Start-Race.cmd -Racers 255 -Laps 12 -Chaos "knockout:30" -Camera tv -Driver computer
-Start-Race.cmd -Racers 1024 -Chaos "size:300" -Save Giants
-Start-Race.cmd -Setup Giants
-Start-Race.cmd -Racers 1000 -Rivals "500 Bowser on Bowser Bike, 500 Wario on Wario Bike"
-Start-Race.cmd -Surprise
-Start-Race.cmd -List
+.\Start-Race.cmd -Track "Rainbow Road" -Character "Dry Bowser" -Vehicle "Piranha Prowler" -Racers 1024 -Driver computer -Record
+.\Start-Race.cmd -Racers 1024 -Chaos "size:50,cc:400"
+.\Start-Race.cmd -Racers 255 -GiveMe bulletfirst -FromLap 1
+.\Start-Race.cmd -Racers 255 -Laps 12 -Chaos "knockout:30" -Camera tv -Driver computer
+.\Start-Race.cmd -Racers 1024 -Chaos "size:300" -Save Giants
+.\Start-Race.cmd -Setup Giants
+.\Start-Race.cmd -Racers 1000 -Rivals "500 Bowser on Bowser Bike, 500 Wario on Wario Bike"
+.\Start-Race.cmd -Surprise
+.\Start-Race.cmd -List
 ```
 
 Names may be shortened as long as one entry fits. `-List` shows every track, character, vehicle and chaos option. `-Start` is a place, `first`
@@ -45,10 +45,20 @@ colour by itself. You are in the team with your character, else in the first. It
 "Each has a team" under the same setting, for Team VS from the menus; there the colour you chose for yourself counts first. The game's own option is a fourth part, the colour's
 number: `--race-teams --race-rivals=0:any:1000:1,7:22:1000:4` (1 red, 2 orange, 3 yellow, 4 green, 5 blue, 6 purple, 7 pink, 8 cyan, 9 lime, 10 brown, 11 white, 12 magenta).
 
+**Skin against skin.** Instead of a character, a kind can have one certain skin from your Retro Rewind or Character Expansion folder:
+`-Racers 1001 -Rivals "500 fk-23 for red, 500 mr-5 for blue"`. The name is that of its files, character and number: `ma_bike-mr-5.szs` is Mario's skin 5 on
+the Mach Bike (`ma-5` is taken for `mr-5` too). In the window it is the column behind the vehicle. They drive the vehicles the skin is there for, or the one you
+name (`fk-23 on Flame Runner`). The folder is found as for "Their looks" below, whose setting can stay on `usual`; then Character Expansion counts if both are
+there. Without the folder, the skin or the vehicle these racers have the character's normal look; Start-Race and the log (`rivals`, `base-skins`) say why. Skins have
+no team colours: every team has a rim in its colour on the minimap then, and its colour on the name tags. Up to 255 racers they have the full models. In a bigger
+race everybody with the same skin shares one file and has its simple driver model. In about 100 of the 389 Character Expansion skins that model is another
+character's: up to 1,024 racers of a race get the full one instead, and in races of more than 4,096 those skins are left out. Split screen has the normal looks
+only. The game's own option: `--race-rivals=fk-23:any:500:1,mr-5:any:500:5`. In F10 it is the list beside the character.
+
 **Their looks** (`-Looks`): `usual`, `cx` (Character Expansion) or `rr` (Retro Rewind). The other racers then wear custom characters from the folder of that mod,
 which has to be there: a `play-rr-cx` or `play-rr` folder next to the game's, or `skins_character_expansion` / `skins_retro_rewind` under `[paths]` in Config.toml. Off
 unless you ask for it, as these files have no simple models for racers far away: they cost frame rate. Past 255 racers, 255 of them get one, spread
-over the field. F10 (VS, "CPU character skins") sets the same for every race.
+over the field. F10 (Racers, "Custom characters") sets the same for every race.
 `everybody` (`--race-skins=cx:all`) makes every computer racer one of the custom characters, in any size of race, with their own heads on the minimap and in the
 results and their own voices; the folder's characters are dealt out in turn, so `-Rivals` does not apply. In a big race each has a simple model far away.
 `-OwnLook fk-23` (`--race-own-skin=fk-23`) gives you one yourself: the character and number are those of the file in the folder (`ma_bike-fk-23.szs` is Funky Kong
@@ -79,7 +89,7 @@ finish. The same thing again within a few seconds is not told twice.
 
 What it passes to the game: `--race-studio` (a race to play or watch, not a test: it goes on to the results and the menus), `--race=<track>`,
 `--race-players=`, `--race-laps=`, `--race-roster=`, `--race-player=0:<character>:<vehicle>`, `--race-start=<place>`, `--race-cpu` (the
-game's own computer driver drives your racer; the camera and the display stay yours unless `--race-camera` says otherwise), `--race-camera-from=5` (your own view until 5 seconds after GO, then the one chosen), `--item-odds=bullet:3,star:0.5` (item boxes give that item so many times as often, 0 to 100, in the places that can get it; three numbers, `star:0.5:1:4`, are for the front, middle and back third of the field; `--item-odds-you=` and `--item-odds-cpu=` are for human or computer racers only; F10 VS settings has it as "Item odds"), `--race-items=recommended|frantic|basic|none` (the rules page's item choice; it counts at any number of racers, together with the odds), `--race-end-after-first=5` (the race ends that many seconds after the first racer finished, 0 to 600; the others finish in the places they are in), `--race-same-in-every-view` (from 1,000 racers on, whom the camera films changes a race a little, as karts far from it do not bump into each other; with this it goes the same way in every view, to record it once from your kart and once from the leader's), `--race-number=random` (with the computer driving you, the same settings are the same race every time; this makes it another one from the start on, and the log and the first line of a video's list of moments say its number: `--race-number=<number>` is that race again; `-RaceNumber` and a box in the start window; when you drive yourself no two races are the same anyway), `--race-record` (records this run without turning the setting on), `--race-results=scroll` (the results roll by themselves from your place up to the winner, or down to the last place if you won; F10 VS settings has it as a setting; a video goes on until they are there), `--race-careful-cpus` (the computer racers fall off the road and get stuck at walls less often, offline, in a race of any size: one that is about to leave the road steers to its middle, and one that has stood at a wall for 8 seconds goes back with Lakitu; F10 VS settings has it as "Computer racers drive more carefully"; off by default, as races then end differently; `-CarefulCpus` and a box in the start window), `--race-camera=you|leader|crowd|tv`, `--race-camera-stay=8` (the leader's view stays this many seconds, 0 to 60, with a racer who has lost the lead before it goes on to the new leader), `--race-camera-finish=5` (it goes to the leader at once when they are about this many seconds from the finish, 0 to 30; 0: it does not), `--race-skins=off|rr|cx`, `--race-rivals=<character>:<vehicle>:<share>,...` (the game's numbers or `any`, and `together`), `--chaos=<name>:<number>,...` and
+game's own computer driver drives your racer; the camera and the display stay yours unless `--race-camera` says otherwise), `--race-camera-from=5` (your own view until 5 seconds after GO, then the one chosen), `--item-odds=bullet:3,star:0.5` (item boxes give that item so many times as often, 0 to 100, in the places that can get it; three numbers, `star:0.5:1:4`, are for the front, middle and back third of the field; `--item-odds-you=` and `--item-odds-cpu=` are for human or computer racers only; F10, Items, has it as "Item odds"), `--race-items=recommended|frantic|basic|none` (the rules page's item choice; it counts at any number of racers, together with the odds), `--race-end-after-first=5` (the race ends that many seconds after the first racer finished, 0 to 600; the others finish in the places they are in), `--race-same-in-every-view` (from 1,000 racers on, whom the camera films changes a race a little, as karts far from it do not bump into each other; with this it goes the same way in every view, to record it once from your kart and once from the leader's), `--race-number=random` (with the computer driving you, the same settings are the same race every time; this makes it another one from the start on, and the log and the first line of a video's list of moments say its number: `--race-number=<number>` is that race again; `-RaceNumber` and a box in the start window; when you drive yourself no two races are the same anyway), `--race-record` (records this run without turning the setting on), `--race-results=scroll` (the results roll by themselves from your place up to the winner, or down to the last place if you won; F10, Screen and sound, has it as "Results scroll by themselves"; a video goes on until they are there), `--race-careful-cpus` (the computer racers fall off the road and get stuck at walls less often, offline, in a race of any size: one that is about to leave the road steers to its middle, and one that has stood at a wall for 8 seconds goes back with Lakitu; F10, Race, Advanced, has it as "Computer racers drive more carefully"; off by default, as races then end differently; `-CarefulCpus` and a box in the start window), `--race-camera=you|leader|crowd|tv`, `--race-camera-stay=8` (the leader's view stays this many seconds, 0 to 60, with a racer who has lost the lead before it goes on to the new leader), `--race-camera-finish=5` (it goes to the leader at once when they are about this many seconds from the finish, 0 to 30; 0: it does not), `--race-skins=off|rr|cx`, `--race-rivals=<character>:<vehicle>:<share>,...` (the game's numbers or `any`, and `together`), `--chaos=<name>:<number>,...` and
 `--race-help=<lap>:<item or repeat=...>,...` (the items for you; `use=0` before them leaves them in your slot instead of using them at once, so `--race-help=0:use=0,0:mushroom` starts you with a mushroom; the words are in `race_studio.cpp`).
 
 ## Race controls (F9)
@@ -106,7 +116,7 @@ A label over the place says whose view it is: "1st place view", "2nd place view"
 leader, over the biggest crowd, in front of the leader, behind you. It does not look out for walls, so a hill or a tunnel can get in the way for a
 moment. Offline and with one player only, from GO to the finish.
 
-## Chaos options (F10, Chaos)
+## Chaos options (F10: Items, Elimination and Chaos)
 
 They count from the next race on, for everybody in it, in Grand Prix, VS and battle; never online and not in time trials. Config.toml keeps them
 in `[chaos]`. With everything at its normal value the game is not touched: the test races give the same results to the bit.
@@ -177,7 +187,7 @@ A player who is out watches the others, or the race ends then (`knockout_players
 **Every item on the road** (`all_land`). A racer who is hit drops what it holds. In the game only shells, bananas, mushrooms, stars, fake boxes and Bob-ombs
 stay on the road; now lightning, POW Blocks, Bloopers, Mega and Golden Mushrooms, Bullet Bills and blue shells do too. Whoever drives over one, you or a computer
 racer, gets it as the game does it with mushrooms and stars: at once. Only a Golden Mushroom and a blue shell go into the hand, if it is empty; otherwise the Golden
-Mushroom is one boost and the blue shell is lost. A Mega Mushroom or Bullet Bill goes into the hand if the kart can't take it at that moment.
+Mushroom is one boost of four seconds, until you are hit, and the blue shell is lost. A Mega Mushroom or Bullet Bill goes into the hand if the kart can't take it at that moment.
 Item rain drops all kinds but the Thunder Cloud. Lightning is rare there, 0.5% of the items or about one in 20 seconds at 10 a second, as it hits the whole field. With `rain_cloud` that one comes too: it can't lie on the road, so it comes down on the racer closest to where it would fall. Nobody ever drops one.
 Each kind keeps its limit, with two more of these seven, and they are gone after 20 seconds, as item boxes give no lightning while all there may be lie around. When all there
 may be of a kind are out, the game takes away the oldest that has lain for 5 seconds.
@@ -206,5 +216,5 @@ Lightning: `Item::ObjThunder::ApplyToPlayers` (0x807B7C20), what the item itself
 Item boxes: `extra_boxes.cpp` adds entries to the track's list of objects before the game makes them. The camera: `tv_camera.cpp`. The list of moments: `race_moments.cpp`. The other racers: `rivals.cpp`, dealt in `boot_race.cpp` for a race started here and with the
 series' racers in `local_vs.cpp` for one from the menus.
 
-`MKW100_TEST_STUDIO=<race frame>:<command>,...` works the panel in tests (commands in `race_studio.cpp`). `MKW100_TEST_SHOW=panel` or `=chaos` starts with the
-panel or the F10 menu at Chaos open, for pictures of them.
+`MKW100_TEST_STUDIO=<race frame>:<command>,...` works the panel in tests (commands in `race_studio.cpp`). `MKW100_TEST_SHOW=panel` or `=chaos` (or `=items`, `=elimination`) starts with the
+panel or the F10 menu at that group open, for pictures of them.

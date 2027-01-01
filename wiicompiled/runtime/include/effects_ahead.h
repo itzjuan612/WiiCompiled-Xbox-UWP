@@ -10,3 +10,4 @@ void EffectsAhead_PlayerUpdate(CpuContext* ctx, void (*next)(CpuContext*));
 
 // hle/effects_order.cpp: whether this kart's effects are left out in this step.
 bool EffectsOrder_Skips(uint32_t holder);
+void EffectsOrder_Step(bool begins);  // around Effects::Mgr::Update

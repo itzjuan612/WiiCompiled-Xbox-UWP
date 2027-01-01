@@ -26,6 +26,7 @@
 
 #include "abi_bridge.h"
 #include "far_cpu.h"
+#include "kart_workers.h"
 #include "local_vs.h"
 #include "hle/netplay.h"
 #include "settings_menu.h"
@@ -35,12 +36,14 @@
 #include "guest_abi/player_slots.h"
 #include "guest_abi/wide_bytes.h"
 #include "memory.h"
+#include "places_ahead.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "sound_ahead.h"
 #include "save_state.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -285,7 +288,7 @@ REGISTER_NATIVE_WRAPPER_AS(0x8058FFE8, FarCpu_KartManagerUpdate_8058ffe8, "FarCp
 namespace {
 
 bool FarCpu_MutedCharacter(uint32_t actor) {
-    const uint32_t racer = WideBytes::Read(actor + 0x6EC);
+    const uint32_t racer = MKW100_WideLoad(actor, 0x6EC);
     return racer < FarCpu_Racers && !g_farCpuSoundOn[racer];
 }
 
@@ -294,7 +297,7 @@ bool FarCpu_MutedLink(uint32_t link) {
     const uint32_t accessor = FarCpu_InRam(link) ? MemoryInline::FlatRead32(link) : 0;
     const uint32_t player = FarCpu_InRam(accessor) ? MemoryInline::FlatRead32(accessor) : 0;
     if (!FarCpu_InRam(player)) return false;
-    const uint32_t racer = WideBytes::Read(player + 0x10);
+    const uint32_t racer = MKW100_WideLoad(player, 0x10);
     return racer < FarCpu_Racers && !g_farCpuSoundOn[racer];
 }
 
@@ -323,27 +326,141 @@ bool FarCpu_MutedKart(uint32_t actor) {
     return g_farCpuLimitSound && LocalVs::LargeField() && FarCpu_MutedLink(Memory::Read32(actor + FarCpu_ActorLink));
 }
 
+namespace {
+// What the walk below read at each place of the list in the last step. With thousands of karts it spent its time waiting for these,
+// one after the other. Only a hint, to ask memory for them early: the walk itself follows the live list.
+// number: where the racer's number is (past 255 its value is kept elsewhere, guest_abi/wide_bytes.h), 0 for none.
+struct SoundPlace { uint32_t obj, own, first, second, third, number; };
+std::vector<SoundPlace> g_soundsAhead;
+constexpr size_t kSoundsAhead = 16;
+
+void FarCpu_AskSoundAhead(size_t place) {
+#if defined(__clang__) || defined(__GNUC__)
+    if (place + kSoundsAhead >= g_soundsAhead.size() || !AsksAhead()) return;
+    const SoundPlace& ahead = g_soundsAhead[place + kSoundsAhead];
+    // A source is read up to +0x1D, with the link to the next one before that.
+    for (const uint32_t address : {ahead.obj, ahead.obj + 0x1D, ahead.own, ahead.first, ahead.second, ahead.third})
+        __builtin_prefetch(MKW_FLAT_GUEST_BASE + address);
+    if (ahead.number != 0) WideBytes::Ask(ahead.number);
+#endif
+}
+} // namespace
+
 // walk the live list in guest order. the update thunks adjust this by -0x94
 // for kart and character actors, -0x8c for items.
+//
+// In a large field nearly all of them belong to racers that are too far away to be heard (20,000 at 10,000 racers), and the walk only
+// finds that out. So the karts' threads look first, in the order of the last step: whether the list still is that one, and who is
+// muted. If it is, they also move the sounds of the items (5,600 of them, whatever the field), each of which only copies its item's
+// place. Then only the others are left for this thread.
+namespace {
+constexpr uint8_t kSoundOther = 1, kSoundMuted = 2, kSoundTell = 4, kSoundItem = 8, kSoundListed = 16;  // Other: not in the list as before
+constexpr size_t kSoundsFewest = 1024;  // sources: below that the walk is as fast
+struct SoundLook {
+    uint32_t next = 0, kart = 0, character = 0, item = 0;
+    bool scenery = false;
+    std::vector<uint8_t> marks;
+};
+SoundLook g_soundLook;
+
+bool FarCpu_MutedSound(uint32_t obj, uint32_t update, uint32_t kart, uint32_t character) {
+    return (update == kart && FarCpu_MutedLink(MemoryInline::FlatRead32(obj - 0x94 + FarCpu_ActorLink))) ||
+           (update == character && FarCpu_MutedCharacter(obj - 0x94));
+}
+
+// False: the walk has to find out itself.
+bool FarCpu_LookAtSounds(CpuContext* ctx, uint32_t list, uint32_t next, uint32_t kart, uint32_t character, uint32_t item, bool scenery) {
+    using MemoryInline::FlatRead32;
+    const uint32_t count = uint32_t(g_soundsAhead.size());
+    if (!g_farCpuLimitSound || count < kSoundsFewest || !KartWorkers::SharesWalks() || FlatRead32(list) != g_soundsAhead[0].obj) return false;
+    g_soundLook.next = next, g_soundLook.kart = kart, g_soundLook.character = character, g_soundLook.item = item, g_soundLook.scenery = scenery;
+    g_soundLook.marks.assign(count, 0);
+    // First only the links, from one source to the next. The list begins with the first of the last step, so if every link leads to the
+    // next of the last step, all of them are in the list now. Until then each could be a source that is gone, of another race even.
+    if (!KartWorkers::ForEachIndex(ctx, count, [](CpuContext*, uint32_t i) {
+            FarCpu_AskSoundAhead(i);
+            const uint32_t obj = g_soundsAhead[i].obj, then = i + 1 < g_soundsAhead.size() ? g_soundsAhead[i + 1].obj : 0;
+            if (!Memory::IsObjectRam(obj) || FlatRead32(obj + g_soundLook.next) != then) g_soundLook.marks[i] = kSoundOther;
+        }, 64)) return false;
+    if (std::find(g_soundLook.marks.begin(), g_soundLook.marks.end(), kSoundOther) != g_soundLook.marks.end()) return false;
+    return KartWorkers::ForEachIndex(ctx, count, [](CpuContext*, uint32_t i) {
+        FarCpu_AskSoundAhead(i);
+        const uint32_t obj = g_soundsAhead[i].obj, update = FlatRead32(FlatRead32(obj) + 0x10);
+        uint8_t mark = 0;
+        if (FarCpu_MutedSound(obj, update, g_soundLook.kart, g_soundLook.character))
+            mark = MemoryInline::FlatRead8(obj + 0x1D) ? kSoundMuted : kSoundMuted | kSoundTell;
+        else if (update == g_soundLook.item && FarCpu_UpdateItemSound(obj - 0x8C))
+            mark = (FlatRead32(obj + 0xC) <= 2) == g_soundLook.scenery ? kSoundItem | kSoundListed : kSoundItem;
+        g_soundLook.marks[i] = mark;
+    }, 64);
+}
+} // namespace
+
 void FarCpu_UpdateSoundActors(CpuContext* ctx, uint32_t list, bool scenery, std::vector<uint32_t>& sources) {
     using MemoryInline::FlatRead32;
     const CpuContext saved = *ctx;
     const uint32_t next = Memory::Read16(list + 0xA) + 4;
     const uint32_t kart = MKW_GADDR(8070CA74), character = MKW_GADDR(80866D2C), item = MKW_GADDR(8070711C);
-    for (uint32_t obj = FlatRead32(list); obj; obj = FlatRead32(obj + next)) {
+    const auto sound = [&](uint32_t obj, uint32_t update) {
+        if ((FlatRead32(obj + 0xC) <= 2) == scenery) sources.push_back(obj);
+        if (update == item && FarCpu_UpdateItemSound(obj - 0x8C)) return;
+        ctx->gpr[3] = obj;
+        InvokeIndirectCpu(update, ctx);
+    };
+    size_t place = 0;
+    uint32_t obj = FlatRead32(list);
+    std::vector<uint32_t> moved;  // items the threads have done, if the list changes on the way: a second time, they would seem to stand
+    if (FarCpu_LookAtSounds(ctx, list, next, kart, character, item, scenery)) {
+        // {head, tail, u16 count, u16 link offset}: a source that came or went during an update is found by the walk below.
+        const std::array<uint32_t, 3> before{FlatRead32(list), FlatRead32(list + 4), FlatRead32(list + 8)};
+        obj = 0;
+        while (place < g_soundLook.marks.size()) {
+            const uint8_t mark = g_soundLook.marks[place];
+            const uint32_t at = g_soundsAhead[place++].obj;
+            if (mark & kSoundTell) MemoryInline::FlatWrite8(at + 0x1D, 1);
+            if (mark & kSoundListed) sources.push_back(at);
+            if (mark & (kSoundMuted | kSoundItem)) continue;
+            sound(at, FlatRead32(FlatRead32(at) + 0x10));
+            if (before != std::array<uint32_t, 3>{FlatRead32(list), FlatRead32(list + 4), FlatRead32(list + 8)}) {
+                obj = FlatRead32(at + next);
+                for (size_t i = place; i < g_soundLook.marks.size(); ++i) if (g_soundLook.marks[i] & kSoundItem) moved.push_back(g_soundsAhead[i].obj);
+                std::sort(moved.begin(), moved.end());
+                break;
+            }
+        }
+    }
+    for (; obj; obj = FlatRead32(obj + next), ++place) {
+        FarCpu_AskSoundAhead(place);
         const uint32_t update = FlatRead32(FlatRead32(obj) + 0x10);
-        if (g_farCpuLimitSound &&
-            ((update == kart && FarCpu_MutedLink(FlatRead32(obj - 0x94 + FarCpu_ActorLink))) ||
-             (update == character && FarCpu_MutedCharacter(obj - 0x94)))) {
+        if (place >= g_soundsAhead.size()) g_soundsAhead.resize(place + 1);
+        if (g_soundsAhead[place].obj != obj) {
+            SoundPlace now{obj, obj, obj, obj, obj, 0};
+            if (update == kart) {
+                now.own = obj - 0x94 + FarCpu_ActorLink;
+                now.first = FlatRead32(now.own);
+                now.second = FarCpu_InRam(now.first) ? FlatRead32(now.first) : obj;
+                if (FarCpu_InRam(now.second)) now.third = now.number = FlatRead32(now.second) + 0x10;
+            } else if (update == character) {
+                now.own = now.number = obj - 0x94 + 0x6EC;
+            } else if (update == item) {
+                now.own = obj - 0x8C + 0x64;
+                now.first = FlatRead32(obj - 0x8C + 0x90) + 0x44;
+                now.second = obj - 0x8C;
+            }
+            g_soundsAhead[place] = now;
+        }
+        if (g_farCpuLimitSound && FarCpu_MutedSound(obj, update, kart, character)) {
             // linkedraceactor::toggle(true) also blocks sounds started outside update.
             if (!MemoryInline::FlatRead8(obj + 0x1D)) MemoryInline::FlatWrite8(obj + 0x1D, 1);
             continue;
         }
-        if ((FlatRead32(obj + 0xC) <= 2) == scenery) sources.push_back(obj);
-        if (update == item && FarCpu_UpdateItemSound(obj - 0x8C)) continue;
-        ctx->gpr[3] = obj;
-        InvokeIndirectCpu(update, ctx);
+        if (update == item && std::binary_search(moved.begin(), moved.end(), obj)) {
+            if ((FlatRead32(obj + 0xC) <= 2) == scenery) sources.push_back(obj);
+            continue;
+        }
+        sound(obj, update);
     }
+    g_soundsAhead.resize(place);
     *ctx = saved;
 }
 

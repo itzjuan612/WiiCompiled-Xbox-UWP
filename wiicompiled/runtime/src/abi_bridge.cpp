@@ -177,6 +177,19 @@ void RebuildIndicesLocked() {
         }
     }
 
+    // A native marked with MKW_NATIVE_KEEPS_FPRS hands the call on to a mod's code at its address without a guard of its own, so
+    // the call of the native has to guard what that code writes.
+    for (const auto& [address, index] : addrIndex) {
+        if (entries[index].kind != FunctionKind::Native) {
+            continue;
+        }
+        for (const size_t i : addressEntries[address]) {
+            if (entries[i].kind == FunctionKind::ModTranslated) {
+                entries[index].nonvolatileFprWriteMask |= entries[i].nonvolatileFprWriteMask;
+            }
+        }
+    }
+
     std::sort(hostIndex.begin(), hostIndex.end(), [](const HostEntryRef& a, const HostEntryRef& b) {
         return a.addr < b.addr;
     });

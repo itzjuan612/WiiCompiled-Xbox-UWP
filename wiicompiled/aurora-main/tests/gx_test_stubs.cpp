@@ -57,7 +57,7 @@ Resources& resources() noexcept {
   return resources;
 }
 
-void increment_merged_draw_count() noexcept {}
+void increment_merged_draw_count(uint32_t) noexcept {}
 } // namespace aurora::gfx::detail
 
 namespace aurora::webgpu {

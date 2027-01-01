@@ -1,5 +1,7 @@
 # FPS plan for big races (23.12.2026)
 
+> **Old working notes.** The speeds in this file are from early test builds and no longer true. How fast each size runs today: [README](../../README.md#more-than-255-racers).
+
 **24.12.: idea 1 is built and works** (`parallel-karts.md`: 1.5 to 1.7 times as fast with six threads, off by default). The rest is
 still a plan, and the numbers below are from before it.
 

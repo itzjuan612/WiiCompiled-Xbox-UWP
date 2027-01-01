@@ -18,9 +18,13 @@ extern "C" void StrapScene__calc_FastBoot_800079D0(CpuContext* ctx)
         g_strapBootFadesRemaining = 2;
     }
     const uint32_t scene = ctx ? ctx->gpr[3] : 0u;
-    if (scene && Memory::Contains(scene + 3264u, sizeof(uint32_t)) &&
-        Memory::Read32(scene + 3264u) < 1250u) {
-        Memory::Write32(scene + 3264u, 1250u);
+    if (scene && Memory::Contains(scene + 3264u, sizeof(uint32_t))) {
+        if (settings_overlay::PreparingShaders()) {
+            // The title, or a race started directly, begins once the shaders are there, not behind the black screen.
+            Memory::Write32(scene + 3264u, 0u);
+        } else if (Memory::Read32(scene + 3264u) < 1250u) {
+            Memory::Write32(scene + 3264u, 1250u);
+        }
     }
     MKW_GUEST_NEXT(800079D0)(ctx);
 }

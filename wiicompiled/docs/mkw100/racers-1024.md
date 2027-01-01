@@ -1,11 +1,14 @@
 # Past 255 racers: the racers-1024 build
 
+> **Old working notes.** The speeds in this file are from early test builds and no longer true. How fast each size runs today: [README](../../README.md#more-than-255-racers).
+
 Work in progress, 19 to 20.12.2026, branch `racers-1024` (worktree `MKW100-1K`, from main `24e56f7`
 plus the research commit). Nothing here is on main and nothing is pushed. The plan and the
 measurements behind it are in [past-255.md](past-255.md).
 
 The build raises the base game's cap to 1024 racers (`PlayerSlots::kMaxPlayers`). Up to 255 racers
-it behaves exactly like main: the 12- and 255-racer reference races give main's hashes.
+it behaves exactly like main: the 12- and 255-racer reference races give main's hashes. (Since 30.12 the
+start on the road grid differs from 13 racers on, see "Smaller fields" below.)
 
 ## Reference races on the real start grid (28.12)
 
@@ -16,6 +19,8 @@ With `MKW100_TEST_ROAD_GRID=1`, items on, the lists `real` of the test scripts; 
 |---|---|---|
 | 24 | `01df1ad64e7f9a07` / `2c5d83b4003d20fe` | `5975894e70475877` / `8389517d00ed9b76` |
 | 255 | `a7d203cea9b171a6` / `d7b191d57df5e5e1` | `e8f6ef001f8c48bc` / `eeee4ac84a7328e0` |
+
+These are from before the start fix for 13 racers and more ("Smaller fields" below), which changes both rows.
 
 All hashes further down come from the old test grid (karts past the first places all on one spot) unless they say otherwise.
 
@@ -423,6 +428,30 @@ neighbouring rows where they stand close together (0.6 of the usual spacing on D
 last: the CPUs next to the player at the very back kept point 0. They get theirs now. This changes results
 past 255 racers; `MKW100_TEST_START_SKIP12=1` leaves them out again, to compare with older ones.
 
+**Smaller fields (30.12).** The route point ahead and the first goals (`SetGoals`, below) were only for races past 255 racers. The road
+grid of a smaller field reaches round bends too, and there every CPU drove straight at point 0. Now both apply from 13 racers on when the
+race has the road grid, which every race with a player in it has. Racers put back in the first 600 frames, 255 racers, one run each, Mac
+M5 Pro, headless, `MKW100_TEST_ROAD_GRID=1 MKW100_TEST_START_WINDOW=600 --lockstep`:
+
+| Course | Before | Now |
+|---|---|---|
+| Wario's Gold Mine (0x07) | 58 | 27 |
+| Rainbow Road (0x0D) | 72 | 31 |
+| Bowser's Castle (0x0C) | 1 | 1 |
+| GBA Bowser Castle 3 (0x1E) | 8 | 4 |
+| Luigi Circuit (0x08) | 0 | 0 |
+| Wario's Gold Mine, karts pass through each other (`MKW100_TEST_FAR_PAIRS=1`) | 41 | 0 |
+| Rainbow Road, karts pass through each other | 35 | 0 |
+
+So nobody drives off the road at the start by themselves any more on these two courses; those who still fall are pushed. Over the first
+1200 frames the gain is small (Wario's Gold Mine 168 to 152, Rainbow Road 173 to 159): many are pushed off at the next bend instead.
+On all 32 tracks together (31.12, based on 1.2.0, the same options) 325 racers were put back before and 286 now. Besides those two tracks
+GBA Shy Guy Beach gains (16 to 2). SNES Ghost Valley 2 is a little worse: 26, 43, 72 and 63 before and 27, 51, 70 and 90 now with 120,
+200, 240 and 255 racers. Nobody falls there when karts pass through each other, before or now.
+Results of 13 to 255 racers on the road grid change with this, so in an online race everyone needs the same version. The block grid of
+CPU-driven test races and races of up to 12 stay as they were. `MKW100_TEST_NO_START_ROUTE=1` with `MKW100_TEST_START_STRAIGHT=1` gives
+the start as before, to compare.
+
 ## The start grid of 10240 on every course (23.12)
 
 A grid test: `MKW100_TEST_GRID_FOR=10240` lays out the grid of a 10240-racer field and puts a smaller field on
@@ -460,7 +489,8 @@ units of floor to spare on both sides for 4500 units.
 **The checkpoint of a row.** The game looks for a racer's first checkpoint outward from the start line, from
 above. On 17 of the 32 courses parts of the road pass over each other (26% of the lap on Maple Treeway, 24% on GCN DK
 Mountain, 9% on Rainbow Road), and a racer there could get the other road's checkpoint and a place far from its own. The
-grid follows the checkpoints back from row to row now and gives each racer its row's (`StartCheck_RacerSetup_80534194`).
+grid follows the checkpoints back from row to row now and gives each racer its row's (`StartCheck_RacerSetup_80534194`; since 1.2.1
+that of its own slot, from 13 racers on).
 It also uses the checkpoints' real links: the records' own "next" is missing where paths split, which made quads
 across the course and left holes in the grid.
 
@@ -468,7 +498,8 @@ across the course and left holes in the grid.
 kart falls at only 1.3 units a frame. On DS Yoshi Falls four light bikes of 512 floated off the inner edge of the first bend at
 15 units a frame, up to 6,500 units away, and dropped at GO. The checks above missed them: their roster has other
 vehicles there. Until GO a kart stays within 60 units of its place now (`BeforeGo`, `start_route.cpp`), on the road
-grid past 255 racers only. `[start-check] before GO` logs how many karts moved and how many are off the road:
+grid from 13 racers on. (Until 1.2.0 past 255 only: of 255 racers 79 moved more than 100 units before GO on all 32 courses
+together, up to 1,865 on Wario's Gold Mine.) `[start-check] before GO` logs how many karts moved and how many are off the road:
 
 | 512 racers on the grid of 10240, DS Yoshi Falls, mixed roster | Moved more than 100 units | Off the road at GO |
 |---|---|---|
@@ -542,6 +573,26 @@ racers give the same as before the change, and with `[local_vs] crowd_through` o
 memory while loading (build x25: "out of memory: size=124" with the arenas full, on courses 03, 04, 0a, 0b, 0c, 0e, 0f, 10, 13, 14 and 15). The splash models
 (5.56 KB a racer, 54 MB together, on courses with water, lava or quicksand) were a large part that hardly anybody misses: past 4096 racers only the
 first 4096 have them (`EffectPlayer_FewerSplashes_8059092c`, `effect_groups.cpp`). Now all 32 load, in 30 to 54 s, with 4.6 GB at most for the whole game. Checked up to the race scene's first update (`MKW100_TEST_LOAD_ONLY`), not raced.
+
+**Every road, and the counter's order (31.12.2026, for 1.2.1).** Where the road splits behind the start line the rows stood on one branch
+only. Now the other roads get rows too, all that need no item (`BuildRoadGrid`, `RoadRows`): the grid's own way first, then each other road
+from where it joins, as far back as the own way goes, but not within 400 units of a place that is there already, as many a path of the route
+is only another lane of the same road. The field is that much shorter. Not in a field that its own road holds in 3500 units, and only with
+the first goals from the slot (`GuidedStart`, from 13 racers on, see "Smaller fields" above): without them a CPU drives straight for the
+route's first point, whatever road it stands on. Read from the track files, Wario's Gold Mine has a second road 1,100 units behind the line,
+within the field of 100 racers; 11 of the 32 courses have one within that of 1,000 and 20 within that of 2,500 (Grumble Volcano 15,200 units
+back).
+
+All places are then given out by the game's own lap progress, which the place counter goes by (`Checkpoints::Progress`, in the game's single
+precision): every depth of checkpoint groups has the same share of the lap, every checkpoint of a group the same share of that, however long
+they are, and in a checkpoint it is how far a kart is between its line and the next one's. Until 1.2.0 the places went by row and lane, and
+neighbours in a row, or rows in a bend, are often the other way round for the game: at the countdown 192 of 1,000 racers on GCN DK Mountain
+were more than 50 places off, at most 241. This order counts from 13 racers on.
+
+`[start-check] places at the countdown` says how many are off at all, by more than 5 and by more than 50 places. To compare:
+`MKW100_TEST_GRID_ONE_ROAD` (no other roads) and `MKW100_TEST_GRID_ROW_ORDER` (places by row and lane); both together lay the grid of 1.2.0
+past 255 racers. For 13 to 255 it takes `MKW100_TEST_START_NO_RUN_UP`, `MKW100_TEST_START_SLIDE`, `MKW100_TEST_START_STRAIGHT` and
+`MKW100_TEST_NO_START_ROUTE` as well.
 
 Test switches: `MKW100_TEST_START_STRAIGHT` (no first goals), `MKW100_TEST_START_COLUMNS` (the start as before: the game's
 offsets, no first goals), `MKW100_TEST_GRID_SQUEEZE`, `MKW100_TEST_START_SLIDE`, `MKW100_START_TRACE=<racers>` (their
@@ -770,7 +821,7 @@ the award ceremony.
 
 The road grid (`start_grid.cpp`) lays rows back along the CPU route, measures each row's road with
 the checkpoint quads, the fall-boundary AREAs and the course collision (`CourseMgr::IsColliding`
-0x8078F500), and stands karts on the floor found. Past 255 racers each CPU takes its slot's route
+0x8078F500), and stands karts on the floor found. Past 255 racers (since 30.12 from 13 on) each CPU takes its slot's route
 point and `ENPTController::Init` runs again (`start_route.cpp`). 1024 racers, Luigi Circuit: 0
 start respawns (52 before). Rainbow Road still loses most far-back karts over the edge after the
 start, at 200 racers too; not solved. (Since 23.12 none is off the road before GO, see "Rainbow Road with a big field".)

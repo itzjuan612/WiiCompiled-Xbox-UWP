@@ -7,14 +7,19 @@
 // back, round the last bends, and those CPUs first drove across the infield towards point 0, then
 // turned round once they noticed (seen at 1024 racers on Luigi Circuit).
 //
-// Here, past 255 racers, the trackers are recorded as the game sets them up, and while the race
-// has not started (Raceinfo stage below 2: karts stand on the grid) each CPU's +8 is set to the
+// Here, on the road grid from 13 racers on and on every grid past 255, the trackers are recorded as
+// the game sets them up, and while the race has not started (Raceinfo stage below 2: karts stand on the
+// grid) each CPU's +8 is set to the
 // route point ahead of its kart: the nearest point, or the next one along the route (ENPH) when the
 // kart already stands past the nearest. ENPTController::Init (0x8073C644) works out the rest of
 // the tracker from +8 (the points before and after it, the target position and its offset) right
 // after the start point is set, so a new +8 alone left those on point 0 and the CPUs still drove
 // straight at it (play-test 21.12.2026): Init runs again with its own arguments (r4, f1, recorded
-// below) whenever +8 changes. Up to 255 racers nothing changes.
+// below) whenever +8 changes. Up to 12 racers, and on the block grid up to 255, nothing changes.
+//
+// Until 30.12.2026 this was for races past 255 racers only. The road grid of a smaller field reaches round bends too: of 255
+// racers on Wario's Gold Mine 58 drove or were pushed off the road at the start, 27 with this. With karts that pass through
+// each other (MKW100_TEST_FAR_PAIRS=1), so that nobody is pushed, it was 41 and 0 (racers-1024.md, "Smaller fields").
 //
 // Init's f1 is how far to the side of the route the CPU drives. The game takes it from the grid column
 // (start place modulo 3: left, middle, right of the route, a share of the point's width). In a grid as
@@ -24,6 +29,7 @@
 
 #include "start_route.h"
 #include "start_grid.h"
+#include "battle_grid.h"
 #include "save_state.h"
 
 #include "abi_bridge.h"
@@ -95,10 +101,12 @@ bool KartPosition(uint32_t racer, float& x, float& y, float& z) {
 }
 
 // Kart::State +4, bit 18: a wheel or the body on a floor.
-bool OnGround(uint32_t racer) {
+uint32_t KartState(uint32_t racer) {
     const uint32_t state = Memory::Read32(Memory::Read32(Memory::Read32(Memory::Read32(Memory::Read32(kKartManager) + 0x20) + 4 * racer)) + 4);
-    return Ram(state) && (Memory::Read32(state + 4) & 0x40000) != 0;
+    return Ram(state) ? state : 0;
 }
+bool StateOnGround(uint32_t state) { return state != 0 && (Memory::Read32(state + 4) & 0x40000) != 0; }
+bool OnGround(uint32_t racer) { return StateOnGround(KartState(racer)); }
 
 struct Route {
     std::vector<float> x, y, z;
@@ -159,13 +167,17 @@ MKW_SAVE_STATE(g_route, g_chosen);
 extern "C" void StartRoute_SetStart_8073c5f8(CpuContext* ctx) {
     const uint32_t tracker = ctx->gpr[3], racer = ctx->gpr[4];
     MKW_GUEST_NEXT(8073C5F8)(ctx);
-    if (WideBytes::Enabled() && !start_route::Off()) start_route::g_trackers[racer] = tracker;
+    if (start_route::Off()) return;
+    start_route::g_trackers[racer] = tracker;
+    // A new race sets its trackers up: nothing chosen for the last one counts any more. One left before GO never came to
+    // stage 2, and the next one's Raceinfo can be at the same address.
+    start_route::g_setFor = 0;
 }
 REGISTER_NATIVE_WRAPPER_AS(0x8073C5F8, StartRoute_SetStart_8073c5f8, "StartRoute_SetStart_8073c5f8");
 
 // AI::ENPTController::Init(tracker r3, u8 r4, float f1).
 extern "C" void StartRoute_Init_8073c644(CpuContext* ctx) {
-    if (WideBytes::Enabled() && !start_route::Off()) start_route::g_initArgs[ctx->gpr[3]] = {ctx->gpr[4], ctx->fpr[1].d};
+    if (!start_route::Off()) start_route::g_initArgs[ctx->gpr[3]] = {ctx->gpr[4], ctx->fpr[1].d};
     MKW_GUEST_NEXT(8073C644)(ctx);
 }
 REGISTER_NATIVE_WRAPPER_AS(0x8073C644, StartRoute_Init_8073c644, "StartRoute_Init_8073c644");
@@ -173,7 +185,7 @@ REGISTER_NATIVE_WRAPPER_AS(0x8073C644, StartRoute_Init_8073c644, "StartRoute_Ini
 namespace StartRoute {
 void RaceFrame(CpuContext* ctx, uint32_t raceinfo) {
     namespace sr = start_route;
-    if (!WideBytes::Enabled() || sr::g_trackers.empty()) return;
+    if (sr::g_trackers.empty()) return;
     const uint32_t stage = Memory::Read32(raceinfo + 0x28);
     if (stage >= sr::kStageRace) {
         // Racing: the next race records its own trackers (this race's are freed with its scene).
@@ -186,13 +198,16 @@ void RaceFrame(CpuContext* ctx, uint32_t raceinfo) {
     const uint32_t racedata = Memory::Read32(sr::kRacedata);
     if (!sr::Ram(racedata)) return;
     const uint32_t racers = WideBytes::Read(racedata + 0x24);
-    if (racers <= 0xFF) return;
+    // In a battle the game takes the route point that belongs to the racer's start point (0x80536828), and OnRoad still tells of the
+    // last race that had a road grid.
+    if (racers <= 12 || BattleGrid::IsBattle(racedata)) return;
+    if (racers <= 0xFF && !StartGrid::OnRoad()) return;
     if (sr::g_setFor != raceinfo) {
         sr::g_route = sr::Route{};
         if (!sr::LoadRoute(sr::g_route)) return;
         sr::g_chosen.assign(racers, 0xFFFF);
         sr::g_setFor = raceinfo;
-        RT_LOGF("start-route", "past 255 racers: %zu route trackers, %zu route points\n", sr::g_trackers.size(),
+        RT_LOGF("start-route", "%zu route trackers, %zu route points\n", sr::g_trackers.size(),
                 sr::g_route.x.size());
     }
     uint32_t moved = 0, unchanged = 0, badTracker = 0, noPosition = 0, reinit = 0;
@@ -203,8 +218,12 @@ void RaceFrame(CpuContext* ctx, uint32_t raceinfo) {
     static const uint32_t skipped = std::getenv("MKW100_TEST_START_SKIP12") ? 12 : 0;
     // MKW100_TEST_START_COLUMNS: the game's offset, to compare.
     static const bool lanes = std::getenv("MKW100_TEST_START_COLUMNS") == nullptr;
-    for (const auto& [racer, tracker] : sr::g_trackers) {
-        if (racer < skipped || racer >= racers) continue;
+    // Init below draws from the race's random numbers, so the order counts. From the last racer to the first: that is how
+    // libc++'s unordered_map gave them (Windows and Mac) when this went through the map itself; another library may not.
+    for (uint32_t racer = racers; racer-- > skipped;) {
+        const auto found = sr::g_trackers.find(racer);
+        if (found == sr::g_trackers.end()) continue;
+        const uint32_t tracker = found->second;
         if (!sr::Ram(tracker) || Memory::Read32(tracker + 0x30) != racer) { ++badTracker; continue; }
         // Chosen again every frame: the karts stand on the grid only once the intro has placed them
         // (on the first frames of the scene every CPU's point ahead was point 0).
@@ -264,8 +283,15 @@ bool g_done = false;
 std::vector<std::array<float, 3>> g_last, g_first;
 std::vector<std::array<float, 4>> g_road;  // where each racer last was on the ground, and the frame
 std::vector<uint32_t> g_jumped;  // frame of the racer's last respawn, 0 for none
+// Each racer's Kart::Physics and Kart::State, the same for the whole race. They lie behind five pointers and four, and with 10,000
+// racers following them twice took 3.3 ms a step, for a check that only writes to the log.
+struct KartAt {
+    uint32_t physics, state;
+    MKW_SAVE_STATE_FIELDS(physics, state)
+};
+std::vector<KartAt> g_karts;
 bool g_placesLogged = false;
-MKW_SAVE_STATE(g_raceinfo, g_lastFrame, g_count, g_logged, g_done, g_last, g_first, g_road, g_jumped, g_placesLogged);
+MKW_SAVE_STATE(g_raceinfo, g_lastFrame, g_count, g_logged, g_done, g_last, g_first, g_road, g_jumped, g_karts, g_placesLogged);
 
 // MKW100_TEST_START_WATCH="x y z radius": every racer on that stretch of road, every 4 frames.
 bool Watched(float x, float y, float z) {
@@ -277,24 +303,27 @@ bool Watched(float x, float y, float z) {
     return at[3] > 0 && std::hypot(x - at[0], z - at[2]) < at[3] && std::fabs(y - at[1]) < at[3];
 }
 
-// Past 255 racers, once per race as the countdown starts: every racer's place against the one it starts
-// in. Racers side by side swap a few places; more than that and the game sees them elsewhere on
-// the lap than the grid put them (the last 260 of 10240 were 1st to 260th, race_laps.cpp).
+// Past 12 racers, once per race as the countdown starts: every racer's place against the one it starts
+// in. The grid gives its places out in the counter's order (start_grid.cpp), so only a kart that rolled a little on its slot
+// is a place or two off; more than that and the game sees them elsewhere on the lap than the grid put them (the last 260 of
+// 10240 were 1st to 260th, race_laps.cpp).
 void LogPlaces(uint32_t raceinfo, uint32_t racedata, uint32_t racers) {
     const uint32_t players = Memory::Read32(raceinfo + 0xC);
-    uint32_t misplaced = 0, most = 0, mostRacer = 0, crossed = 0, ownStart = 0, ownPlace = 0;
+    uint32_t any = 0, few = 0, misplaced = 0, most = 0, mostRacer = 0, crossed = 0, ownStart = 0, ownPlace = 0;
     for (uint32_t r = 0; r < racers; ++r) {
         const uint32_t player = Memory::Read32(players + 4 * r);
         const uint32_t start = WideBytes::Read(PlayerSlots::PlayerAddress(racedata, racedata + 0x20, r) + 0xE1);
         const uint32_t set = StartGrid::PlaceOf(start, racers), place = WideBytes::Read(player + 0x20);
         const uint32_t off = place > set ? place - set : set - place;
+        any += off > 0;
+        few += off > 5;
         misplaced += off > 50;
         if (off > most) { most = off; mostRacer = r; }
         crossed += int16_t(Memory::Read16(player + 0x24)) > 0;
         if (r == 0) { ownStart = set; ownPlace = place; }
     }
-    RT_LOGF("start-check", "places at the countdown: %u racers, racer 0 starts %u and is %u; %u racers are more than 50 places off their start, at most %u (racer %u), %u count as over the line\n",
-            racers, ownStart, ownPlace, misplaced, most, mostRacer, crossed);
+    RT_LOGF("start-check", "places at the countdown: %u racers, racer 0 starts %u and is %u; %u racers are more than 50 places off their start, at most %u (racer %u), %u count as over the line; %u are off at all, %u by more than 5\n",
+            racers, ownStart, ownPlace, misplaced, most, mostRacer, crossed, any, few);
 }
 
 // MKW100_START_TRACE=<racers, by comma>: their positions every 10 updates from the pan over the grid to frame 460.
@@ -327,11 +356,12 @@ MKW_SAVE_STATE(g_waiting, g_placed);
 
 // A kart put down on a banked stretch of the road can get a push from the slope, and until GO a kart falls at only 1.3 units a
 // frame: on DS Yoshi Falls four light bikes of 512 floated off the inner edge of a bend at 15 units a frame and dropped at GO
-// (23.12.2026). The game's own grids are 12 places on a straight. On the road grid of a field past 255 racers a kart
-// stays within kHold of its place until GO. MKW100_TEST_START_SLIDE lets them go.
+// (23.12.2026). The game's own grids are 12 places on a straight. On the road grid a kart stays within kHold of its place until GO,
+// from 13 racers on; until 1.2.0 past 255, and of 255 racers 79 moved more than 100 units on all 32 courses together, up to 1,865 on
+// Wario's Gold Mine. MKW100_TEST_START_SLIDE lets them go.
 constexpr float kHold = 60.0f;
 
-void BeforeGo(uint32_t racers) {
+void BeforeGo(uint32_t racers, bool battle) {
     namespace sr = start_route;
     if (!g_waiting || g_placed.size() != racers) {
         g_waiting = true;
@@ -340,12 +370,12 @@ void BeforeGo(uint32_t racers) {
         return;
     }
     static const bool slide = std::getenv("MKW100_TEST_START_SLIDE") != nullptr;
-    if (slide || racers <= 0xFF || !StartGrid::OnRoad()) return;
+    if (slide || battle || !StartGrid::OnRoad()) return;
     for (uint32_t r = 0; r < racers; ++r) {
         const uint32_t physics = sr::KartPhysics(r);
         if (physics == 0) continue;
         const float dx = Memory::ReadFloat32(physics + 0x68) - g_placed[r][0], dz = Memory::ReadFloat32(physics + 0x70) - g_placed[r][2];
-        const float moved = std::hypot(dx, dz);
+        const float moved = float(std::sqrt(double(dx) * double(dx) + double(dz) * double(dz)));  // the same on every system, as GridHypot
         if (moved <= kHold) continue;
         Memory::WriteFloat32(physics + 0x68, g_placed[r][0] + dx * kHold / moved);
         Memory::WriteFloat32(physics + 0x70, g_placed[r][2] + dz * kHold / moved);
@@ -381,19 +411,18 @@ void LogMoved(uint32_t racedata, uint32_t racers) {
 // with it, +0x21) is the first one outward from the start line whose quad holds the kart from above. The road grid of a big
 // field goes round the lap, and on 17 of the 32 courses parts of the road pass over others (a quarter of the lap on
 // Maple Treeway and GCN DK Mountain): a racer there could get the other road's checkpoint, and with it a place far from its
-// own (33 of 512 on Rainbow Road, up to 240 places, 23.12.2026). Past 255 racers it is the one of the grid row.
+// own (33 of 512 on Rainbow Road, up to 240 places, 23.12.2026). On the road grid it is the one of the kart's own slot.
 extern "C" void StartCheck_RacerSetup_80534194(CpuContext* ctx) {
     namespace sr = start_route;
     const uint32_t player = ctx->gpr[3];
     MKW_GUEST_NEXT(80534194)(ctx);
     start_check::g_waiting = false;  // a new race scene: BeforeGo notes the karts' places anew
-    if (!WideBytes::Enabled()) return;
     const uint32_t racedata = Memory::Read32(sr::kRacedata), kmp = Memory::Read32(sr::kKmpManager);
     if (!sr::Ram(racedata) || !sr::Ram(kmp)) return;
     const uint32_t racers = WideBytes::Read(racedata + 0x24), racer = WideBytes::Read(player + 8);
     const uint32_t checkpoints = Memory::Read32(kmp + 0x20);
     float x, y, z;
-    if (racer >= racers || !sr::Ram(checkpoints) || !sr::KartPosition(racer, x, y, z)) return;
+    if (racers <= 12 || racer >= racers || BattleGrid::IsBattle(racedata) || !sr::Ram(checkpoints) || !sr::KartPosition(racer, x, y, z)) return;
     const uint32_t start = WideBytes::Read(PlayerSlots::PlayerAddress(racedata, racedata + 0x20, racer) + 0xE1);
     const uint32_t checkpoint = StartGrid::CheckpointAt(StartGrid::SlotOf(start, racers), x, z);
     if (checkpoint >= Memory::Read16(checkpoints + 4) || checkpoint == Memory::Read16(player + 0xA)) return;
@@ -418,16 +447,16 @@ void RaceFrame(uint32_t raceinfo) {
     if (racers <= 12 || racers > PlayerSlots::kMaxPlayers) return;
     if (stage < 2) {
         sc::g_raceinfo = 0;
-        sc::BeforeGo(racers);
+        sc::BeforeGo(racers, BattleGrid::IsBattle(racedata));
         sc::Trace(racers, stage, frame);
     } else if (sc::g_waiting) {
         sc::g_waiting = false;
         sc::LogMoved(racedata, racers);
     }
     if (stage == 0) { sc::g_placesLogged = false; return; }
-    if (racers > 0xFF && !sc::g_placesLogged) {
+    if (!sc::g_placesLogged) {
         sc::g_placesLogged = true;
-        sc::LogPlaces(raceinfo, racedata, racers);
+        if (!BattleGrid::IsBattle(racedata)) sc::LogPlaces(raceinfo, racedata, racers);
     }
     if (stage < 2) return;
     if (sc::g_raceinfo != raceinfo || frame < sc::g_lastFrame) {
@@ -439,9 +468,12 @@ void RaceFrame(uint32_t raceinfo) {
         sc::g_jumped.assign(racers, 0);
         sc::g_first.assign(racers, {0, 0, 0});
         sc::g_road.assign(racers, {0, 0, 0, 0});
+        sc::g_karts.assign(racers, {0, 0});
         for (uint32_t r = 0; r < racers; ++r) {
             float x, y, z;
-            if (sr::KartPosition(r, x, y, z)) sc::g_last[r] = sc::g_first[r] = {x, y, z};
+            if (!sr::KartPosition(r, x, y, z)) continue;
+            sc::g_last[r] = sc::g_first[r] = {x, y, z};
+            sc::g_karts[r] = {sr::KartPhysics(r), sr::KartState(r)};
         }
     }
     sc::g_lastFrame = frame;
@@ -464,8 +496,15 @@ void RaceFrame(uint32_t raceinfo) {
     }
     if (frame <= 460) sc::Trace(racers, stage, frame);
     for (uint32_t r = 0; r < racers; ++r) {
-        float x, y, z;
-        if (!sr::KartPosition(r, x, y, z)) continue;
+#if defined(__clang__) || defined(__GNUC__)
+        if (r + 12 < racers) {
+            __builtin_prefetch(MKW_FLAT_GUEST_BASE + sc::g_karts[r + 12].physics + 0x68);
+            __builtin_prefetch(MKW_FLAT_GUEST_BASE + sc::g_karts[r + 12].state + 4);
+        }
+#endif
+        const uint32_t physics = sc::g_karts[r].physics;
+        if (physics == 0) continue;
+        const float x = Memory::ReadFloat32(physics + 0x68), y = Memory::ReadFloat32(physics + 0x6C), z = Memory::ReadFloat32(physics + 0x70);
         auto& last = sc::g_last[r];
         const float dx = x - last[0], dy = y - last[1], dz = z - last[2];
         if ((!sc::g_jumped[r] || (sc::kEveryFall && frame > sc::g_jumped[r] + 60)) && std::sqrt(dx * dx + dy * dy + dz * dz) > sc::kJump) {
@@ -480,7 +519,7 @@ void RaceFrame(uint32_t raceinfo) {
                         first[0], first[1], first[2], road[3], road[0], road[1], road[2], StartGrid::ClearAhead(StartGrid::SlotOf(sr::Ram(player) ? WideBytes::Read(player + 0xE1) : 0, racers)));
             }
         }
-        if ((!sc::g_jumped[r] || (sc::kEveryFall && frame > sc::g_jumped[r] + 60)) && sr::OnGround(r)) sc::g_road[r] = {x, y, z, float(frame)};
+        if ((!sc::g_jumped[r] || (sc::kEveryFall && frame > sc::g_jumped[r] + 60)) && sr::StateOnGround(sc::g_karts[r].state)) sc::g_road[r] = {x, y, z, float(frame)};
         if (sc::Watched(x, y, z) && frame % 4 == 0) {
             const uint32_t state = Memory::Read32(Memory::Read32(Memory::Read32(Memory::Read32(Memory::Read32(sr::kKartManager) + 0x20) + 4 * r)) + 4);
             const auto tracker = sr::g_watched.find(r);

@@ -1071,16 +1071,11 @@ MKW_MEMORY_FORCE_INLINE void FlatWriteRamFloat64(uint32_t address, double value)
 // address is not MMIO: the window is no-access and the fault handler aborts on any MMIO read
 // (guest_flat_memory.cpp). That makes FlatWriteNeedsPolicy(address) false, so the plain store
 // below is exactly the arm FlatWrite* would take. Where a read proves nothing these are FlatWrite*
-// itself: the checked path (Memory::Read32 can answer a GPIO register) and macOS, whose mapping
-// leaves the MMIO window as ordinary zeroed memory that reads without trapping.
+// itself: the checked path (Memory::Read32 can answer a GPIO register).
 //
 // The witness keeps the compiler from deleting a load whose value is otherwise unused; without
 // it a dead MMIO read would vanish and this store would fault instead of reaching Write*Slow.
-#if defined(__APPLE__)
-inline constexpr bool kFlatMmioReadsTrap = false;
-#else
 inline constexpr bool kFlatMmioReadsTrap = true;
-#endif
 
 template <typename T>
 MKW_MEMORY_FORCE_INLINE void FlatReadWitness(T value) {

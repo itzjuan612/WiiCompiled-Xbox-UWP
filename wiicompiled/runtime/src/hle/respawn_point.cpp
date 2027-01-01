@@ -36,6 +36,7 @@ namespace {
 constexpr uint32_t kRespawnPlayers = 12;  // pairs in the spread table
 constexpr uint32_t kRespawnRaceinfo = 0x809BD730, kRespawnRacedata = 0x809BD728;
 constexpr uint32_t kRespawnFrame = 0x20;                   // Raceinfo: race frame
+constexpr uint32_t kRespawnRacers = 0x24;                  // Racedata: how many race
 constexpr uint32_t kRespawnMode = 0xB70;                   // Racedata: 2 time trial, 5 ghost race: the point itself, no spread
 constexpr uint32_t kRespawnBack = 0x10;                    // Holder<JGPT>: the way its rows go (Vec3); its record at +0
 constexpr uint32_t kPlaceFree = 200;                       // frames: about 120 in the air, then it has to drive off
@@ -81,8 +82,12 @@ extern "C" void JGPT_GetPosition_8051896c(CpuContext* ctx) {
     // u8 player id, 0xFF none. Past 255 racers 0xFF is racer 255 (a none id then takes pair 3).
     const uint32_t player = WideBytes::Racer(ctx->gpr[5]);
     static const bool twelve = std::getenv("MKW100_TEST_RESPAWN12") != nullptr;
-    if (WideBytes::Enabled() && !twelve) {
-        const uint32_t racedata = Memory::Read32(kRespawnRacedata), mode = racedata ? Memory::Read32(racedata + kRespawnMode) : 2;
+    // This race's racers, not whether wide numbers are on: they stay on in every race of a player whose setting asks for more than 255.
+    // Online such a player's game put fallen karts on other places than everybody else's.
+    const uint32_t racedata = Memory::Read32(kRespawnRacedata);
+    const bool past255 = WideBytes::Enabled() && racedata != 0 && WideBytes::Read(racedata + kRespawnRacers) > 0xFF;
+    if (past255 && !twelve) {
+        const uint32_t mode = Memory::Read32(racedata + kRespawnMode);
         if (mode != 2 && mode != 5) {
             RespawnPoint* point = nullptr;
             const uint32_t place = PickRespawnPlace(ctx, ctx->gpr[3], point);
@@ -99,7 +104,7 @@ extern "C" void JGPT_GetPosition_8051896c(CpuContext* ctx) {
             return;
         }
     }
-    if ((player != 0xFF || WideBytes::Enabled()) && player >= kRespawnPlayers) {
+    if ((player != 0xFF || past255) && player >= kRespawnPlayers) {
         ctx->gpr[5] = player % kRespawnPlayers;
     }
     MKW_GUEST_NEXT(8051896C)(ctx);

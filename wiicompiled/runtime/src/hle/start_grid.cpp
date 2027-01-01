@@ -59,10 +59,20 @@ constexpr float kGridMargin = 300.0f;
 // KMP (Pulsar KMP/KMPManager.hpp, KMP/CKPT.hpp)
 constexpr uint32_t kKmpManager = 0x809BD6E8;  // KMP::Manager::sInstance
 constexpr uint32_t kKmpCkptSection = 0x20;    // Section<CKPT>*: Holder** at +0, u16 count at +4
+constexpr uint32_t kKmpCkphSection = 0x1C;    // the same of the checkpoint groups (CKPH), f32 1 / how many deep they go at +0xC
 constexpr uint32_t kKtptRotation = 0xC;       // KTPT: Vec3 position, Vec3 rotation (degrees)
 constexpr uint32_t kCkptRight = 0x8;          // CKPT: Vec2 left (x, z), Vec2 right
 constexpr uint32_t kCkptNext = 0x13;          // u8, 0xFF on the last checkpoint
 constexpr float kGridPi = 3.14159265358979f;
+
+// The maths library's float functions differ in the last bit between systems: at 2,500 racers on Luigi Circuit the Mac's grid was not
+// the one of Windows (30.12.2026). GridHypot uses only operations that every system rounds the same way. The other three in double and
+// rounded to float at the end agree too, except when a result lies almost exactly between two floats. Use these in this file
+// instead of std::hypot, std::atan2, std::sin and std::cos.
+float GridHypot(float a, float b) { return float(std::sqrt(double(a) * double(a) + double(b) * double(b))); }
+float GridAtan2(float a, float b) { return float(std::atan2(double(a), double(b))); }
+float GridSin(float a) { return float(std::sin(double(a))); }
+float GridCos(float a) { return float(std::cos(double(a))); }
 
 using GridVec = std::array<float, 3>;
 
@@ -117,6 +127,7 @@ public:
         const uint32_t count = Memory::Read16(section + 4), holders = Memory::Read32(section);
         next_.resize(count);
         previous_.resize(count);
+        ReadShares(count);
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t holder = Memory::Read32(holders + 4 * i), raw = Memory::Read32(holder);
             for (uint32_t k = 0; k < std::min<uint32_t>(6, Memory::Read16(holder + 4)); ++k) {
@@ -125,7 +136,8 @@ public:
                 const uint32_t there = Memory::Read32(to);
                 next_[i].push_back(Memory::Read16(to + 0x1A));
                 quads_.push_back({i, {Memory::ReadFloat32(raw), Memory::ReadFloat32(raw + kCkptRight), Memory::ReadFloat32(there + kCkptRight), Memory::ReadFloat32(there)},
-                                  {Memory::ReadFloat32(raw + 4), Memory::ReadFloat32(raw + kCkptRight + 4), Memory::ReadFloat32(there + kCkptRight + 4), Memory::ReadFloat32(there + 4)}});
+                                  {Memory::ReadFloat32(raw + 4), Memory::ReadFloat32(raw + kCkptRight + 4), Memory::ReadFloat32(there + kCkptRight + 4), Memory::ReadFloat32(there + 4)},
+                                  {Memory::ReadFloat32(holder + 0x10), Memory::ReadFloat32(holder + 0x14)}, {Memory::ReadFloat32(to + 0x10), Memory::ReadFloat32(to + 0x14)}});
             }
             for (uint32_t k = 0; k < std::min<uint32_t>(6, Memory::Read16(holder + 6)); ++k) {
                 const uint32_t from = Memory::Read32(holder + 0x20 + 4 * k);
@@ -160,9 +172,64 @@ public:
         }
         return kNoCheckpoint;
     }
+    // The game's lap progress at (x, z) in that checkpoint, 0 from the start line on to 1 back at it: what the place counter goes by
+    // (RaceinfoPlayer::UpdateCheckPoint 0x80534DF8 and Update 0x80535304). Every depth of groups has the same share of the lap, every
+    // checkpoint of a group the same share of that, however long they are, and in a checkpoint it is how far (x, z) is between its line
+    // and the next one's. In the game's single precision, step by step: the grid gives its places out in this order.
+    float Progress(uint32_t checkpoint, float x, float z) const {
+#pragma clang fp contract(off)
+        if (checkpoint >= base_.size()) return 0;
+        float part = 0;
+        bool found = false;
+        for (const Quad& quad : quads_) {
+            if (quad.checkpoint != checkpoint) continue;
+            const bool holds = Inside(quad, x, z);
+            if (!holds && found) continue;
+            const float from = quad.ahead[0] * (x - quad.x[1]) + quad.ahead[1] * (z - quad.z[1]);
+            const float to = quad.aheadThere[0] * (x - quad.x[3]) + quad.aheadThere[1] * (z - quad.z[3]);
+            const float is = from / (from - to);
+            part = is >= 0 ? std::min(is, 1.0f) : 0.0f;
+            found = true;
+            if (holds) break;
+        }
+        const float on = share_[checkpoint] * part;
+        return base_[checkpoint] + on;
+    }
+    // The checkpoint whose quad holds (x, z) at about that progress: for a place that Near does not get to by the links, on another
+    // road beside this one. kNoCheckpoint if none is within a twentieth of the lap.
+    uint32_t About(float progress, float x, float z) const {
+        uint32_t about = kNoCheckpoint;
+        float least = 0.05f;
+        for (const Quad& quad : quads_) {
+            if (!Inside(quad, x, z)) continue;
+            const float off = std::fabs(std::remainder(Progress(quad.checkpoint, x, z) - progress, 1.0f));
+            if (off < least) { least = off; about = quad.checkpoint; }
+        }
+        return about;
+    }
 
 private:
-    struct Quad { uint32_t checkpoint; float x[4], z[4]; };
+    // Per checkpoint its share of the lap and the progress at its line. A group's holder has its record at +0 (u8 first checkpoint,
+    // u8 how many), its depth (s8) at +4 and 1 / how many (f32) at +8; the first group that has a checkpoint counts (0x80515014).
+    void ReadShares(uint32_t count) {
+#pragma clang fp contract(off)
+        base_.assign(count, 0);
+        share_.assign(count, 0);
+        const uint32_t manager = Memory::Read32(kKmpManager), groups = manager ? Memory::Read32(manager + kKmpCkphSection) : 0;
+        if (groups == 0) return;
+        const float depth = Memory::ReadFloat32(groups + 0xC);
+        for (uint32_t g = Memory::Read16(groups + 4); g-- > 0;) {
+            const uint32_t holder = Memory::Read32(Memory::Read32(groups) + 4 * g), raw = Memory::Read32(holder);
+            const uint32_t first = Memory::Read8(raw), many = Memory::Read8(raw + 1);
+            const float share = Memory::ReadFloat32(holder + 8) * depth, start = float(int8_t(Memory::Read8(holder + 4))) * depth;
+            for (uint32_t i = first; i < std::min(first + many, count); ++i) {
+                const float before = share * float(i - first);
+                share_[i] = share;
+                base_[i] = start + before;
+            }
+        }
+    }
+    struct Quad { uint32_t checkpoint; float x[4], z[4], ahead[2], aheadThere[2]; };  // ahead: across its line, and the next one's
     static bool Inside(const Quad& quad, float x, float z) {
         bool negative = false, positive = false;
         for (int e = 0; e < 4; ++e) {
@@ -178,6 +245,7 @@ private:
     }
     std::vector<Quad> quads_;  // one per link
     std::vector<std::vector<uint32_t>> next_, previous_;
+    std::vector<float> base_, share_;
 };
 
 struct Grid {
@@ -242,7 +310,18 @@ constexpr float kGridClosest = 0.3f;    // of the usual distances: no closer, ho
 // point: the route point ahead (ENPT); back: units back from the start line along the route; side: units
 // to the side of it, positive where the game's own offsets are. checkpoint: the one of this stretch of the
 // road, kNoCheckpoint without. ownGoal, goal, way (how far the CPU gets on the road): SetGoals.
-struct RoadSlot { float x, y, z, heading; uint32_t point; float back, side; uint32_t checkpoint; bool ownGoal = false; GridVec goal{}; float way = -1; };
+// road: 0 for the grid's own way, else the branch of the route it is on, from 1; row: of that road. progress: the game's (Checkpoints).
+struct RoadSlot {
+    float x, y, z, heading;
+    uint32_t point;
+    float back, side;
+    uint32_t checkpoint;
+    uint32_t road = 0, row = 0;
+    float progress = 0;
+    bool ownGoal = false;
+    GridVec goal{};
+    float way = -1;
+};
 
 // CourseMgr::IsColliding (0x8078F500; mkw-sp CollisionDirector::checkSphereFull): r3 the course
 // collision (0x809C2F44), r4 position, r5 previous position (the game passes 0x809C3C04), r6 the
@@ -262,6 +341,27 @@ constexpr uint32_t kGridFallTypes = (1u << 0x0A) | (1u << 0x10);  // solid fall,
 constexpr uint32_t kGridOffRoad = 7u << 0x02;
 constexpr float kGridColumnTop = 800.0f, kGridColumnBottom = 3000.0f, kGridColumnStep = 150.0f;
 constexpr float kGridProbeRadius = 150.0f;
+
+// The sea of GCN Peach Beach goes up and down (Psea, 20 s), the only race course with one. A kart whose lowest wheel is more than 260
+// units under it is out of the course (Kart::Movement::UpdateFromPseaVenice, 0x8058677C), which no collision shows: of 2,500 racers
+// 100 were off the road at GO and 108 put back, on the beach that is dry only at low tide (1.1.2027).
+// The least height for a place there, at the highest tide; false without a sea. The floors found can be kGridProbeRadius too high.
+constexpr uint32_t kGridObjectsMgr = 0x809C4330, kGridObjectsSea = 0x50;
+constexpr uint32_t kSeaLevelPart = 0xC0, kSeaRise = 0xC8;  // Psea: the part its own height follows, how far it goes up and down
+constexpr uint32_t kSeaPartMiddle = 0xB0, kSeaAbovePart = 0x808D8220;  // f32 9590.4: Psea::Update (0x8082C634) adds it to the part's height
+constexpr float kSeaDeep = 260.0f;
+
+bool LowestGround(float& lowest) {
+    const auto ram = [](uint32_t at) { return at >= 0x80000000u && at < 0xA0000000u; };
+    const uint32_t objects = Memory::Read32(kGridObjectsMgr), sea = ram(objects) ? Memory::Read32(objects + kGridObjectsSea) : 0;
+    const uint32_t part = ram(sea) ? Memory::Read32(sea + kSeaLevelPart) : 0;
+    if (!ram(part)) return false;
+    const float middle = Memory::ReadFloat32(part + kSeaPartMiddle) + Memory::ReadFloat32(kSeaAbovePart);
+    const float rise = std::fabs(Memory::ReadFloat32(sea + kSeaRise));
+    lowest = middle + rise - kSeaDeep + kGridProbeRadius;
+    RT_LOGF("start-grid", "the sea here is at %.0f, up and down %.0f: no places below %.0f\n", middle, rise, lowest);
+    return true;
+}
 
 bool Touches(CpuContext* ctx, float x, float y, float z, uint32_t types, float radius = kGridProbeRadius) {
     const uint32_t course = Memory::Read32(kGridCourseColl);
@@ -313,7 +413,7 @@ bool WallAgainst(CpuContext* ctx, float x, float y, float z, uint32_t types, flo
     const bool hit = (ctx->gpr[3] & 0xFF) != 0;
     const float px = Memory::ReadFloat32(info) + Memory::ReadFloat32(info + 0xC), pz = Memory::ReadFloat32(info + 8) + Memory::ReadFloat32(info + 0x14);
     *ctx = entry;
-    const float push = std::hypot(px, pz);
+    const float push = GridHypot(px, pz);
     return hit && push > 1.0f && -(px * ux + pz * uz) > 0.3f * push;
 }
 
@@ -389,8 +489,9 @@ struct RouteWay {
     uint32_t startEnd = 0;                // the point ahead of the start line,
     float startFraction = 0;              // and where between the one before it and it the line is, 0 to 1
     // The other paths CPUs can take from the start line without an item: each with the point before it, its own points
-    // (`own` of them) and up to eight after it.
-    struct Branch { std::vector<uint32_t> points; uint32_t own = 0; };
+    // (`own` of them, the first at `first`) and up to eight after it. back: how far behind the start line it is over, once a grid
+    // has rows on it.
+    struct Branch { std::vector<uint32_t> points; uint32_t own = 0, first = 0; float back = 0; };
     std::vector<Branch> branches;
 };
 
@@ -487,6 +588,7 @@ bool FindRouteWay(uint32_t section, uint32_t paths, const GridVec& start, RouteW
         RouteWay::Branch branch;
         branch.own = path[g].points;
         if (const uint32_t before = way.before[path[g].first]; before < count) branch.points.push_back(before);
+        branch.first = uint32_t(branch.points.size());
         for (uint32_t i = path[g].first, k = 0; i < count && k < path[g].points + 8; i = way.after[i], ++k) branch.points.push_back(i);
         way.branches.push_back(std::move(branch));
     }
@@ -496,66 +598,86 @@ bool FindRouteWay(uint32_t section, uint32_t paths, const GridVec& start, RouteW
 RouteWay g_roadWay;  // the last grid's
 
 // A kart cannot make a jump from a standing start: on Rainbow Road the ones on the ramp before the hairpin fell into the gap
-// behind it, from up to 2,500 units before its edge and though it is a boost ramp (23.12.2026). Past 255 racers the rows keep that
-// far from a gap in the road ahead; a jump pad needs no speed.
+// behind it, from up to 2,500 units before its edge and though it is a boost ramp (23.12.2026). From 13 racers on (until 1.2.0 past
+// 255) the rows keep that far from a gap in the road ahead; a jump pad needs no speed.
 constexpr float kGridRunUp = 3000.0f, kGridJump = 300.0f;
 constexpr uint32_t kGridJumpPad = 1u << 0x08;
-bool g_gridRunUp = false;  // past 255 racers
+bool g_gridRunUp = false;
 
-// `squeeze`: rows and lanes that much closer, for a field that needs more than the whole lap; above 1 that much farther apart, for
-// karts that much bigger (chaos.h), which keep more room to the edges too, down to one lane in the middle of a narrow road.
-// `lapFull`: false came from that, and a smaller squeeze may do.
-// `roadPart`: above 0 no slots on the off-road, and at most that part of the lap.
-bool BuildRoadGrid(CpuContext* ctx, uint32_t ktpt, uint32_t karts, std::vector<RoadSlot>& slots, float squeeze, bool& lapFull, float roadPart) {
-    const bool roadOnly = roadPart > 0;
-    lapFull = false;
-    g_roadLap = 0;
-    const uint32_t manager = Memory::Read32(kKmpManager);
-    const uint32_t section = manager ? Memory::Read32(manager + 0x10) : 0;
-    const uint32_t ckpt = manager ? Memory::Read32(manager + kKmpCkptSection) : 0;
-    if (!section || !ckpt) return false;
-    const uint32_t count = Memory::Read16(section + 4), holders = Memory::Read32(section);
-    if (!count || count > 255) return false;
-    auto holderAt = [&](uint32_t i) { return Memory::Read32(holders + 4*i); };
-    auto pointAt = [&](uint32_t i) { return ReadVec(Memory::Read32(holderAt(i)+4)); };
-    const uint32_t paths = Memory::Read32(manager + 0xC);
-    if (!paths || !FindRouteWay(section, paths, ReadVec(ktpt), g_roadWay)) return false;
-    auto previous = [&](uint32_t i) { return g_roadWay.before[i]; };
-    const uint32_t startEnd = g_roadWay.startEnd;
-    const float startFraction = g_roadWay.startFraction;
-    slots.clear();
-    // The lap along the same links, 0 if they do not lead back to the start: past it the walk would
-    // put karts on the first rows again (4096 racers need 120,000 units at 12 lanes, Ghost Valley 2's
-    // lap is 140,013 and its road narrower).
-    float lap = 0;
-    for (uint32_t at = startEnd, guard = 0;; ++guard) {
-        const auto prev = previous(at);
-        if (prev >= count || guard >= count) { lap = 0; break; }
-        const auto a = pointAt(prev), b = pointAt(at);
-        lap += std::sqrt((b[0]-a[0])*(b[0]-a[0]) + (b[2]-a[2])*(b[2]-a[2]));
-        if ((at = prev) == startEnd) break;
+// Where the road splits behind the start line the grid uses the other roads too (the user's wish, 31.12.2026: Wario's Gold Mine, Grumble
+// Volcano): 20 of the 32 courses have one within the field of 2,500 racers, 11 within that of 1,000. All that need no item; the field is
+// that much shorter. Its rows are laid on the grid's own way first, then on each other road as far back as those go, but not on ground that
+// is taken already: many a "path" of the route is only another lane of the same road. Only for a field that its own road would hold in more
+// than kGridOneRoad units, and only where CPUs get their first goal from their slot (start_route.cpp): any other drives straight for the
+// route's first point.
+constexpr float kGridOneRoad = 3500.0f;  // ten rows
+constexpr float kGridTaken = 400.0f;     // of the usual distances: room to a place on another road
+bool g_gridRoads = false;
+
+class TakenGround {
+public:
+    TakenGround(const std::vector<RoadSlot>& slots, float room) : room_(room) {
+        for (const RoadSlot& slot : slots) cells_[Key(Cell(slot.x), Cell(slot.z))].push_back({slot.x, slot.y, slot.z});
     }
-    g_roadLap = lap;
-    // Walk back along the route: the segment (prev -> end) and the fraction along it.
-    g_roadWalk.assign(1, startEnd);
-    g_roadStart = startFraction;
-    const Checkpoints course(ckpt);
-    uint32_t checkpoint = 0;  // of the last row, followed back from the start line's
-    uint32_t end = startEnd;
-    float fraction = startFraction;
-    const float front = std::max(kGridFront, kGridRowDepth * squeeze);
-    float step = front;
-    uint32_t row = 0, skipped = 0, runUps = 0;
-    float gapFrom = -1, runUpTo = 0;  // units back: where the gap it is in ends for the karts, how far the last one's run-up goes
-    static const bool noRunUp = std::getenv("MKW100_TEST_START_NO_RUN_UP") != nullptr;  // to compare
-    // Up to 700 units short of the start: the front row stays free of the last one.
-    const float maxWalk = (lap > 0 ? lap - front : 400000.0f) * (roadOnly ? roadPart : 1.0f);
-    if (roadOnly && float(karts) > maxWalk / (kGridRowDepth * squeeze) * std::max(1.0f, float(kGridMaxRoadLanes) / squeeze)) {
-        lapFull = true;
+    bool At(float x, float y, float z) const {
+        for (int32_t ix = Cell(x) - 1; ix <= Cell(x) + 1; ++ix) {
+            for (int32_t iz = Cell(z) - 1; iz <= Cell(z) + 1; ++iz) {
+                const auto cell = cells_.find(Key(ix, iz));
+                if (cell == cells_.end()) continue;
+                for (const GridVec& at : cell->second) {
+                    const float dx = at[0] - x, dz = at[2] - z;
+                    if (dx * dx + dz * dz < room_ * room_ && std::fabs(at[1] - y) < 400.0f) return true;
+                }
+            }
+        }
         return false;
     }
-    auto offRoad = [&](float x, float y, float z) { return roadOnly && Touches(ctx, x, y, z, kGridOffRoad); };
-    float walked = 0;
+
+private:
+    int32_t Cell(float v) const { return int32_t(std::floor(v / room_)); }
+    static uint64_t Key(int32_t x, int32_t z) { return uint64_t(uint32_t(x)) << 32 | uint32_t(z); }
+    float room_;
+    std::unordered_map<uint64_t, std::vector<GridVec>> cells_;
+};
+
+// The walk back along one of the roads, with its rows. It leaves what it knew at each route point it came past, for the roads that join there.
+struct RoadRows {
+    struct Passed { bool is = false; float back = 0; uint32_t checkpoint = 0; float gapFrom = -1, runUpTo = 0, progress = 1; };
+    CpuContext* ctx;
+    const Checkpoints& course;
+    std::vector<RoadSlot>& slots;
+    std::vector<Passed>& passed;  // per route point (ENPT)
+    uint32_t section = 0, count = 0;
+    float squeeze = 1, lap = 0;
+    bool roadOnly = false;
+    uint32_t road = 0;  // 0: the grid's own way, else a branch of g_roadWay, from 1
+    uint32_t end = 0;             // the route point ahead,
+    float fraction = 0;           // and where between the one before it and it the walk is, 0 to 1
+    float walked = 0, step = 0;   // units back from the start line, and to the next row
+    uint32_t checkpoint = 0;      // of the last row, followed back from the start line's
+    float gapFrom = -1, runUpTo = 0;  // units back: where the gap it is in ends for the karts, how far the last one's run-up goes
+    uint32_t row = 0, skipped = 0, runUps = 0;
+    float progressThere = 1;  // the game's lap progress where the walk begins: 1 at the start line, less where another road joins
+
+    uint32_t Previous(uint32_t i) const {
+        if (road == 0) return g_roadWay.before[i];
+        const RouteWay::Branch& branch = g_roadWay.branches[road - 1];
+        for (size_t k = branch.first + branch.own; k > 0; --k) if (branch.points[k] == i) return branch.points[k - 1];
+        return count;  // the road begins
+    }
+    void Lay(uint32_t karts, float maxWalk);
+};
+
+void RoadRows::Lay(uint32_t karts, float maxWalk) {
+    const uint32_t holders = Memory::Read32(section);
+    auto pointAt = [&](uint32_t i) { return ReadVec(Memory::Read32(Memory::Read32(holders + 4*i)+4)); };
+    auto previous = [&](uint32_t i) { return Previous(i); };
+    float lowest = 0;
+    const bool sea = LowestGround(lowest);
+    auto offRoad = [&](float x, float y, float z) { return (sea && y < lowest) || (roadOnly && Touches(ctx, x, y, z, kGridOffRoad)); };
+    static const bool noRunUp = std::getenv("MKW100_TEST_START_NO_RUN_UP") != nullptr;  // to compare
+    const TakenGround taken(road == 0 ? std::vector<RoadSlot>() : slots, kGridTaken * squeeze);
+    float progress = progressThere, progressAt = walked;  // the game's at the last row, and where that was
     while (slots.size() < karts && walked < maxWalk) {
         // Move `step` units back.
         bool ok = true;
@@ -566,7 +688,11 @@ bool BuildRoadGrid(CpuContext* ctx, uint32_t ktpt, uint32_t karts, std::vector<R
             const float length=std::sqrt((b[0]-a[0])*(b[0]-a[0])+(b[2]-a[2])*(b[2]-a[2]));
             if (length>1 && remaining<=length*fraction) { fraction-=remaining/length; break; }
             remaining-=length*fraction; end=prev; fraction=1;
-            g_roadWalk.push_back(end);
+            if (road == 0) g_roadWalk.push_back(end);
+            if (!passed[end].is) {
+                const float back = walked + (step - remaining);
+                passed[end] = {true, back, checkpoint, gapFrom, runUpTo, lap > 0 ? progress - (back - progressAt) / lap : progress};
+            }
         }
         if (!ok) break;  // the route ends: as a lap that is full
         walked += step;
@@ -579,16 +705,18 @@ bool BuildRoadGrid(CpuContext* ctx, uint32_t ktpt, uint32_t karts, std::vector<R
         const bool steep = std::fabs(b[1]-a[1]) > kGridMaxSlope*length;
         float lo = 0, hi = 0;
         float floorY = cy;
-        const bool road = RoadOk(ctx, course, cx, cy, cz, &floorY);
-        if (!road && gapFrom < 0) gapFrom = walked;
-        if (road && gapFrom >= 0) {
+        // Another road may lie over this one or under it: there the floor next to the route's own height counts, if there is one.
+        const bool onRoad = road == 0 ? RoadOk(ctx, course, cx, cy, cz, &floorY)
+                                      : RoadOk(ctx, course, cx, cy, cz, &floorY, true) || (RoadOk(ctx, course, cx, cy, cz, &floorY) && std::fabs(floorY - cy) < kGridColumnTop);
+        if (!onRoad && gapFrom < 0) gapFrom = walked;
+        if (onRoad && gapFrom >= 0) {
             if (walked - gapFrom >= kGridJump && g_gridRunUp && !noRunUp && !Touches(ctx, cx, floorY, cz, kGridJumpPad)) {
                 runUpTo = walked + kGridRunUp;
                 ++runUps;
             }
             gapFrom = -1;
         }
-        bool centre = !steep && road && walked >= runUpTo && !WallAt(ctx, cx, floorY, cz) && !offRoad(cx, floorY, cz);
+        bool centre = !steep && onRoad && walked >= runUpTo && !WallAt(ctx, cx, floorY, cz) && !offRoad(cx, floorY, cz);
         float edgeHi = kGridEdge, edgeLo = kGridEdge;
         // Floors across the road, kGridProbe apart, each found near the one before it, as far as a wall: there is
         // often more floor behind it (on DS Yoshi Falls the outer lanes stood on the grass outside the course's
@@ -617,7 +745,13 @@ bool BuildRoadGrid(CpuContext* ctx, uint32_t ktpt, uint32_t karts, std::vector<R
                 floors.push_back({lo, next});
             }
         }
-        if (const uint32_t here = course.Near(checkpoint, cx, cz, 6, 2); here != kNoCheckpoint) checkpoint = here;
+        uint32_t here = course.Near(checkpoint, cx, cz, 6, 2);
+        if (here == kNoCheckpoint && lap > 0) here = course.About(progress - (walked - progressAt) / lap, cx, cz);
+        if (here != kNoCheckpoint) {
+            checkpoint = here;
+            progress = course.Progress(here, cx, cz);
+            progressAt = walked;
+        }
         auto floorNear = [&](float lateral) {
             float best = 1.0e30f, y = floorY;
             for (const auto& [at, h] : floors) {
@@ -647,14 +781,19 @@ bool BuildRoadGrid(CpuContext* ctx, uint32_t ktpt, uint32_t karts, std::vector<R
         const float spacing = lanes > 1 ? width / float(lanes - 1) : 0;
         const float first = lanes > 1 ? lo + edgeLo : (lo + hi) / 2;
         const float shift = lanes > 1 ? (row % 2 ? 0.25f : -0.25f) * spacing : 0;
-        const float heading = std::atan2(dx, dz) * 180.0f / kGridPi;
+        const float heading = GridAtan2(dx, dz) * 180.0f / kGridPi;
         for (uint32_t lane = 0; lane < lanes && slots.size() < karts; ++lane) {
             float lateral = first + spacing * float(lane) + shift;
             lateral = std::clamp(lateral, lo + edgeLo, hi - edgeHi);
             const float x = cx+lateral*nx, z = cz+lateral*nz;
             float y = floorNear(lateral);
             if (!RoadOk(ctx, course, x, y, z, &y, true)) continue;  // a hole inside the row
-            slots.push_back({x, y + 60.0f, z, heading, end, walked, -lateral, course.Near(checkpoint, x, z, 3, 3)});
+            if (road != 0 && taken.At(x, y + 60.0f, z)) continue;
+            RoadSlot slot{x, y + 60.0f, z, heading, end, walked, -lateral, course.Near(checkpoint, x, z, 3, 3), road, row};
+            if (slot.checkpoint == kNoCheckpoint) slot.checkpoint = course.About(progress, x, z);
+            slot.progress = slot.checkpoint == kNoCheckpoint ? progress : course.Progress(slot.checkpoint, x, z);
+            if (road != 0 && walked < 0.25f * lap && slot.progress < 0.5f) continue;  // past the line, where this road is over beside it
+            slots.push_back(slot);
             if (std::getenv("MKW100_START_TRACE") && (slots.size() == 13 || slots.size() == 301 || slots.size() == 501 || slots.size() == 901)) {
                 std::fprintf(stderr, "[start-grid] slot %zu: (%.0f, %.0f, %.0f) route height %.0f, row %u lanes %u width %.0f fall nearby %d\n",
                              slots.size(), x, y + 60.0f, z, cy, row, lanes, width,
@@ -664,11 +803,124 @@ bool BuildRoadGrid(CpuContext* ctx, uint32_t ktpt, uint32_t karts, std::vector<R
         ++row;
         step = kGridRowDepth * squeeze;
     }
+}
+
+// `squeeze`: rows and lanes that much closer, for a field that needs more than the whole lap; above 1 that much farther apart, for
+// karts that much bigger (chaos.h), which keep more room to the edges too, down to one lane in the middle of a narrow road.
+// `lapFull`: false came from that, and a smaller squeeze may do.
+// `roadPart`: above 0 no slots on the off-road, and at most that part of the lap.
+bool BuildRoadGrid(CpuContext* ctx, uint32_t ktpt, uint32_t karts, std::vector<RoadSlot>& slots, float squeeze, bool& lapFull, float roadPart) {
+    const bool roadOnly = roadPart > 0;
+    lapFull = false;
+    g_roadLap = 0;
+    const uint32_t manager = Memory::Read32(kKmpManager);
+    const uint32_t section = manager ? Memory::Read32(manager + 0x10) : 0;
+    const uint32_t ckpt = manager ? Memory::Read32(manager + kKmpCkptSection) : 0;
+    if (!section || !ckpt) return false;
+    const uint32_t count = Memory::Read16(section + 4), holders = Memory::Read32(section);
+    if (!count || count > 255) return false;
+    auto holderAt = [&](uint32_t i) { return Memory::Read32(holders + 4*i); };
+    auto pointAt = [&](uint32_t i) { return ReadVec(Memory::Read32(holderAt(i)+4)); };
+    auto between = [&](uint32_t from, uint32_t to) {
+        const auto a = pointAt(from), b = pointAt(to);
+        return std::sqrt((b[0]-a[0])*(b[0]-a[0]) + (b[2]-a[2])*(b[2]-a[2]));
+    };
+    const uint32_t paths = Memory::Read32(manager + 0xC);
+    if (!paths || !FindRouteWay(section, paths, ReadVec(ktpt), g_roadWay)) return false;
+    auto previous = [&](uint32_t i) { return g_roadWay.before[i]; };
+    const uint32_t startEnd = g_roadWay.startEnd;
+    const float startFraction = g_roadWay.startFraction;
+    slots.clear();
+    // The lap along the same links, 0 if they do not lead back to the start: past it the walk would
+    // put karts on the first rows again (4096 racers need 120,000 units at 12 lanes, Ghost Valley 2's
+    // lap is 140,013 and its road narrower).
+    float lap = 0;
+    for (uint32_t at = startEnd, guard = 0;; ++guard) {
+        const auto prev = previous(at);
+        if (prev >= count || guard >= count) { lap = 0; break; }
+        lap += between(prev, at);
+        if ((at = prev) == startEnd) break;
+    }
+    g_roadLap = lap;
+    // Walk back along the route: the segment (prev -> end) and the fraction along it.
+    g_roadWalk.assign(1, startEnd);
+    g_roadStart = startFraction;
+    const Checkpoints course(ckpt);
+    const float front = std::max(kGridFront, kGridRowDepth * squeeze);
+    // Up to 700 units short of the start: the front row stays free of the last one.
+    const float maxWalk = (lap > 0 ? lap - front : 400000.0f) * (roadOnly ? roadPart : 1.0f);
+    static const bool oneRoad = std::getenv("MKW100_TEST_GRID_ONE_ROAD") != nullptr;  // to compare
+    const bool roads = g_gridRoads && !oneRoad && lap > 0;
+    float others = 0;
+    for (const RouteWay::Branch& branch : g_roadWay.branches) {
+        for (size_t k = 1; roads && k <= branch.first + branch.own && k < branch.points.size(); ++k) others += between(branch.points[k - 1], branch.points[k]);
+    }
+    if (roadOnly && float(karts) > (maxWalk + others) / (kGridRowDepth * squeeze) * std::max(1.0f, float(kGridMaxRoadLanes) / squeeze)) {
+        lapFull = true;
+        return false;
+    }
+    std::vector<RoadRows::Passed> passed(count);
+    passed[startEnd] = {true, (startFraction - 1.0f) * between(previous(startEnd), startEnd)};  // that much past the line
+    RoadRows own{ctx, course, slots, passed, section, count, squeeze, lap, roadOnly};
+    own.end = startEnd;
+    own.fraction = startFraction;
+    own.step = front;
+    own.Lay(karts, maxWalk);
+    // The other roads as far back as that, the one that joins nearest to the line first: a road may join another one of these.
+    const float reach = std::min(maxWalk, own.walked);
+    std::vector<uint8_t> laid(g_roadWay.branches.size(), 0);
+    while (roads && reach > kGridOneRoad) {
+        const auto joins = [&](size_t b) { return g_roadWay.branches[b].points[g_roadWay.branches[b].first + g_roadWay.branches[b].own]; };
+        size_t next = laid.size();
+        for (size_t b = 0; b < laid.size(); ++b) {
+            const RouteWay::Branch& branch = g_roadWay.branches[b];
+            if (laid[b] || branch.points.size() <= branch.first + branch.own || !passed[joins(b)].is || passed[joins(b)].back >= reach) continue;
+            if (next == laid.size() || passed[joins(b)].back < passed[joins(next)].back) next = b;
+        }
+        if (next == laid.size()) break;
+        laid[next] = 1;
+        const RoadRows::Passed& at = passed[joins(next)];
+        g_roadWay.branches[next].back = at.back;
+        RoadRows rows{ctx, course, slots, passed, section, count, squeeze, lap, roadOnly, uint32_t(next + 1)};
+        rows.end = joins(next);
+        rows.fraction = 1;
+        rows.walked = at.back;
+        rows.step = std::max(kGridRowDepth * squeeze, front - at.back);
+        rows.checkpoint = at.checkpoint;
+        rows.gapFrom = at.gapFrom;
+        rows.runUpTo = at.runUpTo;
+        rows.progressThere = at.progress;
+        rows.Lay(0xFFFFFFFFu, reach);
+        own.skipped += rows.skipped;
+        own.runUps += rows.runUps;
+        own.row += rows.row;
+    }
+    lapFull = slots.size() < karts;
+    // The places in the order the place counter has them (the user, 31.12.2026: start place and counter never quite agreed), the ones
+    // nearest to the line. Until 1.2.0 they went by row and lane: neighbours in a row, and rows in a bend, are often the other way round for
+    // the game, on GCN DK Mountain by up to 384 places.
+    // MKW100_TEST_GRID_ROW_ORDER: as before, to compare.
+    static const bool rowOrder = std::getenv("MKW100_TEST_GRID_ROW_ORDER") != nullptr;
+    std::vector<uint32_t> order(slots.size());
+    for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return rowOrder ? slots[a].back < slots[b].back : slots[a].progress > slots[b].progress; });
+    std::vector<RoadSlot> sorted;
+    uint32_t elsewhere = 0, moved = 0, most = 0;
+    float walked = 0;
+    for (uint32_t i = 0; i < order.size() && i < karts; ++i) {
+        const RoadSlot& slot = sorted.emplace_back(slots[order[i]]);
+        elsewhere += slot.road != 0;
+        moved += order[i] != i;
+        most = std::max(most, order[i] > i ? order[i] - i : i - order[i]);
+        walked = std::max(walked, slot.back);
+    }
+    slots = std::move(sorted);
     uint32_t beside = 0;
     for (const RoadSlot& slot : slots) beside += Touches(ctx, slot.x, slot.y - 60.0f, slot.z, kGridOffRoad, 75.0f);
     std::fprintf(stderr, "[start-grid] road grid: %zu slots in %u rows, %.0f units back of a %.0f lap, %u positions skipped (no road, steep, before %u jumps), %s%u at the off-road%s\n",
-                 slots.size(), row, walked, lap, skipped, runUps, roadOnly ? "road only, " : "", beside, Memory::Read32(kGridCourseColl) ? "" : " (no course collision)");
-    lapFull = slots.size() < karts;
+                 slots.size(), own.row, walked, lap, own.skipped, own.runUps, roadOnly ? "road only, " : "", beside, Memory::Read32(kGridCourseColl) ? "" : " (no course collision)");
+    std::fprintf(stderr, "[start-grid] %u of the places are on other roads (%zu of them, its own way %.0f units back); the place counter's order: %u are not where rows and lanes had them, at most %u places off\n",
+                 elsewhere, size_t(std::count(laid.begin(), laid.end(), uint8_t(1))), reach, moved, most);
     return !lapFull;
 }
 
@@ -742,7 +994,7 @@ public:
         const uint32_t section = Memory::Read32(Memory::Read32(kKmpManager) + 0x10);
         const uint32_t raw = Memory::Read32(Memory::Read32(Memory::Read32(section) + 4 * index) + 4);
         const GridVec at = ReadVec(raw);
-        const float along = points_.empty() ? 0 : points_.back().along + std::hypot(at[0] - points_.back().at[0], at[2] - points_.back().at[2]);
+        const float along = points_.empty() ? 0 : points_.back().along + GridHypot(at[0] - points_.back().at[0], at[2] - points_.back().at[2]);
         points_.push_back({index, at, Memory::ReadFloat32(raw + 0xC) * kRouteWidth, along});
     }
     size_t Size() const { return points_.size(); }
@@ -769,10 +1021,10 @@ public:
         float best = 1.0e30f;
         for (size_t i = 0; i + 1 < points_.size() && i < segments; ++i) {
             const Point &a = points_[i], &b = points_[i + 1];
-            const float dx = b.at[0] - a.at[0], dz = b.at[2] - a.at[2], length = std::hypot(dx, dz);
+            const float dx = b.at[0] - a.at[0], dz = b.at[2] - a.at[2], length = GridHypot(dx, dz);
             if (length < 1) continue;
             const float px = x - a.at[0], pz = z - a.at[2], t = std::clamp((px * dx + pz * dz) / (length * length), 0.0f, 1.0f);
-            const float off = std::hypot(px - t * dx, pz - t * dz);
+            const float off = GridHypot(px - t * dx, pz - t * dz);
             if (off >= best || std::fabs(a.at[1] + t * (b.at[1] - a.at[1]) - y) > 1200.0f) continue;
             best = off;
             along = a.along + t * length;
@@ -837,36 +1089,47 @@ bool OwnRoute(uint32_t section, GoalRoute& route, float& line) {
     return true;
 }
 
+// The roads of the grid by their number (RoadSlot): its own way, then the branches of g_roadWay. line: where the start line is along it
+// (of a branch only once the grid has rows on it); segments: how many of its first ones a slot can be beside.
+struct Road { GoalRoute route; float line = 0; size_t segments = SIZE_MAX; };
+
+std::vector<Road> Roads(uint32_t section) {
+    std::vector<Road> roads(1);
+    if (!OwnRoute(section, roads[0].route, roads[0].line)) return {};
+    for (const RouteWay::Branch& branch : g_roadWay.branches) {
+        Road& road = roads.emplace_back();
+        for (const uint32_t i : branch.points) road.route.Add(i);
+        const size_t over = branch.first + branch.own;
+        if (over < road.route.Size()) road.line = road.route.Along(over) + branch.back;
+        road.segments = branch.own + 1;
+    }
+    return roads;
+}
+
 void SetGoals(CpuContext* ctx, std::vector<RoadSlot>& slots) {
     const uint32_t manager = Memory::Read32(kKmpManager);
     const uint32_t section = manager ? Memory::Read32(manager + 0x10) : 0;
     const uint32_t ckpt = manager ? Memory::Read32(manager + kKmpCkptSection) : 0;
     if (!section || !ckpt || Memory::Read32(kGridCourseColl) == 0) return;
-    GoalRoute route;
-    float line = 0;
-    if (!OwnRoute(section, route, line)) return;
-    std::vector<std::pair<GoalRoute, size_t>> branches;  // each with the number of its segments a slot can be beside
+    const std::vector<Road> roads = Roads(section);
+    if (roads.empty()) return;
     static const bool noBranches = std::getenv("MKW100_TEST_START_ONE_WAY") != nullptr;  // to compare
-    for (const RouteWay::Branch& branch : g_roadWay.branches) {
-        if (noBranches || branch.points.size() < 2) continue;
-        branches.push_back({GoalRoute(), branch.own + 1});
-        for (const uint32_t i : branch.points) branches.back().first.Add(i);
-    }
     const Checkpoints course(ckpt);
     Ground ground(ctx, course);
-    uint32_t direct = 0, own = 0, off = 0, branched = 0;
+    uint32_t direct = 0, own = 0, off = 0, branched = 0, elsewhere = 0, elsewhereOff = 0;
     for (RoadSlot& slot : slots) {
         const GridVec start{slot.x, slot.y - 60.0f, slot.z};
-        FirstWay way = FindFirstWay(ground, start, route, line - slot.back, slot.side);
+        FirstWay way = FindFirstWay(ground, start, roads[slot.road].route, roads[slot.road].line - slot.back, slot.side);
         // At a fork the rows go across all branches, and the grid's own way is only one of them: on Rainbow Road the karts on
         // the other one drove into the wall between the two and stood there until the game put them back after 13 seconds
         // (23.12.2026).
         bool other = false;
-        for (const auto& [branch, segments] : branches) {
+        for (uint32_t r = 0; r < roads.size() && !noBranches; ++r) {
             if (way.clear >= kWayLooked) break;
             float along = 0, side = 0;
-            if (branch.Beside(slot.x, slot.y, slot.z, segments, along, side) > kBranchNear) continue;
-            const FirstWay there = FindFirstWay(ground, start, branch, along, side);
+            if (r == slot.road || roads[r].route.Size() < 2) continue;
+            if (roads[r].route.Beside(slot.x, slot.y, slot.z, roads[r].segments, along, side) > kBranchNear) continue;
+            const FirstWay there = FindFirstWay(ground, start, roads[r].route, along, side);
             if (there.clear < kWayLooked && there.clear < way.clear + 500.0f) continue;
             way = there;
             slot.side = side;
@@ -877,16 +1140,18 @@ void SetGoals(CpuContext* ctx, std::vector<RoadSlot>& slots) {
         slot.goal = way.goal;
         slot.way = way.clear;
         branched += other;
+        elsewhere += slot.road != 0;
+        elsewhereOff += slot.road != 0 && way.clear < kWayLooked;
         ++(way.clear < kWayLooked ? off : way.own ? own : direct);
     }
-    std::fprintf(stderr, "[start-grid] first goals: %u CPUs go straight for the route point ahead, %u get a goal of their own, %u find no way that stays on the road for %.0f units; %u take another branch of the route (%zu cells)\n",
-                 direct, own, off, kWayLooked, branched, ground.Cells());
+    std::fprintf(stderr, "[start-grid] first goals: %u CPUs go straight for the route point ahead, %u get a goal of their own, %u find no way that stays on the road for %.0f units; %u take another branch of the route (%zu cells); of the %u on other roads %u find no such way\n",
+                 direct, own, off, kWayLooked, branched, ground.Cells(), elsewhere, elsewhereOff);
 }
 
 // Along the straight way in steps of 60 units, on the floor: how far until a wall, or until the floor ends if `needFloor` (else a
 // kart in the air keeps its height); `most` at the end. floor: its height there.
 float GridWalk(CpuContext* ctx, const StartGrid::Place& from, const StartGrid::Place& to, float most, bool needFloor, float& floor) {
-    const float dx = to.x - from.x, dz = to.z - from.z, length = std::max(1.0f, std::hypot(dx, dz)), end = std::min(length, most);
+    const float dx = to.x - from.x, dz = to.z - from.z, length = std::max(1.0f, GridHypot(dx, dz)), end = std::min(length, most);
     floor = from.y;
     if (!StartGrid::FloorBelow(ctx, from.x, from.y + 50.0f, from.z, 700.0f, floor) && needFloor) return 0;
     for (float d = 60.0f; d < end; d += 60.0f) {
@@ -905,19 +1170,13 @@ constexpr float kFaceNear = 1000.0f, kFaceFree = 2000.0f;
 void TurnFromWalls(CpuContext* ctx, std::vector<RoadSlot>& slots, uint32_t field) {
     static const bool off = std::getenv("MKW100_TEST_START_NO_TURN") != nullptr;  // to compare: only counts
     const uint32_t manager = Memory::Read32(kKmpManager), section = manager ? Memory::Read32(manager + 0x10) : 0;
-    GoalRoute route;
-    float line = 0;
-    if (!section || Memory::Read32(kGridCourseColl) == 0 || !OwnRoute(section, route, line)) return;
-    std::vector<std::pair<GoalRoute, size_t>> branches;
-    for (const RouteWay::Branch& branch : g_roadWay.branches) {
-        if (branch.points.size() < 2) continue;
-        branches.push_back({GoalRoute(), branch.own + 1});
-        for (const uint32_t i : branch.points) branches.back().first.Add(i);
-    }
+    if (!section || Memory::Read32(kGridCourseColl) == 0) return;
+    const std::vector<Road> roads = Roads(section);
+    if (roads.empty()) return;
     const auto free = [&](const RoadSlot& slot, float degrees, float most, bool needFloor) {
         const float turn = degrees * kGridPi / 180.0f;
         float floor = 0;
-        return GridWalk(ctx, {slot.x, slot.y, slot.z}, {slot.x + 9000.0f * std::sin(turn), slot.y, slot.z + 9000.0f * std::cos(turn)}, most, needFloor, floor);
+        return GridWalk(ctx, {slot.x, slot.y, slot.z}, {slot.x + 9000.0f * GridSin(turn), slot.y, slot.z + 9000.0f * GridCos(turn)}, most, needFloor, floor);
     };
     const auto between = [](float a, float b) { return std::remainder(a - b, 360.0f); };
     uint32_t facing = 0, turned = 0, left = 0, at = 0, told = 0, boxed = 0;
@@ -934,14 +1193,15 @@ void TurnFromWalls(CpuContext* ctx, std::vector<RoadSlot>& slots, uint32_t field
                 for (const float share : {1.0f, 0.5f, 0.0f}) {
                     size_t unused = 0;
                     const GridVec to = on.At(along + distance, share * side, unused);
-                    ways.push_back(std::atan2(to[0] - slot.x, to[2] - slot.z) * 180.0f / kGridPi);
+                    ways.push_back(GridAtan2(to[0] - slot.x, to[2] - slot.z) * 180.0f / kGridPi);
                 }
             }
         };
-        look(route, line - slot.back, slot.side);
-        for (const auto& [branch, segments] : branches) {
+        look(roads[slot.road].route, roads[slot.road].line - slot.back, slot.side);
+        for (uint32_t r = 0; r < roads.size(); ++r) {
             float along = 0, side = 0;
-            if (branch.Beside(slot.x, slot.y, slot.z, segments, along, side) < kBranchNear) look(branch, along, side);
+            if (r == slot.road || roads[r].route.Size() < 2) continue;
+            if (roads[r].route.Beside(slot.x, slot.y, slot.z, roads[r].segments, along, side) < kBranchNear) look(roads[r].route, along, side);
         }
         const float ahead = ways.empty() ? slot.heading : ways[std::min<size_t>(5, ways.size() - 1)];  // round the bend, on the route's line
         const auto nearer = [&](float to) { return [&, to](float a, float b) { return std::fabs(between(a, to)) < std::fabs(between(b, to)); }; };
@@ -992,19 +1252,22 @@ bool g_roadOk = false;
 // in the middle of the road, and the slots it would stand on go. False: fewer than `karts` are left.
 bool ClearAround(std::vector<RoadSlot>& slots, uint32_t karts, uint32_t place, float distance, float own) {
     if (place == 0 || place > karts || place > slots.size()) return false;
-    const auto middle = [&](size_t at) {
-        size_t first = at, last = at;
-        while (first > 0 && slots[first - 1].back == slots[at].back) --first;
-        while (last + 1 < slots.size() && slots[last + 1].back == slots[at].back) ++last;
+    const auto middle = [&](size_t at) {  // of the row that slot is in
         RoadSlot m = slots[at];
-        const RoadSlot &a = slots[first], &b = slots[last];
-        m.x = (a.x + b.x) / 2; m.y = (a.y + b.y) / 2; m.z = (a.z + b.z) / 2; m.side = (a.side + b.side) / 2;
+        const RoadSlot *a = &slots[at], *b = &slots[at];
+        for (const RoadSlot& s : slots) {
+            if (s.road != m.road || s.row != m.row) continue;
+            if (s.side < a->side) a = &s;
+            if (s.side > b->side) b = &s;
+        }
+        m.x = (a->x + b->x) / 2; m.y = (a->y + b->y) / 2; m.z = (a->z + b->z) / 2; m.side = (a->side + b->side) / 2;
         return m;
     };
     const float reach = (own + distance) / 2 * 0.98f;  // half of each kart's own room
     size_t at = place - 1;
     RoadSlot mine = middle(at);
     const auto inTheWay = [&](const RoadSlot& s) {
+        if (s.road != mine.road) return GridHypot(s.x - mine.x, s.z - mine.z) < reach * kGridRowDepth && std::fabs(s.y - mine.y) < 1000.0f;
         return std::fabs(s.back - mine.back) < reach * kGridRowDepth && std::fabs(s.side - mine.side) < reach * kGridLaneSpacing;
     };
     for (uint32_t tries = 0; tries < 8; ++tries) {  // the slots that go ahead of it move it back
@@ -1028,6 +1291,9 @@ uint32_t OwnPlace(uint32_t racers) {
     if (own == 0 || Memory::Read32(raceinfo + 0x28) >= 2) return 0;
     return StartGrid::SlotOf(WideBytes::Read(own + 0x20), racers);
 }
+
+// The CPUs' first route point and goal come from their slot (SetGoals, start_route.cpp).
+bool GuidedStart(uint32_t racers) { return racers > kGridKarts; }
 
 // Karts of other sizes (chaos.h). 2 to 12 racers take the game's own grid unless one of them is bigger than usual.
 constexpr float kGridGiant = 1.2f;  // a kart this much bigger than the grid's distances are for gets room of its own
@@ -1112,16 +1378,18 @@ bool PlaceRoadGrid(CpuContext* ctx, uint32_t ktpt, uint32_t rank, uint32_t racer
                 const uint32_t field = uint32_t(std::strtoul(at, &rest, 10));
                 if (rest == at) break;
                 at = rest;
+                g_gridRunUp = g_gridRoads = GuidedStart(field);
                 if (size > 1.01f || size < 0.95f) std::fprintf(stderr, "[start-grid] %u racers: %.2f times the usual distances\n", field, layOut(field));
                 else {
-                    g_gridRunUp = field > 255;
                     const bool road = build(field);
                     std::fprintf(stderr, "[start-grid] %u racers: %s\n", field, road ? "on the road" : "need the off-road");
-                    if (road || layOut(field) > 0) TurnFromWalls(ctx, slots, field);
+                    if (!road && layOut(field) == 0) continue;
+                    if (GuidedStart(field)) SetGoals(ctx, slots);
+                    TurnFromWalls(ctx, slots, field);
                 }
             }
         }
-        g_gridRunUp = WideBytes::Enabled();
+        g_gridRunUp = g_gridRoads = GuidedStart(racers);
         float distance = layOut(karts);
         builtOk = distance > 0;
         if (builtOk && alone && place != 0 && own > distance * kGridGiant) {
@@ -1135,7 +1403,7 @@ bool PlaceRoadGrid(CpuContext* ctx, uint32_t ktpt, uint32_t rank, uint32_t racer
         }
         // MKW100_TEST_START_STRAIGHT: every CPU straight for the route point ahead, to compare
         // (MKW100_TEST_START_COLUMNS, start_route.cpp, too).
-        if (builtOk && WideBytes::Enabled() && std::getenv("MKW100_TEST_START_STRAIGHT") == nullptr &&
+        if (builtOk && GuidedStart(racers) && std::getenv("MKW100_TEST_START_STRAIGHT") == nullptr &&
             std::getenv("MKW100_TEST_START_COLUMNS") == nullptr) {
             SetGoals(ctx, slots);
         }
@@ -1261,8 +1529,8 @@ extern "C" void KTPT_CalcCoordinates_80514b24(CpuContext* ctx) {
 
     const uint32_t ktpt = Memory::Read32(holder);
     const float heading = Memory::ReadFloat32(ktpt + kKtptRotation + 4) * kGridPi / 180.0f;
-    const float fx = std::sin(heading);
-    const float fz = std::cos(heading);
+    const float fx = GridSin(heading);
+    const float fz = GridCos(heading);
     grid.sideX = fz;
     grid.sideZ = -fx;
     float least = 0.0f;
@@ -1321,6 +1589,29 @@ bool WayFree(CpuContext* ctx, const Place& from, const Place& to) {
     return GridWalk(ctx, from, to, 1.0e9f, true, floor) >= 1.0e9f && std::fabs(floor - to.y) < 400.0f;
 }
 
+bool Reach(CpuContext* ctx, const Place& from, float x, float z, float& floor) {
+    const CourseFloorOnly courseOnly(true);
+    return GridWalk(ctx, from, {x, from.y, z}, 1.0e9f, true, floor) >= 1.0e9f && FloorBelow(ctx, x, floor + 80.0f, z, 380.0f, floor);
+}
+
+bool CanStand(CpuContext* ctx, float x, float floor, float z, float edge) {
+    constexpr uint32_t kThrown = (7u << 0x06) | (1u << 0x13);  // boost panel, boost ramp, jump pad, half-pipe ramp
+    const CourseFloorOnly courseOnly(true);
+    if (InFallBoundary(ctx, x, floor + 50.0f, z) || Touches(ctx, x, floor, z, kGridFallTypes | kThrown, 100.0f)) return false;
+    if (Touches(ctx, x, floor + kGridWallHeight, z, kGridWalls, kGridWallRadius)) {  // under a bridge the wall above only pushes down
+        for (const auto& [ux, uz] : {std::pair{1.0f, 0.0f}, std::pair{-1.0f, 0.0f}, std::pair{0.0f, 1.0f}, std::pair{0.0f, -1.0f}})
+            if (WallAgainst(ctx, x, floor + kGridWallHeight, z, kGridWalls, kGridWallRadius, ux, uz)) return false;
+    }
+    for (const int dx : {-1, 0, 1}) {
+        for (const int dz : {-1, 0, 1}) {
+            float beside = 0;
+            if ((dx != 0 || dz != 0) && (!FloorBelow(ctx, x + float(dx) * edge, floor + 80.0f, z + float(dz) * edge, 160.0f, beside) ||
+                                         std::fabs(beside - floor) > 80.0f)) return false;
+        }
+    }
+    return true;
+}
+
 std::vector<Place> AcrossRoad(CpuContext* ctx, uint32_t rows, uint32_t across, std::vector<Place> taken) {
     constexpr float kEdge = 200.0f, kAway = 1500.0f, kLeast = 250.0f, kMost = 450.0f;  // kLeast, kMost: from one place to the next
     std::vector<Place> places;
@@ -1342,7 +1633,7 @@ std::vector<Place> AcrossRoad(CpuContext* ctx, uint32_t rows, uint32_t across, s
         const GridVec from = pointAt(before);
         GridVec to = pointAt(at);
         if (guard == 0) for (int k = 0; k < 3; ++k) to[k] = from[k] + way.startFraction * (to[k] - from[k]);
-        const float length = std::hypot(to[0] - from[0], to[2] - from[2]);
+        const float length = GridHypot(to[0] - from[0], to[2] - from[2]);
         if (length > 1) lap.push_back({from, to, all, length});
         all += length;
         if ((at = before) == way.startEnd) break;
@@ -1355,7 +1646,7 @@ std::vector<Place> AcrossRoad(CpuContext* ctx, uint32_t rows, uint32_t across, s
         const Stretch& s = *it;
         const float dx = s.to[0] - s.from[0], dy = s.to[1] - s.from[1], dz = s.to[2] - s.from[2], t = 1.0f - (back - s.back) / s.length;
         const float cx = s.from[0] + t * dx, cy = s.from[1] + t * dy + 50.0f, cz = s.from[2] + t * dz, nx = dz / s.length, nz = -dx / s.length;
-        const auto beside = std::find_if(taken.begin(), taken.end(), [&](const Place& p) { return std::hypot(p.x - cx, p.z - cz) < kAway && std::fabs(p.y - cy) < 1500.0f; });
+        const auto beside = std::find_if(taken.begin(), taken.end(), [&](const Place& p) { return GridHypot(p.x - cx, p.z - cz) < kAway && std::fabs(p.y - cy) < 1500.0f; });
         float middle = cy;
         const auto bad = [&](float x, float y, float z) { return WallAt(ctx, x, y, z) || (!grass && Touches(ctx, x, y, z, kGridOffRoad)); };
         if (beside != taken.end() || std::fabs(dy) > kGridMaxSlope * s.length || !RoadOk(ctx, course, cx, cy, cz, &middle) || bad(cx, middle, cz)) return false;
@@ -1441,7 +1732,7 @@ std::vector<Place> RespawnPlaces(CpuContext* ctx, const Place& at, float backX, 
     constexpr float kApart = 300.0f, kSide = 200.0f, kDrop = 750.0f;
     std::vector<Place> places;
     const uint32_t manager = Memory::Read32(kKmpManager);
-    const float length = std::hypot(backX, backZ);
+    const float length = GridHypot(backX, backZ);
     if (manager == 0 || length < 0.01f || Memory::Read32(kGridCourseColl) == 0) return places;
     backX /= length;
     backZ /= length;
@@ -1490,7 +1781,7 @@ float ClearAhead(uint32_t slot) { return g_roadOk && slot != 0 && slot <= g_road
 uint32_t CheckpointAt(uint32_t slot, float x, float z) {
     if (!g_roadOk || slot == 0 || slot > g_roadSlots.size()) return kNoCheckpoint;
     const RoadSlot& own = g_roadSlots[slot - 1];
-    return std::hypot(own.x - x, own.z - z) < 50.0f ? own.checkpoint : kNoCheckpoint;
+    return GridHypot(own.x - x, own.z - z) < 50.0f ? own.checkpoint : kNoCheckpoint;
 }
 
 // On Rainbow Road the back of the grid lies under the start line, and the nearest route point in 3D
@@ -1502,7 +1793,7 @@ bool FirstGoalAt(uint32_t slot, float x, float y, float z, FirstGoal& goal) {
     // every update until GO, was 105 million distances an update at 10240 racers.
     if (slot != 0 && slot <= g_roadSlots.size()) {
         const RoadSlot& own = g_roadSlots[slot - 1];
-        if (std::hypot(own.x - x, own.z - z) < 50.0f && std::fabs(own.y - y) < 600.0f) on = &own;
+        if (GridHypot(own.x - x, own.z - z) < 50.0f && std::fabs(own.y - y) < 600.0f) on = &own;
     }
     if (on == nullptr) {
         float best = 400.0f * 400.0f;

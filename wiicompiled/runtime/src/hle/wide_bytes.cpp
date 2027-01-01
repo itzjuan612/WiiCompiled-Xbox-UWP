@@ -167,6 +167,10 @@ void Write(uint32_t address, uint32_t value) {
     if (page != nullptr) (*page)[address & (kPageBytes - 1)].store(keep ? uint16_t(value) : 0, std::memory_order_relaxed);
 }
 
+void Ask(uint32_t address) {
+    if (const Page* page = FindPage(address)) __builtin_prefetch(&(*page)[address & (kPageBytes - 1)]);
+}
+
 void Forget(uint32_t address, uint32_t size) {
     while (size != 0) {
         const uint32_t offset = address & (kPageBytes - 1);
@@ -249,8 +253,12 @@ extern "C" void WideBytes_Memset_80006038(CpuContext* ctx) {
 }
 REGISTER_NATIVE_WRAPPER_AS(0x80006038, WideBytes_Memset_80006038, "WideBytes_Memset_80006038");
 
+// Reads the byte where the game's own instruction would (guest_abi/flat_memory.h): the fields next to it are read there as well, and with
+// a second address for the same memory the processor had to look up most racers' pages twice.
 extern "C" uint32_t MKW100_WideLoad(uint32_t base, int32_t disp) {
-    return WideBytes::Read(base + static_cast<uint32_t>(disp));
+    const uint32_t address = base + static_cast<uint32_t>(disp), byte = MemoryInline::FlatRead8(address);
+    const uint32_t kept = Kept(address, byte);
+    return kept != 0 ? kept : byte;
 }
 
 extern "C" void MKW100_WideStore(uint32_t value, uint32_t base, int32_t disp) {

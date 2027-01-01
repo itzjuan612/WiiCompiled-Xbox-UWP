@@ -37,11 +37,19 @@
 // --race-own-skin=<char>-<n> (fk-23) is the first player's own: the race has to give that player the character (Funky Kong for fk) and a
 // vehicle the folder has it on. With the full models, and the head on the minimap.
 
+//
+// A kind of computer racers can have one certain skin (rivals.h: F10, Racers, or --race-rivals=fk-23:any:500,mr-5:any:500). The folder is
+// then read whatever "Custom characters" says; with that off, Character Expansion's if it is there, else Retro Rewind's. The skin is one
+// file for each vehicle, which all of them share past 255 racers, and there they have the light driver of that file, as with cx:all.
+// Without the folder, the skin or the vehicle they keep the character's normal look, and the log says why.
+
 #include "hle/base_skins.h"
 
 #include "abi_bridge.h"
 #include "guest_function_imports.h"
 #include "hle/my_stuff.h"
+#include "hle/netplay.h"
+#include "hle/rivals.h"
 #include "local_vs.h"
 #include "guest_abi/wide_bytes.h"
 #include "memory.h"
@@ -70,6 +78,7 @@
 #include <vector>
 
 extern "C" uint32_t MKW100_PlayerSlotOffset(uint32_t index);
+void KartLod_KeepFullDetail(uint32_t racer);  // kart_lod.cpp
 
 namespace BaseSkins {
 uint32_t g_resultRacer = 0;
@@ -171,6 +180,20 @@ fs::path SourceFolder(int source) {
     return folder;
 }
 
+// Where chosen skins come from: the folder everybody's come from, else the bigger one of those there are.
+int ChoiceSource() {
+    static const int source = [] {
+        if (const int boot = BootSource(); boot != kOff) return boot;
+        return SourceFolder(kCharacterExpansion).empty() && !SourceFolder(kRetroRewind).empty() ? int(kRetroRewind) : int(kCharacterExpansion);
+    }();
+    return source;
+}
+// The folder this run reads: also with "Custom characters" off, when a kind of racers has a skin.
+int UsedSource() {
+    static const int source = BootSource() != kOff ? BootSource() : Rivals::WithSkins() && !RuntimeProduct::IsRetroRewind() ? ChoiceSource() : int(kOff);
+    return source;
+}
+
 // Skins in a folder ("<kart>-<char>-<n>.szs"), counted once per source for the settings page.
 uint32_t CountSkins(int source) {
     static std::mutex mutex;
@@ -267,11 +290,71 @@ constexpr std::array<WrongLight, 98> kWrongLight{{
     {"lg-22",176433}, {"wr-22",228557}, {"fk-22",159057}, {"mr-23",186301}, {"wl-23",122143}, {"fk-24",178338}, {"mr-25",110279},
 }};
 constexpr uint32_t kMostWithFullDrivers = 4096;  // racers
+constexpr uint32_t kFullDrivers = 1024;          // of them, with chosen skins: about as many as cx:all gives one in a field of 4096
 std::vector<Dealt> g_dealt;
 uint32_t g_firstDealt = 1;                 // the first computer racer
 std::string g_own;                         // --race-own-skin: "fk-23", or empty
 std::map<std::string, uint32_t> g_headPictures;  // this scene's: "fk-23" -> GXTexObj (0: none)
 MKW_SAVE_STATE(g_headPictures);
+
+// The chosen skins of the race: one for each computer racer from g_firstWorn on.
+std::vector<Worn> g_worn, g_wornKinds;     // the second: each character and vehicle with a skin once (skin 0: not always the same one)
+uint32_t g_firstWorn = 1, g_wornHeads = 0, g_wornFiles = 0;
+MKW_SAVE_STATE(g_worn, g_wornKinds, g_firstWorn, g_wornHeads, g_wornFiles);
+bool g_voicesOn = false;
+uint32_t g_lightController = 0;  // the DriverController being built, if its racer gets a skin's light driver
+
+// By character and by vehicle id, as in the names of the files (the game's own tables at kNameTables, which are not there yet when the
+// command line is read).
+constexpr std::array<const char*, kCharacters> kSkinCharacters{{"mr", "bpc", "wl", "kp", "bds", "ka", "bmr", "lg", "ko", "dk", "ys", "wr",
+    "blg", "kk", "nk", "ds", "pc", "ca", "dd", "kt", "jr", "bk", "fk", "rs"}};
+int SkinCharacter(std::string_view name) {
+    if (name == "ma") return 0;
+    const auto found = std::find(kSkinCharacters.begin(), kSkinCharacters.end(), name);
+    return found == kSkinCharacters.end() ? -1 : int(found - kSkinCharacters.begin());
+}
+std::string SkinVehicle(uint32_t vehicle) {
+    constexpr std::array<const char*, 6> kinds{{"df", "a", "b", "c", "d", "e"}};
+    return std::string(1, "sml"[vehicle % 3]) + kinds[size_t(vehicle % 18 / 3)] + (vehicle < 18 ? "_kart" : "_bike");
+}
+
+std::vector<Skin> ReadSkins() {
+    std::vector<Skin> skins;
+    const fs::path folder = RuntimeProduct::IsRetroRewind() ? fs::path{} : SourceFolder(ChoiceSource());
+    if (folder.empty()) return skins;
+    std::map<std::string, uint32_t, std::less<>> vehicles;
+    for (uint32_t v = 0; v < kKarts; ++v) vehicles[SkinVehicle(v)] = v;
+    struct Found { uint64_t vehicles = 0; bool wrong = false; };
+    std::map<std::pair<uint32_t, uint32_t>, Found> found;  // character, number
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(folder, fs::directory_options::skip_permission_denied, ec)) {
+        if (entry.path().extension() != ".szs") continue;
+        const std::string name = entry.path().stem().string();
+        const size_t dash = name.find('-');
+        uint32_t character = 0, number = 0;
+        if (dash == std::string::npos || !ParseSkin(std::string_view(name).substr(dash + 1), character, number)) continue;
+        const auto vehicle = vehicles.find(std::string_view(name).substr(0, dash));
+        if (vehicle == vehicles.end()) continue;
+        Found& skin = found[{character, number}];
+        skin.vehicles |= uint64_t(1) << vehicle->second;
+        // The list names one file of each such character; the others of that character are made the same way.
+        const std::string head = SkinName(character, number);
+        const auto wrong = std::find_if(kWrongLight.begin(), kWrongLight.end(), [&](const WrongLight& w) { return w.head == head; });
+        if (wrong != kWrongLight.end() && entry.file_size(ec) == wrong->size) skin.wrong = true;
+    }
+    const auto mine = MyStuff::ActiveFolder();  // a corrected copy there takes the file's place
+    for (const auto& [who, skin] : found) {
+        Skin one{who.first, who.second, skin.vehicles, 0};
+        for (uint32_t v = 0; skin.wrong && v < kKarts; ++v) {
+            if (!(skin.vehicles >> v & 1)) continue;
+            if (mine && fs::exists(*mine / (SkinVehicle(v) + "-" + SkinName(who.first, who.second) + ".szs"), ec)) continue;
+            one.wrongLight |= uint64_t(1) << v;
+        }
+        skins.push_back(one);
+    }
+    RT_LOGF("base-skins", "%zu skins to choose from in %s\n", skins.size(), folder.string().c_str());
+    return skins;
+}
 
 void DealAll(bool fullDrivers) {
     static int done = -1;
@@ -319,8 +402,22 @@ void DealAll(bool fullDrivers) {
             size_t(std::count_if(g_dealt.begin(), g_dealt.end(), [](const Dealt& d) { return d.full; })), leftOut);
 }
 
+// The racer's chosen skin, or null. At the award ceremony the slots are others: there the character and vehicle say it, if they can.
+const Worn* WornBy(uint32_t racer) {
+    if (g_worn.empty() || !g_active || Netplay::Active() || !IsCpu(racer)) return nullptr;
+    const uint32_t slot = Memory::Read32(kRacedata) + MKW100_PlayerSlotOffset(racer);
+    const uint32_t vehicle = Memory::Read32(slot + 0x30), character = Memory::Read32(slot + 0x34);
+    const auto fits = [&](const Worn& worn) { return worn.vehicle == vehicle && worn.character == character; };
+    if (racer >= g_firstWorn && racer - g_firstWorn < g_worn.size()) {
+        if (const Worn& worn = g_worn[racer - g_firstWorn]; fits(worn)) return worn.skin != 0 ? &worn : nullptr;
+    }
+    const auto kind = std::find_if(g_wornKinds.begin(), g_wornKinds.end(), fits);
+    return kind != g_wornKinds.end() && kind->skin != 0 ? &*kind : nullptr;
+}
+bool WearsLight(const Worn& worn) { return !worn.full && WideBytes::Read(Memory::Read32(kRacedata) + kRacerCount) > kMostSkinned; }
+
 const Dealt* DealtTo(uint32_t racer) {
-    if (!g_everyone || g_dealt.empty() || racer < g_firstDealt || !IsCpu(racer)) return nullptr;
+    if (!g_everyone || !g_worn.empty() || g_dealt.empty() || racer < g_firstDealt || !IsCpu(racer)) return nullptr;
     const Dealt& dealt = g_dealt[(racer - g_firstDealt) % g_dealt.size()];
     const uint32_t slot = Memory::Read32(kRacedata) + MKW100_PlayerSlotOffset(racer);  // it may be a race that was not dealt
     return Memory::Read32(slot + 0x30) == dealt.vehicle && Memory::Read32(slot + 0x34) == dealt.character ? &dealt : nullptr;
@@ -372,19 +469,119 @@ std::vector<uint8_t> ReadHead(const fs::path& path, uint32_t& width, uint32_t& h
 uint8_t g_pendingSkin = 0;  // the skin the next archive path of this load gets
 
 } // namespace
+static bool FindSkin(CpuContext* ctx);
 } // namespace BaseSkins
+
+const std::vector<BaseSkins::Skin>& BaseSkins::Skins() {
+    static const std::vector<Skin> skins = ReadSkins();
+    return skins;
+}
+
+std::string BaseSkins::SkinName(uint32_t character, uint32_t number) {
+    return (character < kCharacters ? std::string(kSkinCharacters[character]) : std::string("?")) + "-" + std::to_string(number);
+}
+
+bool BaseSkins::ParseSkin(std::string_view text, uint32_t& character, uint32_t& number) {
+    const size_t dash = text.find('-');
+    if (dash == std::string_view::npos) return false;
+    const int who = SkinCharacter(text.substr(0, dash));
+    const std::string_view digits = text.substr(dash + 1);
+    if (who < 0 || digits.empty() || digits.size() > 3) return false;
+    uint32_t value = 0;
+    for (const char c : digits) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10 + uint32_t(c - '0');
+    }
+    if (value < 1 || value > kMaxSkin) return false;
+    character = uint32_t(who);
+    number = value;
+    return true;
+}
+
+uint32_t BaseSkins::FullDriverRoom(uint32_t field) { return field <= kMostSkinned ? field : field <= kMostWithFullDrivers ? kFullDrivers : 0; }
+
+BaseSkins::Wearable BaseSkins::WearableOn(uint32_t character, uint32_t number, int vehicle, uint32_t racers, uint32_t field, uint32_t players, uint32_t& fullRoom) {
+    const auto no = [](std::string why) { return Wearable{0, 0, std::move(why)}; };
+    if (RuntimeProduct::IsRetroRewind()) return no("the Retro Rewind version has its own skins");
+    const std::vector<Skin>& skins = Skins();
+    if (skins.empty()) return no("there is no Retro Rewind or Character Expansion folder: put it next to the game's, or name it under [paths] in Config.toml");
+    const auto skin = std::find_if(skins.begin(), skins.end(), [&](const Skin& s) { return s.character == character && s.number == number; });
+    const std::string name = SkinName(character, number);
+    if (skin == skins.end()) return no(std::string("the ") + kNames[size_t(ChoiceSource())] + " folder has no " + name);
+    uint64_t vehicles = skin->vehicles;
+    if (vehicle >= 0) vehicles &= uint64_t(1) << vehicle;
+    if (vehicles == 0) return no(name + " is not there for this vehicle");
+    if (!g_active) return no("the skins are read when the game starts: they are there after a restart");
+    if (players > 1) return no("split screen has the normal looks only");
+    if (field <= kMostSkinned) return {vehicles, 0, {}};  // everybody has the full driver
+    if (const uint64_t good = vehicles & ~skin->wrongLight; good != 0) return {good, 0, {}};
+    if (racers > fullRoom) return no("the simple driver model in the files of " + name + " is another character's, and there is no room for " + std::to_string(racers) + " full ones");
+    fullRoom -= racers;
+    return {vehicles, vehicles, {}};
+}
+
+void BaseSkins::Wear(std::vector<Worn> racers, uint32_t first) {
+    g_wornKinds.clear();
+    g_wornHeads = g_wornFiles = 0;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> heads;               // character, skin
+    std::map<std::pair<uint32_t, uint32_t>, std::vector<Worn>> different;  // character, vehicle
+    for (Worn& worn : racers) {
+        if (worn.skin != 0) {
+            const auto [head, isNew] = heads.try_emplace({worn.character, worn.skin}, uint32_t(heads.size()) + 1);
+            worn.head = uint8_t(head->second);
+        }
+        std::vector<Worn>& same = different[{worn.character, worn.vehicle}];
+        if (std::none_of(same.begin(), same.end(), [&](const Worn& w) { return w.skin == worn.skin; })) same.push_back(worn);
+    }
+    for (const auto& [who, same] : different) {
+        g_wornFiles += uint32_t(std::count_if(same.begin(), same.end(), [](const Worn& w) { return w.skin != 0; }));
+        if (same.size() == 1 && same.front().skin != 0) g_wornKinds.push_back(same.front());
+    }
+    g_wornHeads = uint32_t(heads.size());
+    g_firstWorn = first;
+    g_worn = std::move(racers);
+    if (g_wornHeads != 0) RT_LOGF("base-skins", "chosen skins: %u different ones, %u files\n", g_wornHeads, g_wornFiles);
+}
+
+bool BaseSkins::SkinsChosen() { return g_active && g_wornHeads != 0 && !Netplay::Active(); }
+bool BaseSkins::VoicesOn() { return g_voicesOn; }
+
+bool BaseSkins::HeadPixels(uint32_t character, uint32_t number, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba) {
+    const fs::path folder = SourceFolder(ChoiceSource());
+    if (folder.empty()) return false;
+    const std::vector<uint8_t> blocks = ReadHead(folder / "Map" / (SkinName(character, number) + ".tpl"), width, height);
+    if (blocks.empty()) return false;
+    rgba.assign(size_t(width) * height * 4, 0);
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t from = (size_t(y / 4) * ((width + 3) / 4) + x / 4) * 32 + ((y % 4) * 4 + x % 4) * 2;
+            const uint32_t v = uint32_t(blocks[from]) << 8 | blocks[from + 1];
+            uint8_t* const to = &rgba[(size_t(y) * width + x) * 4];
+            const bool solid = (v & 0x8000) != 0;  // RGB5, else 3 bits of alpha and RGB4
+            for (uint32_t c = 0; c < 3; ++c) to[c] = uint8_t(solid ? (v >> (10 - 5 * c) & 31) * 255 / 31 : (v >> (8 - 4 * c) & 15) * 17);
+            to[3] = uint8_t(solid ? 255 : (v >> 12 & 7) * 255 / 7);
+        }
+    }
+    return true;
+}
 
 std::optional<BaseSkins::DiscFolder> BaseSkins::ChosenDiscFolder() {
     if (RuntimeProduct::IsRetroRewind()) return std::nullopt;
-    const int source = BootSource();
+    const int source = UsedSource();
     if (source == kOff) return std::nullopt;
     const fs::path folder = SourceFolder(source);
+    if (folder.empty() && BootSource() == kOff) {
+        RT_LOGF("base-skins", "a kind of racers has a skin, but there is no Retro Rewind or Character Expansion folder: they keep the normal look\n");
+        return std::nullopt;
+    }
     if (folder.empty()) {
         RT_LOGF("base-skins", "no %s skins folder found; CPU racers keep the stock look\n", kNames[source]);
         return std::nullopt;
     }
     g_active = true;
-    RT_LOGF("base-skins", "CPU racers wear %s skins from %s\n", kNames[source], folder.string().c_str());
+    g_voicesOn = !VoiceFolder().empty();
+    if (BootSource() == kOff) RT_LOGF("base-skins", "chosen skins come from %s (%s)\n", kNames[source], folder.string().c_str());
+    else RT_LOGF("base-skins", "CPU racers wear %s skins from %s\n", kNames[source], folder.string().c_str());
     return DiscFolder{folder, kDiscPrefix};
 }
 
@@ -423,9 +620,27 @@ bool BaseSkins::ParseArgument(std::string_view arg) {
 
 bool BaseSkins::OnLoadKartArchive(CpuContext* ctx) {
     g_pendingSkin = 0;
-    if (!g_active || ctx->gpr[7] != kNoColour || ctx->gpr[8] != kFullDetail) return false;
+    if (!FindSkin(ctx)) return false;
+    KartLod_KeepFullDetail(ctx->gpr[4]);  // in the race before this one the racer may have had the low-detail set
+    return true;
+}
+
+bool BaseSkins::FindSkin(CpuContext* ctx) {
+    if (!g_active || ctx->gpr[8] != kFullDetail) return false;
     const uint32_t racer = ctx->gpr[4], kart = ctx->gpr[5], character = ctx->gpr[6];
     if (kart >= kKarts || character >= kCharacters) return false;
+    if (const Worn* worn = WornBy(racer); worn != nullptr && worn->vehicle == kart && worn->character == character) {
+        const std::vector<uint8_t>& skins = SkinsFor(SkinVehicle(kart), kSkinCharacters[character]);
+        if (std::find(skins.begin(), skins.end(), worn->skin) != skins.end()) {
+            ctx->gpr[7] = kNoColour;  // skins have no red and blue version
+            g_pendingSkin = worn->skin;
+            return true;
+        }
+        static uint32_t logged = 0;
+        if (logged++ < 4) RT_LOGF("base-skins", "%s-%s is not among the files the game found at the start: normal look\n", SkinVehicle(kart).c_str(), SkinName(character, worn->skin).c_str());
+        return false;
+    }
+    if (ctx->gpr[7] != kNoColour) return false;
     if (const uint32_t own = OwnSkin(racer)) {
         const std::vector<uint8_t>& skins = SkinsFor(GuestString(Memory::Read32(kKartNames + kart * 4), 32), GuestString(Memory::Read32(kCharacterNames + character * 4), 16));
         if (std::find(skins.begin(), skins.end(), uint8_t(own)) != skins.end()) {
@@ -439,7 +654,7 @@ bool BaseSkins::OnLoadKartArchive(CpuContext* ctx) {
         g_pendingSkin = dealt->skin;
         return true;
     }
-    if (g_everyone) return false;
+    if (g_everyone || BootSource() == kOff) return false;
     bool big = false;
     uint32_t files = kMostFiles;
     if (const uint32_t racers = WideBytes::Read(Memory::Read32(kRacedata) + kRacerCount); racers > kMostSkinned + 1) {
@@ -448,6 +663,7 @@ bool BaseSkins::OnLoadKartArchive(CpuContext* ctx) {
         const uint32_t half = std::min(g_mostSkinned, racers) / 2;
         if (racer == 0 || (g_atEnds ? racer > half && racer + half < racers : before(racer) == before(racer - 1))) return false;
         if (g_atEnds) files = racer <= half ? kMostFilesEnds / 2 : kMostFilesEnds;
+        files -= std::min(files, g_wornFiles);  // the chosen ones are in memory too
     }
     const std::string kartName = GuestString(Memory::Read32(kKartNames + kart * 4), 32);
     const std::string characterName = GuestString(Memory::Read32(kCharacterNames + character * 4), 16);
@@ -481,7 +697,7 @@ bool BaseSkins::OnLoadKartArchive(CpuContext* ctx) {
 }
 
 std::optional<BaseSkins::Look> BaseSkins::EveryoneLook(uint32_t computerRacer, uint32_t racers, uint32_t players) {
-    if (!g_everyone || !g_active) return std::nullopt;
+    if (!g_everyone || !g_active || !g_worn.empty()) return std::nullopt;  // skins the player chose go first
     DealAll(racers <= kMostWithFullDrivers);
     g_firstDealt = players;
     if (g_dealt.empty()) return std::nullopt;
@@ -493,12 +709,13 @@ void BaseSkins::OnNewScene() { g_headPictures.clear(); }
 
 uint32_t BaseSkins::HeadPicture(CpuContext* ctx, uint32_t racer) {
     const Dealt* dealt = DealtTo(racer);
-    if (dealt == nullptr && OwnSkin(racer) == 0) return 0;
-    const std::string which = dealt != nullptr ? dealt->head : g_own;
+    const Worn* worn = WornBy(racer);
+    if (dealt == nullptr && worn == nullptr && OwnSkin(racer) == 0) return 0;
+    const std::string which = dealt != nullptr ? dealt->head : worn != nullptr ? SkinName(worn->character, worn->skin) : g_own;
     if (const auto found = g_headPictures.find(which); found != g_headPictures.end()) return found->second;
     uint32_t& picture = g_headPictures[which];
     uint32_t width = 0, height = 0;
-    const std::vector<uint8_t> pixels = ReadHead(SourceFolder(BootSource()) / "Map" / (which + ".tpl"), width, height);
+    const std::vector<uint8_t> pixels = ReadHead(SourceFolder(UsedSource()) / "Map" / (which + ".tpl"), width, height);
     if (pixels.empty()) {
         RT_LOGF("base-skins", "no minimap head for %s\n", which.c_str());
         return picture = 0;
@@ -525,31 +742,36 @@ uint32_t BaseSkins::HeadPicture(CpuContext* ctx, uint32_t racer) {
     return picture;
 }
 
-uint32_t BaseSkins::HeadGroups() { return g_everyone ? uint32_t(g_dealt.size()) : 0; }
+uint32_t BaseSkins::HeadGroups() { return !g_worn.empty() ? g_wornHeads : g_everyone ? uint32_t(g_dealt.size()) : 0; }
 uint32_t BaseSkins::HeadGroup(uint32_t racer) {
+    if (const Worn* worn = WornBy(racer)) return worn->head;
     const Dealt* dealt = DealtTo(racer);
     return dealt != nullptr ? uint32_t(dealt - g_dealt.data()) + 1 : 0;
 }
 
 std::filesystem::path BaseSkins::VoiceFolder() {
-    if (!g_everyone && g_own.empty()) return {};
-    const fs::path character = SourceFolder(BootSource());
+    if (!g_everyone && g_own.empty() && !Rivals::WithSkins()) return {};
+    const fs::path character = SourceFolder(UsedSource());
     std::error_code ec;
     return !character.empty() && fs::is_directory(character / "Sound", ec) ? character / "Sound" : fs::path{};
 }
 std::string BaseSkins::VoiceOf(uint32_t racer) {
     if (!Memory::IsObjectRam(Memory::Read32(kRacedata))) return {};
     if (racer == 0) return OwnSkin(0) != 0 ? g_own : std::string{};
+    if (const Worn* worn = WornBy(racer)) return SkinName(worn->character, worn->skin);
     const Dealt* dealt = DealtTo(racer);
     return dealt != nullptr ? dealt->head : std::string{};
 }
 bool BaseSkins::Everybody() { return g_active && g_everyone; }
 bool BaseSkins::HasOwnSkin() { return g_active && !g_own.empty(); }
 bool BaseSkins::LightDriver(uint32_t racer) {
+    if (const Worn* worn = WornBy(racer)) return WearsLight(*worn);
     const Dealt* dealt = DealtTo(racer);
     return dealt != nullptr && !dealt->full;
 }
+void BaseSkins::OnCreateDriver(uint32_t controller, uint32_t racer) { g_lightController = LightDriver(racer) ? controller : 0; }
 bool BaseSkins::FullDriver(uint32_t racer) {
+    if (const Worn* worn = WornBy(racer)) return !WearsLight(*worn);
     const Dealt* dealt = DealtTo(racer);
     return dealt != nullptr && dealt->full;
 }
@@ -557,7 +779,7 @@ bool BaseSkins::FullDriver(uint32_t racer) {
 // DriverController::CreateModelDirectors for a dealt racer (kart_lod.cpp sets +0xA8, "build model_cpu"): the folder's files have no
 // "model_cpu", and the game falls back to "model". Their "model_lod" is the same kind of thing: the driver in one piece, one bone.
 extern "C" void BaseSkins_LoadWithAnm_8055c0e8(CpuContext* ctx) {
-    if (BaseSkins::g_everyone && ctx->lr == 0x807D22C0 && BaseSkins::GuestString(ctx->gpr[4], 8) == "model") ctx->gpr[4] += 6;  // the next name
+    if ((BaseSkins::g_everyone || BaseSkins::g_lightController != 0) && ctx->lr == 0x807D22C0 && BaseSkins::GuestString(ctx->gpr[4], 8) == "model") ctx->gpr[4] += 6;  // the next name
     MKW_GUEST_NEXT(8055C0E8)(ctx);
 }
 REGISTER_NATIVE_WRAPPER_AS(0x8055C0E8, BaseSkins_LoadWithAnm_8055c0e8, "BaseSkins_LoadWithAnm_8055c0e8");
@@ -567,7 +789,7 @@ REGISTER_NATIVE_WRAPPER_AS(0x8055C0E8, BaseSkins_LoadWithAnm_8055c0e8, "BaseSkin
 extern "C" void BaseSkins_LoadBones_807c7e7c(CpuContext* ctx) {
     const uint32_t controller = ctx->gpr[3];
     uint32_t counter = 0, count = 0;
-    if (BaseSkins::g_everyone && Memory::Read8(controller + 0xA8) != 0) {
+    if ((BaseSkins::g_everyone || controller == BaseSkins::g_lightController) && Memory::Read8(controller + 0xA8) != 0) {
         const uint32_t director = Memory::Read32(controller + 0x6C);
         const uint32_t model = Memory::IsObjectRam(director) ? Memory::Read32(director + 0xC) : 0;
         const uint32_t bones = Memory::IsObjectRam(model) ? Memory::Read32(model + 0x14) : 0;
@@ -588,7 +810,7 @@ extern "C" void BaseSkins_SetPicturePane_8063e0f0(CpuContext* ctx) {
     const uint32_t from = ctx->lr, marker = ctx->gpr[3];
     const bool map = from == 0x807EB18C || from == 0x807EB19C || from == 0x807EB1AC;
     const bool result = from == 0x807F60D8 || from == 0x807F60E8;  // CtrlRaceResult::Fill: the same head in the results
-    if ((BaseSkins::g_everyone || !BaseSkins::g_own.empty()) && (map || result)) {
+    if ((BaseSkins::g_everyone || !BaseSkins::g_own.empty() || BaseSkins::g_wornHeads != 0) && (map || result)) {
         const uint32_t racer = map ? WideBytes::Read(marker + 0x1B4) : BaseSkins::g_resultRacer;
         if (const uint32_t picture = BaseSkins::HeadPicture(ctx, racer)) {
             BaseSkins::g_showPicture = picture;

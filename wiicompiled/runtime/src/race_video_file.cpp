@@ -35,6 +35,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <shared_mutex>
 #include <system_error>
 #include <thread>
 #include <type_traits>
@@ -129,9 +131,15 @@ bool IsKeyPicture(IMFSample* sample) {
     return part == 5;
 }
 
+// Shared by those that complete a file. Between its last byte and its name nobody has it open: a race that began just then took it for
+// a leftover and deleted it, and that video stayed as it was written.
+std::shared_mutex g_completing;
+
 // Ordinary files that the game could not finish before it ended; what they were made from is still there. Windows would
 // delete one that is just being written as well, so each is opened for nobody else first, which that one refuses.
 void RemoveUnfinished(const std::filesystem::path& folder) {
+    const std::unique_lock none(g_completing, std::try_to_lock);
+    if (!none) return;  // the video of the race before: next time
     std::error_code error;
     for (std::filesystem::directory_iterator file(folder, error), end; !error && file != end; file.increment(error)) {
         const auto& path = file->path();
@@ -458,11 +466,21 @@ bool RaceVideoFile::State::Copy(const std::vector<Piece>& pieces, const std::fil
 
 // The pieces under the name `to`, which is only there once it is complete.
 bool RaceVideoFile::State::CopyTo(const std::vector<Piece>& pieces, const std::filesystem::path& to) {
+    const std::shared_lock completing(g_completing);
     std::filesystem::path plain = to;
     plain += kUnfinished;
     const bool copied = Copy(pieces, plain);
-    if (copied && ::MoveFileExW(plain.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
-    if (copied) Fail("replacing the file", HRESULT_FROM_WIN32(::GetLastError()));
+    if (copied) {
+        // A player or a virus scanner may have the recorded file open just now.
+        DWORD problem = 0;
+        for (int tries = 0; tries < 20; ++tries) {
+            if (::MoveFileExW(plain.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+            problem = ::GetLastError();
+            if (problem != ERROR_SHARING_VIOLATION && problem != ERROR_ACCESS_DENIED) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        Fail("replacing the file", HRESULT_FROM_WIN32(problem));
+    }
     std::error_code ignored;
     std::filesystem::remove(plain, ignored);
     return false;

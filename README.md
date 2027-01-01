@@ -7,8 +7,8 @@ Developer Mode** (and touches desktop UWP), rendering through Direct3D 12 via
 
 > [!NOTE]
 > **Branch `experiment-mkw100`:** this experimental branch merges [MKW100](https://github.com/vinichenzo279-wq/mkw100)
-> 1.2.0 into the UWP/Xbox port for both WiiCompiled and Retro Rewind. See
-> [MKW100 1.2.0 integration](#mkw100-120-integration) below and the fork notes in
+> 1.2.1 into the UWP/Xbox port for both WiiCompiled and Retro Rewind. See
+> [MKW100 1.2.1 integration](#mkw100-121-integration) below and the fork notes in
 > [`wiicompiled/README.md`](wiicompiled/README.md#experimental-uwp--xbox-fork-this-branch). The base
 > UWP/Xbox port details in the rest of this document still apply.
 
@@ -38,16 +38,16 @@ what the UWP/Xbox port adds or changes and how the experimental MKW100 branch is
 - **Base UWP port:** boots and plays on **Xbox Series S** in Developer Mode at 60fps, running the
   full game (Grand Prix, time trials, cutscenes) from an external USB drive. Xbox pads and DualSense
   controllers are mapped correctly, and the **desktop UWP** target renders correctly as well.
-- **This experimental branch (`experiment-mkw100`):** MKW100 1.2.0 is merged into both products.
+- **This experimental branch (`experiment-mkw100`):** MKW100 1.2.1 is merged into both products.
   `WiiCompiled` and `RetroRewind` (Retro Rewind 6.14.3 with MKW100's pack fixes) both build for UWP
-  and have been smoke-tested as packaged apps on Windows UWP (package `1.0.0.24`). Xbox Series
+  and have been smoke-tested as packaged apps on Windows UWP (package `1.0.0.28`). Xbox Series
   hardware, controller/input, netplay and disk save-state persistence still need on-target testing
   on this branch.
 - **Retro Rewind:** supported as a second packaged product. The base UWP port could enable online
   Retro-WFC at translation time; this experimental branch's Retro Rewind build is offline
   (`--skip-retro-wfc`) and includes MKW100's racer/skin/KO extensions.
 
-## MKW100 1.2.0 integration
+## MKW100 1.2.1 integration
 
 This branch (`experiment-mkw100` of [itzjuan612/WiiCompiled-Xbox-UWP](https://github.com/itzjuan612/WiiCompiled-Xbox-UWP))
 ports MKW100's exclusive features onto the UWP fork:
@@ -55,16 +55,16 @@ ports MKW100's exclusive features onto the UWP fork:
 - **Big fields and race tools:** VS races of 1 to 255 racers (experimental up to 10,240 offline),
   Team VS, battle and Grand Prix past 12 racers, 1-99 laps, 200cc, harder CPUs, multi-core kart
   updates, the F10 settings menu, save states, Gecko codes, My Stuff, Mii racers, item/team/chaos
-  options, position icons, HUD speedometer and the rest of MKW100 1.2.0.
+  options, position icons, HUD speedometer and the rest of MKW100 1.2.1.
 - **Retro Rewind:** up to 160 racers, varied CPU skins, Retro Rewind knockout modes past 12 racers
   and MKW100's Retro Rewind 6.14.3 pack fixes.
 - **Each product is a separate app in one package:** `WiiCompiled.exe` and `RetroRewind.exe` share
   `AppxManifest.xml` and app data. The package now also ships `rank_icons/rank_glyphs.bin`,
   `mkw100_assets/MKW100/MKW100Speedo.szs` and the MKW100 pipeline-cache seed.
-- **Source layout:** MKW100 runtime, translator, project site tables, docs, scripts and the five
+- **Source layout:** MKW100 runtime, translator, project site tables, docs, scripts and the seven
   `patches/aurora` changes are merged under `wiicompiled/`; the aurora patches are applied directly
   to the inline `wiicompiled/aurora-main` tree. Translator outputs were regenerated for this merge
-  (29,067 base functions, 3,732 Retro Rewind functions).
+  (29,637 base functions, 3,732 Retro Rewind functions).
 - **UWP limitations:** MP4 race recording (Media Foundation capture) is desktop-only and unavailable
   in the UWP build; "Open folder" buttons are no-ops; the debug write-watch/profiler tools are
   desktop-only; disk save states/`Start-Race` files use a UWP-compatible stdio path in app data and
@@ -244,7 +244,8 @@ following is a real change in this repo:
   recording reports unavailable in F10.
 - **MSVC compatibility shims:** the new MKW100 runtime uses GNU builtins (`__builtin_alloca`,
   `__builtin_frame_address`, `__builtin_FUNCTION`) and `GCC` atomics, so the UWP stub header provides
-  the builtin shims and `runtime/src/memory.cpp` uses `std::atomic_ref` where available.
+  the builtin shims and shared-word atomics (`memory.cpp`, `kart_archive_share.cpp`) use
+  `std::atomic_ref` where available with GCC `__atomic` fallback elsewhere.
 - **UWP save-state disk I/O:** `save_state_disk.cpp` uses stdio/file ACLs inside the AppContainer
   instead of desktop `CreateFileW`/`MoveFileExW` paths; in-memory F5/F8 save states are unchanged.
 - **Netplay and assets:** new winsock consumers (`netplay.cpp`, `netplay_lobby.cpp`,
@@ -252,9 +253,10 @@ following is a real change in this repo:
   `internetClientServer`/`privateNetworkClientServer`; and packaging ships the new `rank_icons/` and
   `mkw100_assets/` folders plus the updated pipeline-cache seed. Without `mkw100_assets/` the game
   stops at startup with `ARCInitHandle: bad archive format`.
-- **Aurora patches:** the five `patches/aurora` changes (larger frame buffers, splitscreen ports,
-  max buffer size, race recording capture and racer instances) are applied directly to the inline
-  `wiicompiled/aurora-main`, so the UWP build does not need an external patched aurora checkout.
+- **Aurora patches:** the seven `patches/aurora` changes (larger frame buffers, splitscreen ports,
+  max buffer size, race recording capture, racer instances, primitive runs and append-in-place) are
+  applied directly to the inline `wiicompiled/aurora-main`, so the UWP build does not need an
+  external patched aurora checkout.
 
 ## Building
 

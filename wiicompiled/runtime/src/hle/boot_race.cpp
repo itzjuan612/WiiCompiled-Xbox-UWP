@@ -132,6 +132,7 @@ std::optional<uint32_t> g_course;
 // Set when ArgumentParser::parse picked the race section, for Pulsar's boot hook below.
 bool g_raceSectionPicked = false;
 bool g_startedInRace = false;  // for the whole run: the title screen and the licence page were skipped
+bool g_raceAfterNotice = false;  // the game shows a page about the save file first (BootRace::AfterNotice)
 uint32_t g_players = kPlayerCount;
 bool g_cpuDriven = false;
 bool g_teams = false;  // --race-teams: the game's own red/blue team mode
@@ -141,6 +142,7 @@ bool g_mirror = false; // --race-mirror: the Mirror flag, a 200cc race with cc20
 // battles are always red / blue teams.
 bool g_battle = false;
 uint32_t g_battleType = 0;  // 0 balloon, 1 coin
+bool g_coinHeld = false;    // Coin Runners was asked for with more than its 12 racers, and the player has not been told yet
 constexpr uint32_t kSectionP1Battle = 0x28;
 // --race-gp: a Grand Prix race (gameMode 0, the 1P GP section) on the given course.
 bool g_gp = false;
@@ -216,6 +218,7 @@ void SetUpMenuScenario(uint32_t course) {
         throw std::runtime_error("--race: Racedata does not exist yet at SectionMgr::Init");
     }
     const uint32_t scenario = racedata + kMenuScenarioOffset;
+    if (std::exchange(g_coinHeld, false)) LocalVs::NoteCoinRacers();
     const uint32_t most = static_cast<uint32_t>(LocalVs::MaxRacers());
     if (g_players > most) {
         throw std::invalid_argument("--race-players: this build goes to " + std::to_string(most) + " racers");
@@ -281,6 +284,14 @@ void SetUpMenuScenario(uint32_t course) {
     Memory::Write32(settings + kSettingsModeFlags, (g_teams || g_battle ? 2 : 0) | (g_mirror ? 1 : 0));
 }
 
+// --race-players and --race-battle=coin come in any order.
+void HoldCoinRacers() {
+    if (!g_battle || g_battleType != 1 || g_players <= LocalVs::kCoinRacers) return;
+    RT_LOGF("boot-race", "Coin Runners: %u racers instead of %u\n", LocalVs::kCoinRacers, g_players);
+    g_players = LocalVs::kCoinRacers;
+    g_coinHeld = true;
+}
+
 } // namespace
 
 namespace BootRace {
@@ -301,6 +312,7 @@ bool ParseArgument(std::string_view arg) {
     }
     if (arg.starts_with(kPlayersOption)) {
         g_players = ParsePlayers(arg.substr(kPlayersOption.size()));
+        HoldCoinRacers();
         if (LocalVs::NeedsWideBytes(uint32_t(g_players))) WideBytes::Enable(true);  // guest_abi/wide_bytes.h
         return true;
     }
@@ -379,6 +391,7 @@ bool ParseArgument(std::string_view arg) {
         g_battle = true;
         g_battleType = arg.ends_with("coin") ? 1 : 0;
         if (!g_course) g_course = kBlockPlaza;
+        HoldCoinRacers();
         return true;
     }
     if (arg == "--race-gp") {
@@ -513,6 +526,7 @@ void ResetSetup() {
     g_gp = false;
     g_battle = false;
     g_battleType = 0;
+    g_coinHeld = false;
     LocalVs::ResetBootOptions();
 }
 
@@ -776,6 +790,38 @@ static void BindExtraLocalPads(CpuContext* ctx, uint32_t sectionMgr) {
     MKW_GUEST_FUNC(8061B5A4)(ctx);
 }
 
+static void BindBootPads(CpuContext* ctx, uint32_t sectionMgr) {
+    ctx->gpr[3] = sectionMgr + kSectionPadOffset;
+    ctx->gpr[4] = 0;
+    ctx->gpr[5] = kFirstGcnControllerId;
+    MKW_GUEST_FUNC(8061B490)(ctx);
+    // ActivatePad only records the expected ID. The normal menu flow also
+    // calls 8061B5A4 to bind that ID to InputManager's local input holder.
+    // Without it SectionPad sees an expected GC pad but an unbound holder.
+    ctx->gpr[3] = sectionMgr + kSectionPadOffset;
+    MKW_GUEST_FUNC(8061B5A4)(ctx);
+    BindExtraLocalPads(ctx, sectionMgr);
+}
+
+// SectionMgr::Init takes the race's section only when it has none yet. On a new installation it has: without a save file
+// RKSYSRequester::Init (0x80620C5C) picks the page that makes one (section 0x10), which leads to the title screen (0x8061FBC0). So the
+// very first start with --race never got to its race and the second one did (31.12.2026, found on a Mac). The way from that page to the
+// title leads to the race now, and so it does from the pages about a broken save or Mii file (0x11 to 0x18), if they go on at all. The
+// race's setup is still there: only the title screen (0x8063AD7C) resets it.
+uint32_t BootRace::AfterNotice(CpuContext* ctx, uint32_t section) {
+    constexpr uint32_t kTitle = 0x3F;
+    if (!g_raceAfterNotice || section != kTitle) return section;
+    g_raceAfterNotice = false;
+    const uint32_t sectionMgr = Memory::Read32(MKW_GADDR(809C1E38));
+    if (!g_cpuDriven && sectionMgr != 0) {  // the page looks for a controller of its own
+        const CpuContext saved = *ctx;
+        BindBootPads(ctx, sectionMgr);
+        *ctx = saved;
+    }
+    RT_LOGF("boot-race", "after the page about the save file: on to the race (section 0x%02X)\n", RaceSection());
+    return RaceSection();
+}
+
 // --boot-menu: the game's own developer boot arguments (NdevArgsExtractor::ExtractAllArgs reads
 // SystemManager::ndevArg: -s section, -l license, -p SectionPad controller id), as Pulsar's "boot into
 // Wiimmfi" sets them (BootIntoSection.cpp): the main menu with a license, no title screen.
@@ -850,16 +896,7 @@ extern "C" void ArgumentParser_Parse_805b9344(CpuContext* ctx) {
         }
         RT_LOGF("r26-input", "human boot: sectionMgr=0x%08X PADCount=%u port0_index=%d requestedGcnId=0x%X\n",
                 sectionMgr, PADCount(), PADGetIndexForPort(0), kFirstGcnControllerId);
-        ctx->gpr[3] = sectionMgr + kSectionPadOffset;
-        ctx->gpr[4] = 0;
-        ctx->gpr[5] = kFirstGcnControllerId;
-        MKW_GUEST_FUNC(8061B490)(ctx);
-        // ActivatePad only records the expected ID. The normal menu flow also
-        // calls 8061B5A4 to bind that ID to InputManager's local input holder.
-        // Without it SectionPad sees an expected GC pad but an unbound holder.
-        ctx->gpr[3] = sectionMgr + kSectionPadOffset;
-        MKW_GUEST_FUNC(8061B5A4)(ctx);
-        BindExtraLocalPads(ctx, sectionMgr);
+        BindBootPads(ctx, sectionMgr);
         const uint32_t inputMgr = Memory::Read32(MKW_GADDR(809BD70C));
         RT_LOGF("r27-input", "connected P1: expected=0x%X holder=0x%08X\n",
                 Memory::Read32(sectionMgr + kSectionPadOffset + 4),
@@ -872,6 +909,11 @@ extern "C" void ArgumentParser_Parse_805b9344(CpuContext* ctx) {
     if (g_teams) RT_LOGF("boot-race", "team mode: racers alternate red / blue\n");
     g_raceSectionPicked = true;
     g_startedInRace = true;
+    // SectionMgr +4: the section to start in, chosen before this call when there is something to say about the save file.
+    if (const uint32_t mgr = Memory::Read32(MKW_GADDR(809C1E38)); mgr != 0 && Memory::Read32(mgr + 4) != 0xFFFFFFFFu) {
+        g_raceAfterNotice = true;
+        RT_LOGF("boot-race", "a page about the save file comes first (section 0x%02X)\n", Memory::Read32(mgr + 4));
+    }
     ctx->gpr[3] = RaceSection();
 }
 REGISTER_NATIVE_FUNCTION_AS(0x805B9344, ArgumentParser_Parse_805b9344, "ArgumentParser_Parse_805b9344");

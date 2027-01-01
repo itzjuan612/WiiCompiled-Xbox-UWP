@@ -29,8 +29,9 @@
 #include <bit>
 #include <chrono>
 #include <cstdint>
-#include <exception>
+#include <cstdlib>
 #include <deque>
+#include <exception>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -375,11 +376,26 @@ void submit_staging(const FramePacket& frame) {
                                  std::min(AURORA_ALIGN(region.size - at, 4), StagingChunkSize));
     }
   }
+  // Earlier frames are submitted by now, so a mesh may be written where they drew its former self from.
+  unmap_staging(frame.meshes.chunks);
+  const std::array meshBuffers{g_resources.vertexBuffer, g_resources.indexBuffer, g_resources.storageBuffer};
+  static_assert(MeshVertices == 0 && MeshIndices == 1 && MeshArrays == 2);
+  for (const auto& copy : frame.meshCopies) {
+    const size_t size = AURORA_ALIGN(copy.size, 4);
+    for (size_t done = 0; done < size;) {
+      const size_t at = copy.from + done;
+      const size_t bytes = std::min(size - done, StagingChunkSize - at % StagingChunkSize);
+      encoder.CopyBufferToBuffer(frame.meshes.chunks[at / StagingChunkSize].buffer, at % StagingChunkSize,
+                                 meshBuffers[copy.buffer], copy.to + done, bytes);
+      done += bytes;
+    }
+  }
   const auto commands = encoder.Finish();
   g_queue.Submit(1, &commands);
   for (const auto& upload : uploads) {
     recycle_staging(upload.region.chunks, frame.stagingToken);
   }
+  recycle_staging(frame.meshes.chunks, frame.stagingToken);
 }
 
 // Frees what a load burst left behind, one buffer per frame. The list is ordered by last use, so a steady load never
@@ -624,16 +640,29 @@ void initialize() {
     out = g_device.CreateBuffer(&descriptor);
   };
 
+  const auto patterns = gx::fifo::static_indices();
+  // Bound whole, so the meshes have to fit in one binding with the frame's part.
+  const std::array<uint64_t, MeshBuffers> meshBegins{VertexBufferSize, AURORA_ALIGN(IndexBufferSize + patterns.size_bytes(), 256),
+                                                     DeviceStorageSize};
+  const uint64_t largest = std::min({g_resources.limits.maxStorageBufferBindingSize, g_resources.limits.maxBufferSize,
+                                     uint64_t{UINT32_MAX}});
+  bool keepMeshes = keeps_racer_meshes();
+  if (const char* v = std::getenv("MKW100_TEST_KEEP_MESHES")) keepMeshes = keepMeshes && *v != '0';
+  for (size_t i = 0; i < MeshBuffers; ++i) keepMeshes = keepMeshes && meshBegins[i] + MeshRegionSizes[i] <= largest;
+  for (size_t i = 0; i < MeshBuffers; ++i)
+    g_resources.meshes[i] = {static_cast<uint32_t>(meshBegins[i]), keepMeshes ? MeshRegionSizes[i] : 0};
+
   createBuffer(g_resources.uniformBuffer, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, UniformBufferSize,
                "Shared Uniform Buffer");
   createBuffer(g_resources.vertexBuffer,
-               wgpu::BufferUsage::Storage | wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst, VertexBufferSize,
+               wgpu::BufferUsage::Storage | wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst,
+               VertexBufferSize + g_resources.meshes[MeshVertices].size,
                "Shared Vertex Buffer");
-  const auto patterns = gx::fifo::static_indices();
   createBuffer(g_resources.indexBuffer, wgpu::BufferUsage::Index | wgpu::BufferUsage::CopyDst,
-               IndexBufferSize + patterns.size_bytes(), "Shared Index Buffer");
+               meshBegins[MeshIndices] + g_resources.meshes[MeshIndices].size, "Shared Index Buffer");
   g_queue.WriteBuffer(g_resources.indexBuffer, IndexBufferSize, patterns.data(), patterns.size_bytes());
-  createBuffer(g_resources.storageBuffer, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst, DeviceStorageSize,
+  createBuffer(g_resources.storageBuffer, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst,
+               DeviceStorageSize + g_resources.meshes[MeshArrays].size,
                "Shared Storage Buffer");
 
   for (auto& frame : g_framePackets) frame = {};

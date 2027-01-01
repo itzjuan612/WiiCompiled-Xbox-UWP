@@ -80,10 +80,10 @@ Your WiiCompiled folder is only read from; nothing in it is changed, and your no
 
 Double-click **Play-MKW100.cmd** in the `mkw100` folder.
 
-- The first start takes longer, once: a black screen says "Compiling shaders, please hold on" and counts down. Just wait, the game opens by itself after three minutes at most. Use **Play-MKW100.cmd** for it: a race from **Start-Race.cmd** would already run behind that screen.
+- The first start takes longer, once: a black screen says "Compiling shaders, please hold on" and counts down. Just wait, the game opens by itself after three minutes at most.
 - On the first launch, create a new licence in the game's menus.
 - Set the number of racers in **F10**, Race, or in the **Racers** row of the VS rules page.
-- Press **F10** in the game for MKW100's settings (racers, teams, items, chaos, picture, sound, controls and more). They are saved in `play\UserData\Config.toml`.
+- Press **F10** in the game for MKW100's settings (racers, teams, items, elimination, chaos, picture, sound, controls and more). They are saved in `play\UserData\Config.toml`.
 - Online play is turned off.
 - Big races are heavy. Start with about 100 racers and go up while "Game speed" at the bottom right stays near 100%.
 
@@ -132,11 +132,12 @@ The window shows an error and stops. The common ones:
 | `Missing user-owned main.dol` / `StaticR.rel` / `original cached dependencies` | Your WiiCompiled install has no build kit. Rerun the WiiCompiled installer with it (step 1). |
 | `The game files are not the ones needed` or `The game in this WiiCompiled folder is ...` | The message says what was found: another region, another revision, or a changed or damaged file. MKW100 only works with an unmodified European (PAL) disc, `RMCP01`, although WiiCompiled itself also accepts the American and Japanese ones. Run the WiiCompiled installer again with a PAL disc image, then this one. |
 | `dotnet.exe not on PATH` or `no SDK installed` | Do step 2 again, then open a **new** window and rerun. |
+| `Python is needed` | Only for Item Fever's items in Retro Rewind, Gecko codes and 8P Splitscreen: install Python from python.org with "Add python.exe to PATH" ticked, then open a **new** window and rerun. |
 | `git.exe is needed` | Do step 3 again, then open a new window and rerun. |
 | `Aurora source (run "git submodule update --init" ...)` | You cloned without `--recurse-submodules`, or downloaded the code as a ZIP (a ZIP has no submodule). Run `git submodule update --init` in the `mkw100` folder, or clone as in step 4, then rerun. |
 | `error NU1100: Unable to resolve 'YamlDotNet'` (or `Tomlyn`) | The .NET SDK could not download its packages. Check that you are online, update to the latest `mkw100` (it brings its own package source), then rerun. |
 | `Close WiiCompiled.exe, then rerun the installer` | The game is still open. Close it and run the installer again. |
-| `Build failed; see build-logs` | Something went wrong while compiling. Send the newest files in `mkw100\build-logs\` to whoever helps you. |
+| `Build failed` | Something went wrong while building. The reason is in `build_failure.txt` in the folder `mkw100\build-logs\`: send it, and `build_steps.txt` from the same folder, to whoever helps you. |
 
 If you want to start over, delete the `install-options.json` file in the `mkw100` folder. The installer then asks for your WiiCompiled folder again.
 

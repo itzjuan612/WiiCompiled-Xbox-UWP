@@ -72,6 +72,7 @@ void EntityManager_OwnResults(int thread, bool on);
 void EntityManager_KartPairs(const std::vector<uint32_t>& units, std::vector<std::pair<uint32_t, uint32_t>>& pairs);
 // kart_gates.cpp
 void KartGates_BeginFloors(CpuContext* ctx, uint32_t karts);
+void KartGates_NoteClouds(uint32_t karts);
 void KartGates_EndFloors();
 void KartSums_Note(uint32_t phase, uint32_t players, uint32_t count);  // kart_sums.cpp, tests only
 void ScnGroups_Check();                                                 // scene_groups.cpp, tests only
@@ -300,7 +301,6 @@ bool KartLoops_RoutePlace(CpuContext* ctx) {
     if (KartWorkers::CurrentThread() < 0 || r.holder == 0 || ctx->gpr[3] != r.holder) return false;
     const uint32_t me = KartWorkers::CurrentKart(), own = ctx->gpr[4], count = uint32_t(r.controllers.size());
     if (Memory::Read32(r.controllers[me] + 0x14) != own) return false;
-    KartWorkers::WaitForEarlier();
     constexpr uint32_t kTable = 0x808A27C0;
     const float half = Memory::ReadFloat32(kTable + 0x18), places = Memory::ReadFloat32(kTable + 0xC0);
     const float width = Memory::ReadFloat32(own + 0x24), offset = Memory::ReadFloat32(own + 0x28);
@@ -314,11 +314,27 @@ bool KartLoops_RoutePlace(CpuContext* ctx) {
     };
     const uint8_t point = Memory::Read8(own + 0xA);
     uint32_t taken = 0;
-    const auto look = [&](const KartLoops_Route* routes, uint32_t from, uint32_t to) {
-        for (uint32_t i = from; i < to; ++i) if (routes[i].point == point && routes[i].counts != 0) taken |= 1u << place(routes[i].offset);
+    constexpr uint32_t kAll = 0xFFF;
+    const auto look = [&](const KartLoops_Route& route) {
+        if (route.point == point && route.counts != 0) taken |= 1u << place(route.offset);
+        return taken == kAll;
     };
-    look(r.after.data(), 0, me);
-    look(r.before.data(), me + 1, count);
+    // With all twelve places taken the answer is the kart's own place, whoever else is there. In a large field that is so nearly always,
+    // and the karts after this one, or those before it that are done already, are enough to see it: then the walk through the notes ends
+    // early. It saves no waiting: whoever asks for a place has drawn a random number just before (0x8073996C), and that draw has
+    // waited for all earlier karts (kart_gates.cpp).
+    const auto later = [&] {
+        for (uint32_t at = me + 1; at < count; ++at) if (look(r.before[at])) return true;
+        return false;
+    };
+    const auto earlier = [&](bool onlyDone) {
+        for (uint32_t at = 0; at < me; ++at) if ((!onlyDone || KartWorkers::IsDone(at)) && look(r.after[at])) return true;
+        return false;
+    };
+    if (!later() && (count < 1000 || !earlier(true))) {
+        KartWorkers::WaitForEarlier();
+        earlier(false);
+    }
     const int32_t mine = place(offset);
     float result = offset;
     if ((taken >> mine & 1) != 0) {
@@ -344,14 +360,23 @@ bool KartLoops_KeepLight(CpuContext* ctx) {
     g_kartLights[KartWorkers::CurrentKart()] = {ctx->gpr[3], uint8_t(ctx->gpr[4])};
     return true;
 }
+// What LightPool::Show has shown of each kart, as long as nobody else changes a light: most karts keep theirs, and with thousands of them
+// the look into the list of lights is a good part of what one core does here.
+std::vector<KartLoops_Light> g_kartLightsShown;
+uint32_t g_kartLightsChanges = ~0u;
 void KartLoops_SetLights() {
-    for (KartLoops_Light& l : g_kartLights) {
+    if (g_kartLightsShown.size() != g_kartLights.size() || g_kartLightsChanges != LightPool::Changes()) g_kartLightsShown.assign(g_kartLights.size(), {});
+    for (size_t kart = 0; kart < g_kartLights.size(); ++kart) {
+        KartLoops_Light& l = g_kartLights[kart];
         if (l.link == 0) continue;
         const uint32_t pointers = Memory::Read32(l.link);
         for (const uint32_t light : {0x44u, 0x48u}) Memory::Write8(Memory::Read32(pointers + light) + 0x21, l.index);
-        LightPool::Show(g_kartGameCtx, Memory::Read32(pointers + 0x44), l.index);
+        KartLoops_Light& shown = g_kartLightsShown[kart];
+        if (shown.link != l.link || shown.index != l.index) LightPool::Show(g_kartGameCtx, Memory::Read32(pointers + 0x44), l.index);
+        shown = l;
         l.link = 0;
     }
+    g_kartLightsChanges = LightPool::Changes();
 }
 
 // The item roulette asks every kart whether it is a Bullet Bill (Item::SlotData::DecideItem, one there: no second one). Of the karts
@@ -600,6 +625,7 @@ void KartLoops_RunParallel(CpuContext* ctx, uint32_t mgr, const KartWorkers::Pla
     if (phase == 1) KartLoops_NoteStates(g_kartLoop.players, count);
     g_kartLights.assign(count, {});
     KartGates_BeginFloors(ctx, count);
+    KartGates_NoteClouds(count);
     if (KartLoops_CheckPlan()) {
         g_kartRecord = record;
         AccessTrace::KartPlan(KartLoops_Ordered(plan, count), count);
@@ -695,9 +721,10 @@ struct KartLoops_Free {
     const uint32_t* objects;
     uint32_t count, hostFp;
     KartLoops_Guest call;
+    void (*byIndex)(CpuContext*, uint32_t);
+    uint32_t atOnce;  // handing out each one alone costs about as much as the call
 };
 KartLoops_Free g_kartFree;
-constexpr uint32_t kFreeAtOnce = 16;  // handing out each one alone costs about as much as the call
 
 void KartLoops_FreeAround(void*, int thread, bool begin) {
     if (thread == 0) return;
@@ -712,21 +739,36 @@ void KartLoops_FreeAround(void*, int thread, bool begin) {
 
 void KartLoops_FreeSome(void*, int thread, uint32_t part) {
     CpuContext* const c = thread == 0 ? g_kartGameCtx : &g_kartHelpers[thread].ctx;
-    for (uint32_t i = part * kFreeAtOnce; i < std::min((part + 1) * kFreeAtOnce, g_kartFree.count); ++i) {
+    for (uint32_t i = part * g_kartFree.atOnce; i < std::min((part + 1) * g_kartFree.atOnce, g_kartFree.count); ++i) {
+        if (g_kartFree.byIndex != nullptr) { g_kartFree.byIndex(c, i); continue; }
         c->gpr[3] = g_kartFree.objects[i];
         g_kartFree.call(c);
     }
 }
-}  // namespace
-
-bool KartWorkers::ForEachObject(CpuContext* ctx, const uint32_t* objects, uint32_t count, void (*function)(CpuContext*)) {
+bool KartLoops_FreeAll(CpuContext* ctx, const uint32_t* objects, uint32_t count, KartLoops_Guest call, void (*byIndex)(CpuContext*, uint32_t), uint32_t atOnce) {
     if (AccessTrace::kEnabled || !KartLoops_MayShare(count)) return false;
     KartWorkers::SetThreads(KartLoops_Threads());
     g_kartGameCtx = ctx;
-    g_kartFree = {*ctx, objects, count, MkwGetHostFpControl(), function};
-    KartWorkers::RunFree((count + kFreeAtOnce - 1) / kFreeAtOnce, KartLoops_FreeSome, KartLoops_FreeAround, nullptr);
+    g_kartFree = {*ctx, objects, count, MkwGetHostFpControl(), call, byIndex, atOnce};
+    KartWorkers::RunFree((count + atOnce - 1) / atOnce, KartLoops_FreeSome, KartLoops_FreeAround, nullptr);
     *ctx = g_kartFree.start;
     return true;
+}
+}  // namespace
+
+bool KartWorkers::ForEachObject(CpuContext* ctx, const uint32_t* objects, uint32_t count, void (*function)(CpuContext*)) {
+    return KartLoops_FreeAll(ctx, objects, count, function, nullptr, 16);
+}
+bool KartWorkers::ForEachIndex(CpuContext* ctx, uint32_t count, void (*function)(CpuContext*, uint32_t), uint32_t atOnce) {
+    return KartLoops_FreeAll(ctx, nullptr, count, nullptr, function, atOnce);
+}
+bool KartWorkers::SharesWalks() {
+    static const uint32_t from = [] {
+        const char* v = std::getenv("MKW100_TEST_SHARE_WALKS");
+        return v != nullptr ? uint32_t(std::max(std::atoi(v), 0)) : 900u;
+    }();
+    const uint32_t race = Memory::Read32(0x809BD728);
+    return race != 0 && WideBytes::Read(race + 0x24) >= from;
 }
 
 // From far_cpu.cpp's wrapper. False: the caller runs the game's own function.
@@ -792,10 +834,19 @@ bool KartLoops_Update(CpuContext* ctx) {
     if (drive) KartLoops_RunParallel(ctx, mgr, plans->drive, 0x80590084u, sub, 0, record);
     else KartLoops_ForEach(ctx, mgr, record, 0, 0x80590084u, sub);
     KartSums_Note(0, players, count);
+    // The sound wants a new block every 3 ms, and one can only be mixed when the one before is done. After both loops of a big field two or
+    // three are due at once and the game's thread waits in between, about 0.24 ms a step at 1,024 racers (31.12.2026). Here the first one
+    // goes off early. Same sound. MKW100_TEST_SOUND_BETWEEN=0 leaves this out.
+    static const bool soundBetween = [] {
+        const char* v = std::getenv("MKW100_TEST_SOUND_BETWEEN");
+        return v == nullptr || *v != '0';
+    }();
+    const bool large = count >= LocalVs::LargeFieldFrom() && LocalVs::LargeField();
+    if (large && soundBetween) Audio_HLE_PollDeferred();
     if (plans != nullptr && KartLoops_Parallel(1)) KartLoops_RunParallel(ctx, mgr, plans->physics, 0x805900B0u, update2, 1, record);
     else KartLoops_ForEach(ctx, mgr, record, 1, 0x805900B0u, update2);
     KartSums_Note(1, players, count);
-    if (count >= LocalVs::LargeFieldFrom() && LocalVs::LargeField()) Audio_HLE_PollDeferred();
+    if (large) Audio_HLE_PollDeferred();
     ScnGroups_Check();
     if (plans != nullptr) KartLoops_Report(*plans, count, planSeconds);
 
@@ -828,6 +879,7 @@ void KartLoops_Decides(bool on) {
 extern "C" void KartLoops_GetPlayer_80590100(CpuContext* ctx) {
     if (!KartLoops_StandIn(ctx)) MKW_GUEST_NEXT(80590100)(ctx);
 }
+MKW_NATIVE_KEEPS_FPRS(KartLoops_GetPlayer_80590100);
 REGISTER_NATIVE_WRAPPER_AS(0x80590100, KartLoops_GetPlayer_80590100, "KartLoops_GetPlayer_80590100");
 
 // AI::EnemyRouteHolder: the place across the road that no other racer heading for the same route point has.
@@ -846,6 +898,7 @@ extern "C" void KartLoops_SetLight_8059197c(CpuContext* ctx) {
     MKW_GUEST_NEXT(8059197C)(ctx);
     LightPool::Show(ctx, Memory::Read32(Memory::Read32(link) + 0x44), number);
 }
+MKW_NATIVE_KEEPS_FPRS(KartLoops_SetLight_8059197c);
 REGISTER_NATIVE_WRAPPER_AS(0x8059197C, KartLoops_SetLight_8059197c, "KartLoops_SetLight_8059197c");
 
 // Kart::Link::InitLights(this, index): the same without the soft change, as after a fall.

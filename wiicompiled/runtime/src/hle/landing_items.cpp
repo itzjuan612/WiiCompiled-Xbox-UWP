@@ -10,7 +10,7 @@
 // that does nothing (0x80573170), but for the blue shell (0x805731B0), which explodes. For an item that was dropped they come here now:
 //  - Mega Mushroom, Bullet Bill, lightning, Blooper, POW Block: at once, as for the racer who uses it.
 //  - Golden Mushroom, blue shell: into an empty hand, as there is nothing to do with them at once. With full hands the Golden Mushroom is
-//    one boost, the blue shell is lost.
+//    one long boost (LandingLongBoost), the blue shell is lost.
 //    The game would let the shell explode at a touch, before the function in the table; a dropped one just goes, like any other item.
 //  - A Mega Mushroom or Bullet Bill for a kart that can't take it now (Lakitu, cannon, in a Bullet Bill): into an empty hand, else lost.
 //
@@ -41,6 +41,7 @@
 #include "runtime_product.h"
 #include "save_state.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -59,6 +60,11 @@ constexpr uint32_t kLandingCan = 0x58, kLandingLimit = 0x4;  // of Item::ObjProp
 constexpr uint32_t kLandingNoItem = 0x14;
 constexpr uint32_t kLandingStays = 1200;  // race steps
 constexpr uint32_t kLandingExtra = 2;
+// s16, 90: the race steps that Kart::Movement::ActivateMushroom (0x8057F3D8) gives a boost, its immunity to off-road, its flag and its smoke.
+// Nothing else reads it.
+constexpr uint32_t kLandingMushroomSteps = 0x808B5B28;
+constexpr uint16_t kLandingLongBoostSteps = 240;
+constexpr uint32_t kLandingFlagSteps = 0x188;  // Kart::Movement: s16, steps left of the flag "in a mushroom's boost"
 
 // Item::ItemObjId
 constexpr uint32_t kBlueShellObj = 5, kLightningObj = 6, kMegaObj = 8, kBlooperObj = 10, kPowObj = 11, kGoldenObj = 12, kBulletObj = 13, kCloudObj = 14;
@@ -72,8 +78,9 @@ struct LandingTouch { uint32_t racer, kind; };
 std::vector<LandingTouch> g_landingTouches;  // since the last race step
 std::array<uint32_t, 15> g_landingTaken{}, g_landingLost{}, g_landingGone{};  // for the log
 uint32_t g_landingSteps = 0;
+std::vector<uint32_t> g_landingBoosts;  // the racers with a long boost
 bool g_landingOn = false;  // in this race
-MKW_SAVE_STATE(g_landingTouches, g_landingOn);
+MKW_SAVE_STATE(g_landingTouches, g_landingBoosts, g_landingOn);
 
 void LandingCall(CpuContext* ctx, uint32_t function, uint32_t r3, uint32_t r4 = 0, uint32_t r5 = 0) {
     const CpuContext saved = *ctx;
@@ -116,6 +123,39 @@ bool LandingDone(uint32_t racer) {
     return !Memory::IsObjectRam(info) || Knockout::Out(racer) || (Memory::Read32(info + 0x38) & 2) != 0;
 }
 
+// What a racer's kart has at `offset` of its Kart::Link pointers: +4 its state, +0x28 its Kart::Movement. 0: nothing.
+uint32_t LandingPart(uint32_t player, uint32_t offset) {
+    const uint32_t pointers = Memory::Read32(player), part = Memory::IsObjectRam(pointers) ? Memory::Read32(pointers + offset) : 0;
+    return Memory::IsObjectRam(part) ? part : 0;
+}
+
+// A whole Golden Mushroom at once: the game's own mushroom, only longer. False if the kart can't have a boost now (hit, Lakitu, cannon, Bullet Bill).
+bool LandingLongBoost(CpuContext* ctx, uint32_t player, uint32_t racer) {
+    const uint32_t movement = LandingPart(player, 0x28);
+    if (movement == 0) return false;
+    const uint16_t usual = Memory::Read16(kLandingMushroomSteps);
+    Memory::Write16(kLandingMushroomSteps, kLandingLongBoostSteps);
+    LandingCall(ctx, 0x8079864C, player);  // Item::Player::ActivateMushroom
+    Memory::Write16(kLandingMushroomSteps, usual);
+    if (Memory::Read16(movement + kLandingFlagSteps) != kLandingLongBoostSteps) return false;
+    if (std::find(g_landingBoosts.begin(), g_landingBoosts.end(), racer) == g_landingBoosts.end()) g_landingBoosts.push_back(racer);
+    return true;
+}
+
+// The game itself ends a boost when the kart is hit, falls or gets into a cannon, but not its flag, which would stay for the rest of the four
+// seconds: with it a kart takes balloons and jumps farther. A Bullet Bill ends neither, so both end here.
+void LandingLongBoosts(uint32_t items) {
+    std::erase_if(g_landingBoosts, [&](uint32_t racer) {
+        const uint32_t player = items + racer * kLandingPlayerSize, state = LandingPart(player, 4), movement = LandingPart(player, 0x28);
+        if (state == 0 || movement == 0) return true;
+        const bool runs = (Memory::Read16(movement + 0x118) & 4) != 0;  // Kart::Boost: the kinds that run, this one's steps left are at +0x110
+        if (runs && (Memory::Read32(state + 0xC) & 0x08000000u) == 0) return false;
+        if (runs) Memory::Write16(movement + 0x110, 1);  // over in the kart's next step, as is the flag
+        if (int16_t(Memory::Read16(movement + kLandingFlagSteps)) > 1) Memory::Write16(movement + kLandingFlagSteps, 1);
+        return true;
+    });
+}
+
 bool LandingGive(CpuContext* ctx, uint32_t player, uint32_t racer, uint32_t kind) {
     const uint32_t slots = Memory::Read32(kLandingSlotData);
     switch (kind) {
@@ -145,9 +185,7 @@ bool LandingGive(CpuContext* ctx, uint32_t player, uint32_t racer, uint32_t kind
         LandingCall(ctx, 0x807986E4, player);  // Item::Player::ActivateBullet
         return true;
     case kGoldenObj:
-        if (LandingIntoHand(ctx, player, kGoldenItem)) return true;
-        LandingCall(ctx, 0x8079864C, player);  // Item::Player::ActivateMushroom
-        return true;
+        return LandingIntoHand(ctx, player, kGoldenItem) || LandingLongBoost(ctx, player, racer);
     case kBlueShellObj:
         return LandingIntoHand(ctx, player, kBlueShellItem);
     default:
@@ -178,6 +216,7 @@ static bool LandingWanted(uint32_t racers) {
 void LandingItems::OnItemProperties(uint32_t properties, uint32_t racers) {
     g_landingOn = LandingWanted(racers);
     g_landingTouches.clear();
+    g_landingBoosts.clear();
     g_landingTaken = g_landingLost = g_landingGone = {};
     g_landingSteps = 0;
     if (!g_landingOn) return;
@@ -193,6 +232,7 @@ void LandingItems::Frame(CpuContext* ctx, uint32_t manager) {
     if (!On()) return;
     const uint32_t items = Memory::Read32(manager + 0x14);
     if (!Memory::IsObjectRam(items)) return;
+    LandingLongBoosts(items);
     const std::vector<LandingTouch> touches = std::exchange(g_landingTouches, {});
     for (const LandingTouch& touch : touches) {
         const bool given = !LandingDone(touch.racer) && LandingGive(ctx, items + touch.racer * kLandingPlayerSize, touch.racer, touch.kind);

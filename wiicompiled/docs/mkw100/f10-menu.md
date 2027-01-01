@@ -1,7 +1,7 @@
 # The F10 menu
 
-F10 (or Start on a gamepad to leave it) opens MKW100's settings: eight groups at the left, the settings of one at the right, and a bar at the bottom that explains
-the one you point at. Written on 30.12.2026 from the design the user chose; **not compiled and not tested yet** (test list at the end).
+F10 (or Start on a gamepad to leave it) opens MKW100's settings: nine groups at the left, the settings of one at the right, and a bar at the bottom that explains
+the one you point at. Written on 30.12.2026 from the design the user chose (test list at the end).
 
 - **Racers** stand first on the first page, as the biggest thing in the menu.
 - Each setting has a short name. What it does, when it counts, what it costs in FPS (red) and what it normally is are in the bar at the bottom.
@@ -11,7 +11,7 @@ the one you point at. Written on 30.12.2026 from the design the user chose; **no
 - A green dot marks a setting that is not as normal; the groups show how many there are. **Reset** at the top right puts one group back, after asking.
 - **Find a setting** (Ctrl+F) searches the names, the help, the Config.toml keys and other words people use ("star", "blue shell", "fullscreen").
 - Mouse; arrow keys, Space or Enter and Escape; or a gamepad: D-pad, A, B, L1 and R1 for the next group, Start to close. Ctrl+click a slider to type a number.
-- The text follows the display scaling and the size of the window. In a narrow window the groups go above the settings.
+- The text follows the display scaling and the size of the window. In a narrow window the groups go above the settings; in a low one they stand closer together, so that all are in view.
 
 Config.toml, the command line and when a setting counts are the same as before.
 
@@ -33,7 +33,6 @@ The lists of the old menu (the bar with Local VS, Chaos, Online, Resolution, Gra
 | Advanced | Computer racers drive more carefully | `[local_vs] careful_cpus` | Local VS | at once |
 | Advanced | Very Hard speed | `[local_vs] very_hard_boost` | Local VS | next race |
 | Advanced | Impossible speed | `[local_vs] impossible_boost` | Local VS | next race |
-| Advanced | Lap KO knockouts per lap | `[local_vs] lap_ko_per_lap` | Local VS | next race; Retro Rewind only |
 | Advanced | Use several CPU cores for the karts | `[local_vs] several_cores` | Local VS | at once |
 | Advanced | Finish this race or battle now | none | Local VS, debug button | at once |
 
@@ -44,6 +43,7 @@ The lists of the old menu (the bar with Local VS, Chaos, Online, Resolution, Gra
 | Who you race against | Varied characters, karts and bikes | `[local_vs] diverse_roster` | Local VS | next series |
 | Who you race against | Choose who the computer racers are | `[local_vs] rivals` | Local VS | next series |
 | Who you race against | its list | `[local_vs] rivals` | Local VS | next series |
+| Who you race against, Teams | the skin of a kind, in both lists | `[local_vs] rivals` (`fk-23` instead of the character) | new in 1.2.1 | next series; the first one after a restart, if "Custom characters" was off; not in Retro Rewind |
 | Who you race against | Computer racers as Miis | `[local_vs] cpu_miis` | Local VS | next series; not in Retro Rewind |
 | Who you race against | Read the Miis folder again | none | Local VS | next race |
 | Who you race against | Custom characters | `[local_vs] cpu_skins` | Local VS | after a restart; not in Retro Rewind |
@@ -70,45 +70,53 @@ The lists of the old menu (the bar with Local VS, Chaos, Online, Resolution, Gra
 | From item boxes | Thunder Cloud makes you giant | `[local_vs] mega_cloud` | Local VS | at once; hidden where the mod has its own |
 | On the road | Items out at once | `[local_vs] items_out` | Local VS | next race |
 | On the road | Every item can lie on the road | `[chaos] all_land` | Chaos | next race |
+| Item rain | Items a second | `[chaos] item_rain` | Chaos | next race |
+| Item rain | Stars, megas and Bullet Bills | `[chaos] rain_power` | Chaos | next race |
+| Item rain | Thunder Clouds too | `[chaos] rain_cloud` | Chaos | next race |
+| Item rain | Item boxes a second | `[chaos] box_rain` | Chaos | next race |
+| Extra items | An item for everybody every | `[chaos] items_every` | Chaos | next race |
+| Extra items | Lightning every | `[chaos] lightning` | Chaos | next race |
+| Extra items | Blue shells a minute | `[chaos] blue_shells` | Chaos | next race |
+| Extra items | Bob-ombs for other racers every | `[chaos] bombs_every` | Chaos | next race |
+| Extra items | For how many of them | `[chaos] bombs_racers` | Chaos | next race |
+| Extra items | Extra rows of item boxes a lap | `[chaos] extra_boxes` | Chaos | next race |
 | Advanced | Item waiting times | `[local_vs] item_waits` | Local VS | next race; not in Retro Rewind |
+| Advanced | Lightning lasts | `[chaos] lightning_length` | Chaos | next race |
 | Advanced | Bullet Bills at once | `[chaos] bullets` | Chaos | next race |
+| Advanced | Size of Bullet Bills | `[chaos] bullet_size` | Chaos | next race |
+| Advanced | Size of explosions | `[chaos] explosions` | Chaos | next race |
 | Advanced | Item cycler | `[local_vs] item_cycler` | Local VS | at once |
+
+### Elimination
+
+| Part | Setting | Config.toml | Was in | Counts from |
+|---|---|---|---|---|
+|  | Lap KO: the last ones go out after every lap | `[chaos] knockout_lap` | Chaos | next race |
+|  | Racers out each lap | `[chaos] knockout_lap_racers` | Chaos | next race |
+|  | Knockout every | `[chaos] knockout` | Chaos | next race |
+|  | Racers out at a time | `[chaos] knockout_racers` | Chaos | next race |
+|  | Falling off puts you out | `[chaos] knockout_fall` | Chaos | next race |
+|  | Being hit puts you out | `[chaos] knockout_hit` | Chaos | next race |
+|  | Blue shells spare you | `[chaos] knockout_no_blue` | Chaos | next race |
+|  | Standing still puts you out | `[chaos] knockout_still` | Chaos | next race |
+|  | You can be knocked out | `[chaos] knockout_me` | Chaos | next race |
+|  | Race ends when all players are out | `[chaos] knockout_players` | Chaos | next race |
+| Advanced | Lap KO knockouts per lap | `[local_vs] lap_ko_per_lap` | Local VS | next race; Retro Rewind only |
 
 ### Chaos
 
 | Part | Setting | Config.toml | Was in | Counts from |
 |---|---|---|---|---|
-| Elimination | Lap KO: the last ones go out after every lap | `[chaos] knockout_lap` | Chaos | next race |
-| Elimination | Racers out each lap | `[chaos] knockout_lap_racers` | Chaos | next race |
-| Elimination | Knockout every | `[chaos] knockout` | Chaos | next race |
-| Elimination | Racers out at a time | `[chaos] knockout_racers` | Chaos | next race |
-| Elimination | Falling off puts you out | `[chaos] knockout_fall` | Chaos | next race |
-| Elimination | Being hit puts you out | `[chaos] knockout_hit` | Chaos | next race |
-| Elimination | Blue shells spare you | `[chaos] knockout_no_blue` | Chaos | next race |
-| Elimination | Standing still puts you out | `[chaos] knockout_still` | Chaos | next race |
-| Elimination | You can be knocked out | `[chaos] knockout_me` | Chaos | next race |
-| Elimination | Race ends when all players are out | `[chaos] knockout_players` | Chaos | next race |
-| Item rain | Items a second | `[chaos] item_rain` | Chaos | next race |
-| Item rain | Stars, megas and Bullet Bills | `[chaos] rain_power` | Chaos | next race |
-| Item rain | Thunder Clouds too | `[chaos] rain_cloud` | Chaos | next race |
-| Item rain | Item boxes a second | `[chaos] box_rain` | Chaos | next race |
 | Speed and size | Engine class | `[chaos] cc` | Chaos | next race |
 | Speed and size | Gravity | `[chaos] gravity` | Chaos | next race |
 | Speed and size | Size of the karts | `[chaos] size` | Chaos | next race |
 | Speed and size | Size of your kart | `[chaos] my_size` | Chaos | next race |
 | Speed and size | Every kart another size | `[chaos] size_mix` | Chaos | next race |
 | Speed and size | Karts grow and shrink | `[chaos] size_wave` | Chaos | next race |
-| Speed and size | Size of Bullet Bills | `[chaos] bullet_size` | Chaos | next race |
 | For everybody | Everybody starts with | `[chaos] everyone` | Chaos | next race |
 | For everybody | Who gets it | `[chaos] everyone_who` | Chaos | next race |
 | For everybody | The first time | `[chaos] everyone_first` | Chaos | next race |
 | For everybody | And again every | `[chaos] everyone_again` | Chaos | next race |
-| For everybody | An item for everybody every | `[chaos] items_every` | Chaos | next race |
-| For everybody | Lightning every | `[chaos] lightning` | Chaos | next race |
-| For everybody | Blue shells a minute | `[chaos] blue_shells` | Chaos | next race |
-| For everybody | Bob-ombs for other racers every | `[chaos] bombs_every` | Chaos | next race |
-| For everybody | For how many of them | `[chaos] bombs_racers` | Chaos | next race |
-| For everybody | Extra rows of item boxes a lap | `[chaos] extra_boxes` | Chaos | next race |
 | For everybody | You and the others take turns as giants | `[chaos] mega_swap` | Chaos | next race |
 | For everybody | Every hit does something else | `[chaos] random_hits` | Chaos | next race |
 | For everybody | You never stop accelerating | `[chaos] go` | Chaos | next race |
@@ -118,8 +126,6 @@ The lists of the old menu (the bar with Local VS, Chaos, Online, Resolution, Gra
 | Advanced | Off-road slows karts down | `[chaos] off_road` | Chaos | next race |
 | Advanced | Weight | `[chaos] weight` | Chaos | next race |
 | Advanced | Weight of your kart | `[chaos] my_weight` | Chaos | next race |
-| Advanced | Size of explosions | `[chaos] explosions` | Chaos | next race |
-| Advanced | Lightning lasts | `[chaos] lightning_length` | Chaos | next race |
 
 ### Screen and sound
 
@@ -202,8 +208,10 @@ The lists of the old menu (the bar with Local VS, Chaos, Online, Resolution, Gra
 |  | You, Host a room, Join a room | `[netplay]` name, character, vehicle, port, this_pc_only, delay, slow_kick_percent, slow_kick_seconds, watching, join | Online (a button to a window of its own) | at once |
 | Advanced | Grand Prix races in a friend room | `[netplay] gp_races` | Local VS | the room's next Grand Prix |
 
-Also from the old bar: the version is in the title (point at it for the build and the changelog), "Hide (F10)" and "Exit game" (was "X") are at the top right. "Everything back to normal" of the Chaos
-page is "Reset Chaos". Three of its entries are in Items now and go with "Reset Items": "What the item boxes give", "Every item can lie on the road" and "Bullet Bills at once".
+Also from the old bar: the version is in the title (point at it for the build and the changelog), "Hide (F10)" and "Exit game" (was "X") are at the top right. The old button "Everything back to normal" is the "Reset" of each group.
+
+**In 1.2.1 the old Chaos page became three groups** (the user's wish: it had 42 settings). What comes from an item or falls from the sky is in Items, who goes out is in Elimination, and what changes how karts are
+and drive is in Chaos. The Config.toml keys are the same, still under `[chaos]`, and searching for "chaos" finds all of them. "Reset" of a group only puts back what is in it now.
 
 ## Adding a setting
 
@@ -216,7 +224,8 @@ A chaos option needs only its line in `Chaos::kEntries` and the row. What each f
 
 Nothing of the menu runs while it is closed: `settings_overlay::Draw` returns at its first check, and the settings are handed over the first time it opens.
 
-`MKW100_TEST_SHOW=race`, `racers`, `items`, `chaos`, `screen`, `controls`, `recording` or `online` starts with the menu open at that group (`odds`: at the item odds), for pictures.
+`MKW100_TEST_SHOW=race`, `racers`, `items`, `elimination`, `chaos`, `screen`, `controls`, `recording` or `online` starts with the menu open at that group (`odds`: at the item odds), for pictures. With `-advanced` behind it, such as
+`chaos-advanced`, the page is scrolled down to its Advanced part, which is open.
 
 ## To test
 
@@ -235,7 +244,7 @@ When the PC is free, in this order. First build: all of it was only written.
 ### 2. The menu itself
 
 1. F10 opens and closes it, in the game's menus and in a race; Escape and the Hide button close it; the game's controls are off while it is open and work again after. Closing it with A or Enter on "Hide" must not press anything in the game.
-2. Open Advanced in each of the eight groups: nothing cut off, no text over other text. The log has no `settings-menu` line.
+2. Open Advanced in each of the nine groups (in the normal game Elimination has no Advanced): nothing cut off, no text over other text. The log has no `settings-menu` line.
 3. Change one switch, one list and one slider, close the game, start it again: they are kept, with green dots and counts. Reset asks, then puts only that group back.
 4. Find "star", "fullscreen", "zzz". Escape first clears the search, then closes the menu.
 5. Keyboard only, then a gamepad only: reach every kind of control, open a list and leave it with B, change group with L1 and R1, close with Start (the game must not pause by it).
@@ -260,12 +269,12 @@ From normal settings, not from the test file. In each group: change it, look, pu
 | Race | Computer racers drive more carefully | `true` | switch it on during a race on Rainbow Road: fewer fall from then on |
 | Race | Very Hard speed | `60` | 0, difficulty Very Hard: slower racers from the next race |
 | Race | Impossible speed | `120` | 200, difficulty Impossible: faster racers from the next race |
-| Race | Lap KO knockouts per lap | `7` | Retro Rewind only: a Lap KO with 24 racers takes that many each lap; not there in the normal game |
 | Race | Use several CPU cores for the karts | `false` | switch it during a race of 255: the FPS change |
 | Race | Finish this race or battle now | - | in a race: it ends with everyone in place |
 | Racers | Varied characters, karts and bikes | `false` | on: the field is mixed again in the next series |
 | Racers | Choose who the computer racers are | - | switch it on: one line of any character; the next series has them |
 | Racers | the list of who they are | - | Funky Kong on the Flame Runner: all computer racers are; a second line and "starts together" work |
+| Racers | the skin of a kind | `rivals = "fk-23:any:100:1,mr-5:any:100:5"` | with a skins folder: the list shows heads, only vehicles the skin has; the next race has them. Without one: a sentence below says why they look normal |
 | Racers | Computer racers as Miis | `"some"` | All of them: Miis drive in the next series |
 | Racers | Read the Miis folder again | - | put a Mii file in UserData/Miis, press it: the count in the help bar is right after the next race |
 | Racers | Custom characters | `"retro_rewind"` | the help bar counts the skins or names the missing folder; Off counts after a restart |
@@ -287,40 +296,43 @@ From normal settings, not from the test file. In each group: change it, look, pu
 | Items | Thunder Cloud makes you giant | `true` | the Thunder Cloud strikes you: you are giant; off: small |
 | Items | Items out at once | `"field"` | 30: with 24 racers as in the original |
 | Items | Every item can lie on the road | `0` | the first choice: with 24 racers a racer who is hit drops lightning and the like |
+| Items | Items a second | `10` | items fall; the FPS line is red in the help bar |
+| Items | Stars, megas and Bullet Bills | 20% (new in 1.2.0) | None: no stars, megas and Bullet Bills fall |
+| Items | Thunder Clouds too | `1` | with item rain: a Thunder Cloud comes now and then |
+| Items | Item boxes a second | `3` | boxes fall and go after 12 s, also without item rain |
+| Items | An item for everybody every | `20` | an item in empty hands every 20 s |
+| Items | Lightning every | `45` | lightning every 45 s |
+| Items | Blue shells a minute | `6` | about six a minute |
+| Items | Bob-ombs for other racers every | `25` | others get Bob-ombs every 25 s |
+| Items | For how many of them | `50` | about half of them; grey while the one above is off |
+| Items | Extra rows of item boxes a lap | `4` | four more rows of boxes |
 | Items | Item waiting times | the game's own times (new in 1.2.0) | Lightning 0: it can come right at GO. Not there in Retro Rewind |
+| Items | Lightning lasts | `300` | small three times as long |
 | Items | Bullet Bills at once | `12` | The game's own (far left): one at a time |
+| Items | Size of Bullet Bills | `300` | a big Bullet Bill |
+| Items | Size of explosions | `400` | a huge fireball |
 | Items | Item cycler | `"debug"` | Y and D-pad picks an item in a race; Infinite items: it is not used up |
-| Chaos | Lap KO: the last ones go out after every lap | off (new in 1.2.0) | the Lap KO list below |
-| Chaos | Racers out each lap | Fits the field (new in 1.2.0) | the Lap KO list below |
-| Chaos | Knockout every | `30` | a round every 30 s; Off: none |
-| Chaos | Racers out at a time | `2` | two go each time; grey while Knockout is off |
-| Chaos | Falling off puts you out | `1` | you fall: "OUT!" |
-| Chaos | Being hit puts you out | `2` | the four choices; By any hit: a banana puts you out |
-| Chaos | Blue shells spare you | off (new in 1.2.0) | you lead and a blue shell comes: you fly but stay in |
-| Chaos | Standing still puts you out | after 10 s (new in 1.2.0) | stand still: a countdown, then out. Grey while falls and hits are both off |
-| Chaos | You can be knocked out | `0` | with it off you stay in after a fall |
-| Chaos | Race ends when all players are out | off (new in 1.2.0) | you go out: the race ends after a few seconds |
-| Chaos | Items a second | `10` | items fall; the FPS line is red in the help bar |
-| Chaos | Stars, megas and Bullet Bills | 20% (new in 1.2.0) | None: no stars, megas and Bullet Bills fall |
-| Chaos | Thunder Clouds too | `1` | with item rain: a Thunder Cloud comes now and then |
-| Chaos | Item boxes a second | `3` | boxes fall and go after 12 s, also without item rain |
+| Elimination | Lap KO: the last ones go out after every lap | off (new in 1.2.0) | the Lap KO list below |
+| Elimination | Racers out each lap | Fits the field (new in 1.2.0) | the Lap KO list below |
+| Elimination | Knockout every | `30` | a round every 30 s; Off: none |
+| Elimination | Racers out at a time | `2` | two go each time; grey while Knockout is off |
+| Elimination | Falling off puts you out | `1` | you fall: "OUT!" |
+| Elimination | Being hit puts you out | `2` | the four choices; By any hit: a banana puts you out |
+| Elimination | Blue shells spare you | off (new in 1.2.0) | you lead and a blue shell comes: you fly but stay in |
+| Elimination | Standing still puts you out | after 10 s (new in 1.2.0) | stand still: a countdown, then out. Grey while falls and hits are both off |
+| Elimination | You can be knocked out | `0` | with it off you stay in after a fall |
+| Elimination | Race ends when all players are out | off (new in 1.2.0) | you go out: the race ends after a few seconds |
+| Elimination | Lap KO knockouts per lap | `7` | Retro Rewind only: a Lap KO with 24 racers takes that many each lap; not there in the normal game |
 | Chaos | Engine class | `500` | the help bar says how many times as fast; The game's own: normal speed |
 | Chaos | Gravity | `50` | long jumps |
 | Chaos | Size of the karts | `60` | small karts |
 | Chaos | Size of your kart | `200` | only yours is big |
 | Chaos | Every kart another size | `1` | all sizes |
 | Chaos | Karts grow and shrink | `10` | they grow and shrink in 10 s |
-| Chaos | Size of Bullet Bills | `300` | a big Bullet Bill |
 | Chaos | Everybody starts with | `2` | at GO everybody is giant |
 | Chaos | Who gets it | `1` | only light ones (Toad, babies) |
 | Chaos | The first time | `15` | 15 s after GO instead of at once |
 | Chaos | And again every | `40` | again after 40 s |
-| Chaos | An item for everybody every | `20` | an item in empty hands every 20 s |
-| Chaos | Lightning every | `45` | lightning every 45 s |
-| Chaos | Blue shells a minute | `6` | about six a minute |
-| Chaos | Bob-ombs for other racers every | `25` | others get Bob-ombs every 25 s |
-| Chaos | For how many of them | `50` | about half of them; grey while the one above is off |
-| Chaos | Extra rows of item boxes a lap | `4` | four more rows of boxes |
 | Chaos | You and the others take turns as giants | `20` | you and the others take turns |
 | Chaos | Every hit does something else | `1` | a banana does something else |
 | Chaos | You never stop accelerating | `1` | the kart drives without the button |
@@ -330,8 +342,6 @@ From normal settings, not from the test file. In each group: change it, look, pu
 | Chaos | Off-road slows karts down | `0` | grass does not slow you |
 | Chaos | Weight | `400` | bumps throw karts further |
 | Chaos | Weight of your kart | `10` | everybody pushes you around |
-| Chaos | Size of explosions | `400` | a huge fireball |
-| Chaos | Lightning lasts | `300` | small three times as long |
 | Screen and sound | Minimap | `false` | it comes and goes during a race |
 | Screen and sound | Speedometer | `false` | the same |
 | Screen and sound | Racer count under your place | `true` | the count under your place with 300 racers from 13th on |

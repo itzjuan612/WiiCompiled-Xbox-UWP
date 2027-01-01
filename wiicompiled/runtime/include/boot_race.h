@@ -58,6 +58,8 @@ bool Lockstep();
 bool HeapCheck();
 // The section the boot race runs in (1P VS, Team VS, battle or GP).
 uint32_t Section();
+// SectionMgr::SetNextSection's section, or the boot race's if the game has shown the page that makes the save file first (boot_race.cpp).
+uint32_t AfterNotice(CpuContext* ctx, uint32_t section);
 // Netplay's in-game room: the race its host set up (the options above, from the host's Start),
 // started from the main menu like the boot race (the same menu scenario, then the race section).
 // False when no race is set up. EndMenuRace: back to no boot race once the game is in the menus again.

@@ -18,8 +18,10 @@
 #include "gx_worker.h"
 #include "hle/base_skins.h"
 #include "hle/knockout.h"
+#include "hle/teams.h"
 #include "local_vs.h"
 #include "memory.h"
+#include "places_ahead.h"
 #include "runtime_log.h"
 
 #include <dolphin/gx/GXStruct.h>
@@ -105,26 +107,41 @@ bool HudFast() {
         const char* setting = std::getenv("MKW100_TEST_FAST_HUD");
         return !setting || *setting != '0';
     }();
-    return enabled && LocalVs::LargeField();
+    return enabled && LocalVs::DrawsTogether();
 }
 
 bool HudMapGroup(uint32_t group, uint32_t count) {
-    return count > LocalVs::LargeFieldFrom() && group == Memory::Read32(kHudMap) + 0x68 && HudFast() &&
+    return count > LocalVs::DrawTogetherFrom() && group == Memory::Read32(kHudMap) + 0x68 && HudFast() &&
            count == WideBytes::Read(Memory::Read32(0x809BD728) + 0x24) + 1;
 }
 
+float MapFloat(uint32_t address) { return std::bit_cast<float>(MemoryInline::FlatRead32(address)); }
+
 struct MapPoint { float x, y; };
 struct MapCopy { float x, y, z, sin = 0.0f, cos = 1.0f; };  // place on the map, and turned against the first one
-struct MapHead { uint32_t control; float depth; };
+struct MapHead {
+    uint32_t control;
+    bool placed;  // the rest is there: its place on the map, its depth, and how far its hit animation has turned it
+    float x, y, depth, angle;
+};
 constexpr uint32_t kMapCharacters = 24;
 
 // Racers whose markers show the same picture have the same number: the character's, or with a custom character for everyone
 // (base_skins.cpp) its own. MapHeadCount() and up: a picture nobody shares.
-uint32_t MapHeadCount() { return kMapCharacters + BaseSkins::HeadGroups(); }
-uint32_t MapHeadOf(uint32_t racedata, uint32_t racer) {
-    if (const uint32_t group = BaseSkins::HeadGroup(racer)) return kMapCharacters + group - 1;
-    const uint32_t character = Memory::Read32(racedata + MKW100_PlayerSlotOffset(racer) + 0x34);
-    return character < kMapCharacters ? character : ~0u;
+// With teams the markers of the player's side, or with chosen skins (rivals.h) of every side, have a rim in their colour and another depth
+// (team_ui.cpp), so there the same head in another team is another one.
+bool MapTeams() { return Teams::Active(); }
+uint32_t MapHeadCount() { return (kMapCharacters + BaseSkins::HeadGroups()) * (MapTeams() ? Teams::kMaxTeams : 1u); }
+uint32_t MapHeadOf(uint32_t racedata, uint32_t racer, bool teams) {
+    uint32_t team = 0;
+    if (teams) {
+        team = Teams::TeamOf(racer);
+        if (team >= Teams::kMaxTeams) return ~0u;
+    }
+    const uint32_t before = team * (kMapCharacters + BaseSkins::HeadGroups());
+    if (const uint32_t group = BaseSkins::HeadGroup(racer)) return before + kMapCharacters + group - 1;
+    const uint32_t character = MemoryInline::FlatRead32(racedata + MKW100_PlayerSlotOffset(racer) + 0x34);
+    return character < kMapCharacters ? before + character : ~0u;
 }
 
 bool BatchMapHeads() {
@@ -150,15 +167,16 @@ struct MapProjection {
     }
 
     bool Position(uint32_t control, uint32_t id) const {
-        const uint32_t pos = Memory::Read32(control + 0x198);
-        const uint32_t kart = Memory::Read32(karts + 4 * id);
+        using namespace MemoryInline;
+        const uint32_t pos = FlatRead32(control + 0x198);
+        const uint32_t kart = FlatRead32(karts + 4 * id);
         if (!pos || !kart) return false;
-        const uint32_t body = Memory::Read32(Memory::Read32(kart) + 8);
-        const uint32_t physics = Memory::Read32(Memory::Read32(body + 0x90) + 4);
-        const float u = (Memory::ReadFloat32(physics + 0x68) - x0) / width;
-        const float v = (Memory::ReadFloat32(physics + 0x70) - z0) / height;
-        Memory::WriteFloat32(pos + 0x2C, ((mirror ? 1.0f - u : u) - 0.5f) * 220.0f);
-        Memory::WriteFloat32(pos + 0x30, (v - 0.5f) * 220.0f);
+        const uint32_t body = FlatRead32(FlatRead32(kart) + 8);
+        const uint32_t physics = FlatRead32(FlatRead32(body + 0x90) + 4);
+        const float u = (MapFloat(physics + 0x68) - x0) / width;
+        const float v = (MapFloat(physics + 0x70) - z0) / height;
+        FlatWriteFloat32Native(pos + 0x2C, ((mirror ? 1.0f - u : u) - 0.5f) * 220.0f);
+        FlatWriteFloat32Native(pos + 0x30, (v - 0.5f) * 220.0f);
         return true;
     }
 };
@@ -170,32 +188,62 @@ void DrawMapControl(CpuContext* ctx, uint32_t control, uint32_t pass) {
 }
 
 // CtrlRace2DMapCharacter::OnUpdate (0x807EB250) starts a marker's hit animation (group 0, animation 1) when its kart's state has the
-// bit "hit by an item or an object", and goes back to animation 0 when it is over. Nothing else changes a marker's look. Until then the
-// marker needs its own update every step. The animation (common_w039_map_chara_icon_rotate.brlan) only turns the head around its middle,
-// 720 degrees in 59 frames, so a turning head is drawn with the others of its character, each with its own angle.
+// bit "hit by an item or an object", and goes back to animation 0 when it is over. Nothing else changes a marker's look. The animation
+// (common_w039_map_chara_icon_rotate.brlan) only turns the head around its middle, 720 degrees in 59 frames, so a turning head is drawn
+// with the others of its character, each with its own angle, and only its animation has to go on every step (TurnMarker).
 constexpr uint32_t kMarkerAnimations = 0x98;  // UIAnimator: AnimationGroup*, 0x44 bytes each
 constexpr uint32_t kMarkerKart = 0x1C8;
 constexpr float kMarkerTurn = 720.0f / 59.0f * 3.14159265f / 180.0f;  // a frame
 bool MarkerTurns(uint32_t control) {
-    const uint32_t group = Memory::Read32(control + kMarkerAnimations);
-    return group && Memory::Read32(group + 0x38) != 0;
+    const uint32_t group = MemoryInline::FlatRead32(control + kMarkerAnimations);
+    return group && MemoryInline::FlatRead32(group + 0x38) != 0;
 }
 float MarkerAngle(uint32_t control) {
-    return MarkerTurns(control) ? Memory::ReadFloat32(Memory::Read32(control + kMarkerAnimations) + 0x3C) * kMarkerTurn : 0.0f;
+    return MarkerTurns(control) ? MapFloat(MemoryInline::FlatRead32(control + kMarkerAnimations) + 0x3C) * kMarkerTurn : 0.0f;
 }
 bool MarkerHit(uint32_t control) {
+    using namespace MemoryInline;
     if (MarkerTurns(control)) return true;
-    const uint32_t kart = Memory::Read32(control + kMarkerKart);
-    const uint32_t link = kart ? Memory::Read32(kart) : 0, state = link ? Memory::Read32(link + 4) : 0;
-    return state && (Memory::Read32(state + 8) & 1);
+    const uint32_t kart = FlatRead32(control + kMarkerKart);
+    const uint32_t link = kart ? FlatRead32(kart) : 0, state = link ? FlatRead32(link + 4) : 0;
+    return state && (FlatRead32(state + 8) & 1);
+}
+
+// The next frame of a marker's hit animation without the rest of the marker's update: what AnimationGroup::Update (0x8063CBE4) does while
+// it runs. False, and nothing changed, if there is more to do: it starts or ends. With 1,024 racers about a hundred heads turn at a time,
+// and their whole updates took about 0.2 ms a step (estimates from profiles, 31.12.2026).
+bool TurnMarker(uint32_t control) {
+    using namespace MemoryInline;
+    const uint32_t groups = FlatRead32(control + kMarkerAnimations), count = FlatRead32(control + kMarkerAnimations + 4);
+    if (!groups || FlatRead32(groups + 0x38) != 1 || !FlatRead8(groups + 0x35)) return false;  // which animation; whether it runs
+    for (uint32_t i = 1; i < count; ++i) if (FlatRead8(groups + 0x44 * i + 0x35)) return false;
+    const uint32_t animation = FlatRead32(groups) + 0x10;  // {AnimTransform*, the one after it, speed, backwards}
+    const uint32_t transform = FlatRead32(animation);
+    const float step = MapFloat(groups + 0x40) * MapFloat(animation + 8);
+    const float frame = MapFloat(groups + 0x3C) + step;
+    if (FlatRead8(animation + 0xC) || !(frame < float(FlatRead16(FlatRead32(transform + 0xC) + 8)))) return false;
+    FlatWriteFloat32Native(groups + 0x3C, frame);
+    FlatWriteFloat32Native(transform + 0x10, frame);
+    return true;
+}
+
+// The game holds the hit animations while the race is paused (0x807EB324). MKW100_TEST_TURN_MARKERS=0: a hit marker always gets its whole
+// update, for tests.
+bool TurnsMarkers() {
+    static const bool on = [] {
+        const char* value = std::getenv("MKW100_TEST_TURN_MARKERS");
+        return !value || *value != '0';
+    }();
+    return on && Memory::Read8(Memory::Read32(Memory::Read32(0x809C1E38)) + 0x38B) == 0;
 }
 
 // `first` was drawn through its layout in this picture. use that picture's size and material
 // for `markers`, cpu racers with the same character (picture::drawself, 0x8007b220).
 // The copies are placed in the map's own pane, not in the first head's: that one turns when its racer is hit, and the pictures in
 // between (video.frame_interpolation_fps) blend its matrix, which swung every copy around the map.
-bool DrawMapCopies(CpuContext* ctx, uint32_t first, const std::vector<MapHead>& markers) {
-    const uint32_t pane = Memory::Read32(first + 0x1B8);
+// `part`: 0 the head, 1 and 2 the same picture behind it, which is its rim in the team's colour.
+bool DrawMapCopies(CpuContext* ctx, uint32_t first, const std::vector<MapHead>& markers, uint32_t part = 0) {
+    const uint32_t pane = Memory::Read32(first + 0x1B8 + 4 * part);
     const uint32_t pos = Memory::Read32(first + 0x198);
     if (!pane || !pos || !(Memory::Read8(pane + 0xBB) & 1)) return false;
     const uint32_t parent = Memory::Read32(pos + 0xC), material = Memory::Read32(pane + 0x28);
@@ -209,11 +257,10 @@ bool DrawMapCopies(CpuContext* ctx, uint32_t first, const std::vector<MapHead>& 
     std::vector<MapCopy> offsets;
     offsets.reserve(markers.size());
     const float turned = MarkerAngle(first);
-    for (const auto& [marker, depth] : markers) {
-        const uint32_t other = Memory::Read32(marker + 0x198);
-        if (!other) return false;
-        MapCopy copy{Memory::ReadFloat32(other + 0x2C), Memory::ReadFloat32(other + 0x30), depth};
-        if (const float turn = MarkerAngle(marker) - turned; turn != 0.0f) {
+    for (const MapHead& marker : markers) {
+        if (!marker.placed) return false;
+        MapCopy copy{marker.x, marker.y, marker.depth};
+        if (const float turn = marker.angle - turned; turn != 0.0f) {
             copy.sin = std::sin(turn);
             copy.cos = std::cos(turn);
         }
@@ -290,25 +337,42 @@ bool DrawMapCopies(CpuContext* ctx, uint32_t first, const std::vector<MapHead>& 
 bool DrawMapHeads(CpuContext* ctx, uint32_t group, uint32_t count, uint32_t pass) {
     if (!HudMapGroup(group, count) || count > PlayerSlots::kMaxPlayers + 1 || !BatchMapHeads()) return false;
     const uint32_t rd = Memory::Read32(0x809BD728), children = Memory::Read32(group);
-    const auto child = [&](uint32_t i) { return Memory::Read32(children + 4 * i); };
+    const auto child = [&](uint32_t i) { return MemoryInline::FlatRead32(children + 4 * i); };
     static const bool trace = std::getenv("MKW100_MAP_TRACE") != nullptr;
     const uint32_t racers = count - 1, players = Memory::Read32(Memory::Read32(kHudRaceInfo) + 0xC);
-    struct Marker { uint32_t control, head, place; };
+    struct Marker { uint32_t look, head, place; };
     std::vector<Marker> markers;
     markers.reserve(racers);
+    const bool teams = MapTeams();
+    std::vector<MapHead> looks;  // of each marker, read in the racers' order: the loops further down go by place, all over the memory
+    looks.reserve(racers);
+    static PlacesAhead<12> ahead;
     std::vector<uint32_t> sources(MapHeadCount());  // of each head the first marker: the update keeps its layout live
     uint32_t drawn = 1, turning = 0, batched = 0, batches = 0, kinds = 0;
     DrawMapControl(ctx, child(count - 1), pass);
     for (uint32_t i = 1; i + 1 < count; ++i) {
-        const uint32_t control = child(i);
-        if (Memory::Read8(control + 0x80)) continue;
+        const uint32_t control = child(i), player = MemoryInline::FlatRead32(players + 4 * i);
+        ahead.Ask(i - 1);
+        ahead.Keep(i - 1, [&](auto& reads) {
+            reads.Add(control, 0x80, 0x1C);
+            reads.Add(reads.Follow(control, kMarkerAnimations), 0x38, 8);
+            reads.Add(reads.Follow(control, 0x198), 0x2C, 12);
+            reads.AddNumber(player, 0x20);
+            reads.Add(rd, MKW100_PlayerSlotOffset(i) + 0x34);
+        });
+        if (MemoryInline::FlatRead8(control + 0x80)) continue;
         ++drawn;
-        const uint32_t head = MapHeadOf(rd, i);
+        const uint32_t head = MapHeadOf(rd, i, teams);
         if (head < sources.size() && sources[head] == 0) {
             sources[head] = control;
             ++kinds;
         }
-        markers.push_back({control, head, std::clamp(WideBytes::Read(Memory::Read32(players + 4 * i) + 0x20), 1u, racers)});
+        MapHead look{control, false, 0.0f, 0.0f, 0.0f, MarkerAngle(control)};
+        if (const uint32_t pos = MemoryInline::FlatRead32(control + 0x198)) {
+            look = {control, true, MapFloat(pos + 0x2C), MapFloat(pos + 0x30), MapFloat(pos + 0x34), look.angle};
+        }
+        markers.push_back({uint32_t(looks.size()), head, std::clamp(MKW100_WideLoad(player, 0x20), 1u, racers)});
+        looks.push_back(look);
         if (trace && MarkerTurns(control)) ++turning;
     }
     // The heads the copies are made from.
@@ -316,13 +380,17 @@ bool DrawMapHeads(CpuContext* ctx, uint32_t group, uint32_t count, uint32_t pass
     std::sort(markers.begin(), markers.end(), [](const Marker& a, const Marker& b) { return a.place > b.place; });
     std::vector<std::vector<MapHead>> heads(sources.size());
     for (const Marker& marker : markers) {
+        MapHead& look = looks[marker.look];
         if (marker.head >= heads.size()) {
-            DrawMapControl(ctx, marker.control, pass);
+            DrawMapControl(ctx, look.control, pass);
             continue;
         }
-        const uint32_t pos = Memory::Read32(marker.control + 0x198);
-        const float own = pos ? Memory::ReadFloat32(pos + 0x34) : 0.0f;  // a player's lies above all others, past 12
-        heads[marker.head].push_back({marker.control, racers > 12 && own <= 12.0f ? 12.0f - 1.2f * float(marker.place) / float(racers) : own});
+        // a player's lies above all others, past 12
+        if (racers > 12 && look.depth <= 12.0f) look.depth = 12.0f - 1.2f * float(marker.place) / float(racers);
+        heads[marker.head].push_back(look);
+    }
+    for (size_t head = 0; teams && head < heads.size(); ++head) {  // all rims, then the heads: each at its racer's depth
+        for (const uint32_t part : {1u, 2u}) if (!heads[head].empty()) DrawMapCopies(ctx, sources[head], heads[head], part);
     }
     for (size_t head = 0; head < heads.size(); ++head) {
         if (heads[head].empty()) continue;
@@ -357,12 +425,13 @@ extern "C" void ChildDrawOrder_ControlGroupUpdate_805c28d8(CpuContext* ctx) {
     if (frame > 1 && !LocalVs::ShowMinimap()) return;
     MapProjection projection{};
     static uint32_t layoutFrame = 0;
+    const bool turns = TurnsMarkers();
     if (frame > 1 && BatchMapHeads() && !Knockout::Any()) {
         if (LocalVs::SimulationOnlyTick()) {  // no picture: only the hit animations go on, at their own speed
             const uint32_t icons = Memory::Read32(group);
             for (uint32_t i = 1; i + 1 < count; ++i) {
                 const uint32_t control = Memory::Read32(icons + 4 * i);
-                if (Memory::Read8(control + 0x80) || !MarkerHit(control)) continue;
+                if (Memory::Read8(control + 0x80) || !MarkerHit(control) || (turns && TurnMarker(control))) continue;
                 ctx->gpr[3] = control;
                 InvokeIndirectCpu(Memory::Read32(Memory::Read32(control) + 0x10), ctx);
             }
@@ -372,14 +441,29 @@ extern "C" void ChildDrawOrder_ControlGroupUpdate_805c28d8(CpuContext* ctx) {
         projection.Prepare();
     }
     const uint32_t rd = Memory::Read32(0x809BD728), children = Memory::Read32(group);
+    const bool teams = MapTeams();
     std::vector<uint8_t> drawn(MapHeadCount());
+    static PlacesAhead<20> ahead;
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t control = Memory::Read32(children + 4 * i);
+        const uint32_t control = MemoryInline::FlatRead32(children + 4 * i);
+        if (projection.karts && i && i + 1 < count) {
+            ahead.Ask(i - 1);
+            ahead.Keep(i - 1, [&](auto& reads) {
+                reads.Add(control, 0x80, 0x1C);
+                reads.Add(reads.Follow(control, kMarkerAnimations), 0x38);
+                reads.Add(reads.Follow(control, 0x198), 0x2C, 8);
+                reads.Add(rd, MKW100_PlayerSlotOffset(i) + 0x34);
+                reads.Add(reads.Follow(reads.Follow(reads.Follow(control, kMarkerKart), 0), 4), 8);
+                const uint32_t body = reads.Follow(reads.Follow(Memory::Read32(projection.karts + 4 * i), 0), 8);
+                reads.Add(reads.Follow(reads.Follow(body, 0x90), 4), 0x68, 12);
+            });
+        }
         // keep the local player, start line and each batch's source layout live
-        if (projection.karts && i && i + 1 < count && !Memory::Read8(control + 0x80)) {
-            const uint32_t head = MapHeadOf(rd, i);
-            if (head < drawn.size() && !MarkerHit(control)) {
-                if (drawn[head] && ((layoutFrame + i) & 15) && projection.Position(control, i)) continue;
+        if (projection.karts && i && i + 1 < count && !MemoryInline::FlatRead8(control + 0x80)) {
+            const uint32_t head = MapHeadOf(rd, i, teams);
+            const bool hit = MarkerHit(control);
+            if (head < drawn.size() && (!hit || turns)) {
+                if (drawn[head] && ((layoutFrame + i) & 15) && projection.Position(control, i) && (!hit || TurnMarker(control))) continue;
                 drawn[head] = 1;
             }
         }

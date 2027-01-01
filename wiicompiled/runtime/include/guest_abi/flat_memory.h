@@ -38,16 +38,18 @@ inline constexpr uintptr_t kFixedFlatGuestBase = 0x0000'0010'0000'0000ull;
 
 #define MKW_FLAT_GUEST_BASE (reinterpret_cast<uint8_t*>(GuestFlat::kFixedFlatGuestBase))
 
-// True when a host VM page covers more than one 4 KiB Wii page. In that
-// configuration, guest-view page protection cannot safely represent per-Wii-
-// page MMIO, deferred-read, or executable-write state, so general translated
-// accesses must use the checked Memory::* path.
+// True when a host VM page covers more than one 4 KiB Wii page and the mapping
+// has no protections for such pages, so general translated accesses must use the
+// checked Memory::* path.
 // Windows user mode and x86-64 always use a 4 KiB base page, so those builds
 // fold this to a compile-time false: it appears in every flat access and must
-// not become a hot-path load. Apple silicon folds it to true for the same
-// reason. Only AArch64 Linux, where the page size is a kernel configuration
-// (4/16/64 KiB), has to probe it at runtime.
-#if defined(_WIN32) || defined(__x86_64__)
+// not become a hot-path load. Apple silicon has 16 KiB pages, but
+// guest_flat_memory_macos.cpp protects whole host pages and sorts out in the
+// fault handler what was touched, so it folds to false as well. The checked path
+// cost it 28% more instructions in a race with 255 racers. Only AArch64 Linux,
+// where the page size is a kernel configuration (4/16/64 KiB), has to probe it
+// at runtime.
+#if defined(_WIN32) || defined(__x86_64__) || defined(__APPLE__)
 #define MKW_GUEST_FLAT_FIXED_PAGE_SIZE 1
 #endif
 
@@ -65,11 +67,11 @@ inline constexpr bool kFlatFoldsDisplacement = false;
 #endif
 inline constexpr uint64_t kFlatWrapGuardSize = 0x10000;  // one allocation granule, covers |d| <= 32 KiB + 8
 
-#if defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
-inline constexpr bool RequiresCheckedAccess() noexcept { return false; }
-#elif defined(__APPLE__) && defined(__aarch64__)
-// Always 16 KiB pages.
+#if defined(__APPLE__) && defined(MKW100_ACCESS_TRACE) && MKW100_ACCESS_TRACE
+// The tracer is in the checked path; the direct displacement and psq forms do not have it.
 inline constexpr bool RequiresCheckedAccess() noexcept { return true; }
+#elif defined(MKW_GUEST_FLAT_FIXED_PAGE_SIZE)
+inline constexpr bool RequiresCheckedAccess() noexcept { return false; }
 #else
 #define MKW_GUEST_FLAT_ASKS_PAGE_SIZE 1
 extern bool g_requiresCheckedAccess;

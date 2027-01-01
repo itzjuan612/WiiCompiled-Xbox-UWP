@@ -1985,9 +1985,11 @@ struct NetplayCanonicalScreen {
 }  // namespace
 
 void RaceLaps_EndRace(CpuContext* ctx, void (*next)(CpuContext*));  // race_laps.cpp: with a set lap count
+void SectorsAhead_TakeBack();  // race_oracle.cpp: a finish looks at the other racers
 
 // RaceinfoPlayer::EndRace(this, timer, ...): this +0x8 is the racer.
 extern "C" void Netplay_EndRace_805347f4(CpuContext* ctx) {
+    SectorsAhead_TakeBack();
     NetplayCanonicalScreen screen(Memory::Read8(ctx->gpr[3] + 0x8));
     RaceLaps_EndRace(ctx, MKW_GUEST_NEXT(805347F4));
 }
@@ -1995,6 +1997,7 @@ REGISTER_NATIVE_WRAPPER_AS(0x805347F4, Netplay_EndRace_805347f4, "Netplay_EndRac
 
 // Raceinfo::EndPlayerRace(this, racer).
 extern "C" void Netplay_EndPlayerRace_80533c6c(CpuContext* ctx) {
+    SectorsAhead_TakeBack();
     NetplayCanonicalScreen screen(ctx->gpr[4] & 0xFF);
     MKW_GUEST_NEXT(80533C6C)(ctx);
 }
@@ -3451,15 +3454,21 @@ void Netplay::PanelStartRace(const PanelRace& race) {
         const uint32_t humans = std::max<uint32_t>(g_room.members, 1);
         const uint32_t most = uint32_t(LocalVs::MaxOnlineRacers());
         if (humans > most) throw std::runtime_error("more players than this build's " + std::to_string(most) + " racers");
-        const uint32_t racers = std::clamp<uint32_t>(std::max(race.racers, humans), 1, most);
+        // Coin Runners has 12 racers at most (local_vs.h). A room of more people has nobody to leave out: it plays Balloon Battle there.
+        const bool tooMany = race.battle == 2 && humans > LocalVs::kCoinRacers;
+        const uint32_t battle = tooMany ? 1 : race.battle;
+        const uint32_t wanted = std::clamp<uint32_t>(std::max(race.racers, humans), 1, most);
+        const uint32_t racers = battle == 2 ? std::min(wanted, LocalVs::kCoinRacers) : wanted;
+        if (tooMany) LocalVs::Note("Coin Runners has room for 12 players and you are " + std::to_string(humans) + ".\nThis is a Balloon Battle instead.");
+        else if (racers != wanted) LocalVs::NoteCoinRacers();
         BootRace::ResetSetup();
         char course[32];
         std::snprintf(course, sizeof(course), "--race=0x%02X", unsigned(race.course));
         BootRace::ParseArgument(course);
         BootRace::ParseArgument("--race-players=" + std::to_string(racers));
         if (race.varied) BootRace::ParseArgument("--race-roster=varied");
-        if (race.battle) BootRace::ParseArgument(race.battle == 2 ? "--race-battle=coin" : "--race-battle");
-        if (race.teams && !race.battle) BootRace::ParseArgument("--race-teams");
+        if (battle) BootRace::ParseArgument(battle == 2 ? "--race-battle=coin" : "--race-battle");
+        if (race.teams && !battle) BootRace::ParseArgument("--race-teams");
         g_netplayDelay = std::clamp<uint32_t>(race.delay, 1, kNetplayMaxDelay);
         g_netplaySeriesRace = race.series;
         if (race.gpRaces) g_netplayGpRaces = std::clamp<uint32_t>(race.gpRaces, 1, Netplay::kWfcGpRacesMax);
@@ -3467,7 +3476,7 @@ void Netplay::PanelStartRace(const PanelRace& race) {
         g_room.sendStart = true;
         g_room.lastSend = NetplayClock::now() - std::chrono::seconds(1);
         RT_LOGF("netplay", "starting race %u: %scourse 0x%02X, %u racers (%u humans), input delay %u\n", unsigned(g_room.roomRace),
-                race.battle == 2 ? "coin battle, " : race.battle ? "balloon battle, " : race.teams ? "team VS, " : "", unsigned(race.course),
+                battle == 2 ? "coin battle, " : battle ? "balloon battle, " : race.teams ? "team VS, " : "", unsigned(race.course),
                 racers, humans,
                 g_netplayDelay);
     });

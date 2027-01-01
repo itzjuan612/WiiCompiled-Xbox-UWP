@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <string>
 #include <string_view>
 #include <vector>
 struct CpuContext;
@@ -21,8 +22,25 @@ inline uint32_t LargeFieldFrom() {
     return from;
 }
 bool LargeField();
-// Whether a race of so many needs racer numbers past a byte (guest_abi/wide_bytes.h). The shared kart archives, without which karts
-// cannot be drawn together, come with them, so a lower start needs them too.
+// Of all that, only how the scene and the karts are drawn (scene_groups.cpp), the heads on the minimap (child_draw_order.cpp), and one
+// copy of a kart archive for everybody with that kart and character (kart_archive_share.cpp), which karts need to be drawn together:
+// already from this many racers on. Nothing of the race changes with it, so a race of up to 255 stays step for step what it was, and
+// racer numbers stay bytes. A smaller race with the whole pack in view was slower than a race of 1,000 before (Ryzen 7 PRO 6850U,
+// countdown: 110 steps a second at 100, 81 at 150, 65 at 200, 53 at 250). Not taken along: the 11 threads, which cost 6 % at 250.
+// Not online, not in a mod's build, not with a second player.
+// Tests: MKW100_TEST_DRAW_TOGETHER=<13 or more>; 256 is as it was.
+inline constexpr uint32_t kDrawTogether = 100;
+inline uint32_t DrawTogetherFrom() {
+    static const uint32_t from = [] {
+        const char* const text = std::getenv("MKW100_TEST_DRAW_TOGETHER");
+        return std::min(LargeFieldFrom(), text != nullptr ? uint32_t(std::max(std::atoi(text), 13)) : kDrawTogether);
+    }();
+    return from;
+}
+bool DrawsTogether();
+bool SharesKarts();  // the same for a race that is still loading: Raceinfo does not have to be there yet
+// Whether a race of so many needs racer numbers past a byte (guest_abi/wide_bytes.h). LargeField asks for them, so a lower start of it
+// needs them too. Shared kart archives, without which karts cannot be drawn together, do not: SharesKarts.
 inline bool NeedsWideBytes(uint32_t racers) { return racers > 0xFF || (LargeFieldFrom() <= 0xFF && racers >= LargeFieldFrom()); }
 bool HideNames();  // no names above the racers in this race ([local_vs] big_race_names)
 bool SimulationOnlyTick();
@@ -64,6 +82,13 @@ int CpuSpeedBoost(int tier);
 int LapKoPerLap();  // --race-very-hard / --race-impossible, for this run only
 // Racers for the next single-player VS series, 1..PlayerSlots::kMaxPlayers (F10 and the VS rules page).
 int DesiredCount();
+// Coin Runners always has 12 racers: with more the game crashes while it loads, or the battle never ends. DesiredCount itself stays.
+constexpr uint32_t kCoinRacers = 12;
+// DesiredCount for what the menus are set to: at most kCoinRacers once Coin Runners is picked. For the battle's team screen (team_ui.cpp).
+uint32_t MenuRacers();
+// A sentence on the screen for some seconds, a new line at each \n. NoteCoinRacers: why Coin Runners has fewer racers than asked for.
+void Note(std::string text);
+void NoteCoinRacers();
 // The setting itself and the most it may hold: past MaxRacers it counts from the next start of the game (F10, the racers row of the rules pages).
 int WantedCount();
 int MaxSetting();

@@ -6,6 +6,8 @@ name: Package installers
 # produce a GitHub Release asset. This does NOT build the actual translated game executable:
 # that step requires the end user's own Mario Kart Wii dump (Assets/main.dol, Assets/StaticR.rel),
 # which is proprietary and not present in this repository or in CI.
+#
+# mkw100: only in WiiCompiled's own repository. MKW100 is installed from source and ships none of these.
 on:
   push:
     tags:
@@ -27,10 +29,12 @@ concurrency:
 jobs:
   recompilation:
     name: Recompilation test
+    if: github.repository == 'patchzyy/Wiicompiled'
     uses: ./.github/workflows/recomp-test.yml
 
   linux-appimage:
     name: Linux (AppImage, ${{ matrix.arch }})
+    if: github.repository == 'patchzyy/Wiicompiled'
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +79,7 @@ jobs:
 
   windows-installer:
     name: Windows (installer exe)
+    if: github.repository == 'patchzyy/Wiicompiled'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -99,6 +104,7 @@ jobs:
 
   macos-setup-package:
     name: macOS (universal Setup.pkg)
+    if: github.repository == 'patchzyy/Wiicompiled'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7

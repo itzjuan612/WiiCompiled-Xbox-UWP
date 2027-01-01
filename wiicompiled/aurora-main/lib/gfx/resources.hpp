@@ -2,6 +2,8 @@
 
 #include "types.hpp"
 
+#include <array>
+
 namespace aurora::gfx {
 inline constexpr bool UseTextureBuffer = true;
 // mkw100: enough for 2048 racers. set_frame_buffers (aurora_set_frame_buffers) sets them, before initialize().
@@ -28,6 +30,17 @@ inline uint32_t next_storage_base(uint32_t base, uint32_t staged, uint32_t align
   return next + StorageBufferSize <= DeviceStorageSize ? next : 0;
 }
 
+// mkw100: racer meshes that stay on the card for a whole race lie behind the frame's part of the same three buffers.
+enum MeshBuffer : uint32_t { MeshVertices, MeshIndices, MeshArrays, MeshBuffers };
+struct MeshRegion {
+  uint32_t begin = 0;
+  uint32_t size = 0; // 0: no room for them, they are copied every frame
+};
+// 24 characters with 12 vehicles each fill about half of it. Fields up to 255 racers, which have smaller buffers, draw no
+// racers as instances.
+inline constexpr std::array<uint32_t, MeshBuffers> MeshRegionSizes{16u << 20, 8u << 20, 24u << 20};
+inline bool keeps_racer_meshes() noexcept { return StorageBufferSize >= 96u << 20; }
+
 struct Resources {
   wgpu::Buffer vertexBuffer;
   wgpu::Buffer uniformBuffer;
@@ -38,6 +51,7 @@ struct Resources {
   wgpu::BindGroupLayout uniformBindGroupLayout;
   wgpu::BindGroup uniformBindGroup;
   wgpu::Limits limits;
+  std::array<MeshRegion, MeshBuffers> meshes{};
   AuroraStats stats{};
 };
 

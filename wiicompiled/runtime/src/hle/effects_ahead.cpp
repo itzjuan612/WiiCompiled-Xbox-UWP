@@ -131,6 +131,12 @@ void EffectsAhead_Values(CpuContext* ctx) {
     const uint32_t count = Memory::Read32(g_effectsAheadMgr), players = Memory::Read32(g_effectsAheadMgr + 104);
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t player = Memory::Read32(players + 4 * i);
+        if (i + 12 < count) {  // all that is read of a racer left out, here and in its own turn
+            const uint8_t* const next = MKW_FLAT_GUEST_BASE + Memory::Read32(players + 4 * (i + 12));
+            __builtin_prefetch(next);
+            __builtin_prefetch(next + 0x4C);
+            __builtin_prefetch(next + kEffectsPlayerSteps);
+        }
         if (EffectsOrder_Skips(player)) continue;  // its values stay as they are, too
         g_effectsAheadRun.push_back(i);
         const uint32_t status = Memory::Read32(Memory::Read32(Memory::Read32(player + 280)) + 4);
@@ -162,7 +168,9 @@ extern "C" void EffectsAhead_MgrUpdate_8067cb88(CpuContext* ctx) {
     g_effectsAheadOn = !old;
     g_effectsAheadBegun = false;
     g_effectsAheadMgr = ctx->gpr[3];
+    EffectsOrder_Step(true);
     MKW_GUEST_NEXT(8067CB88)(ctx);
+    EffectsOrder_Step(false);
     g_effectsAheadOn = false;
     g_effectsValues.players.clear();
 }

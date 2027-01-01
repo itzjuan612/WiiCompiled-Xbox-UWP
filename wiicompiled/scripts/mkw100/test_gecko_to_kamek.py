@@ -117,6 +117,10 @@ class Reading(unittest.TestCase):
         with self.assertRaisesRegex(g.CodeError, "PAL"):
             g.parse_text("RMCE01\nMario Kart Wii\n\nOne\n04520000 60000000\n", "x")
 
+    def test_words_are_no_game_ids(self):
+        self.assertTrue(g.GAME_ID_LINE.match("RMCP01") and g.GAME_ID_LINE.match("RMCE01"))
+        self.assertIsNone(g.GAME_ID_LINE.match("README"))
+
     def test_gct(self):
         body = "00D0C0DE00D0C0DE" "0452000060000000" "2833000000000001" "0433000000000001" "E000000080008000" "F000000000000000"
         codes = g.parse_gct(bytes.fromhex(body), "x.gct")

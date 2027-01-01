@@ -45,15 +45,18 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <numeric>
 #include <utility>
+#include <mutex>
 #include <vector>
 
 // far_pairs.cpp, from 1,000 racers on: 1 by unit number for the karts that pass through others, null if the kart `unit` is not one.
 const uint8_t* FarPairs_Units(uint32_t unit);
+uint32_t FarPairs_Version();
 void FarPairs_LeftOut(uint32_t pairs);
 void FarPairs_NewRace();
 
@@ -94,10 +97,23 @@ struct Manager {
     std::vector<int> unitIds;
     int count = 0, nextUnitId = 0, maxId = 0;
     bool overLogged = false;
-    MKW_SAVE_STATE_FIELDS(guest, origPool, origList, high, low, unitIds, count, nextUnitId, maxId, overLogged)
+    bool noPlace = false;  // a point's place is not a number: the points are not in order then
+    MKW_SAVE_STATE_FIELDS(guest, origPool, origList, high, low, unitIds, count, nextUnitId, maxId, overLogged, noPlace)
 };
 Manager g_mgr;
 MKW_SAVE_STATE(g_mgr);
+
+// The low points, in their order, of all units but the karts that pass through others (FarPairs_Units). A search from such a kart looks
+// only at these: it went past all the other karts of its stretch one by one before, which took most of a step from some thousand
+// racers on, as both the karts and those next to each of them grow with the field.
+std::atomic<uint32_t> g_indexVersion{1};  // counts the changes of the order
+struct SolidPoints {
+    std::vector<int> low;
+    std::atomic<uint64_t> made{0};  // for which index and which karts
+    std::mutex making;
+};
+SolidPoints g_solid, g_others;
+MKW_SAVE_STATE_PART(.name = "entity order", .load = [] { ++g_indexVersion; });  // another order than the list was made for
 
 // What a helper thread's last search found. Null: this thread is the game's, whose results live in the guest object.
 struct Found {
@@ -138,6 +154,40 @@ struct IndexUse {
     int thread;
     bool change;
 };
+
+// For a search (IndexUse), so that the index stays as it is meanwhile. The karts that pass through others change between the loops only.
+const std::vector<int>& SolidLowPoints(const uint8_t* through) {
+    const uint64_t now = uint64_t(FarPairs_Version()) << 32 | g_indexVersion.load(std::memory_order_relaxed);
+    if (g_solid.made.load(std::memory_order_acquire) != now) {
+        std::lock_guard lock(g_solid.making);
+        if (g_solid.made.load(std::memory_order_relaxed) != now) {
+            g_solid.low.clear();
+            for (int i = 0; i < g_mgr.count; ++i) if (!through[g_mgr.low[size_t(i)].unitId]) g_solid.low.push_back(i);
+            g_solid.made.store(now, std::memory_order_release);
+        }
+    }
+    return g_solid.low;
+}
+
+// The same for all that are not karts, a few dozen among thousands of racers. What kind a unit is stays as it was added.
+const std::vector<int>& OtherLowPoints() {
+    const uint64_t now = g_indexVersion.load(std::memory_order_relaxed);
+    if (g_others.made.load(std::memory_order_acquire) != now) {
+        std::lock_guard lock(g_others.making);
+        if (g_others.made.load(std::memory_order_relaxed) != now) {
+            g_others.low.clear();
+            for (int i = 0; i < g_mgr.count; ++i) {
+                const uint32_t kind = Memory::Read32(kPool + uint32_t(g_mgr.low[size_t(i)].unitId) * kUnitSize + kUFlag) & 0xFF;
+                if (kind != kIteratorFlags[0]) g_others.low.push_back(i);
+            }
+            g_others.made.store(now, std::memory_order_release);
+        }
+    }
+    return g_others.low;
+}
+
+// By its bits: this file is built with -ffast-math, where std::isnan may always be false.
+bool NotANumber(float value) { return (std::bit_cast<uint32_t>(value) & 0x7FFFFFFFu) > 0x7F800000u; }
 
 uint32_t Unit(int id) { return kPool + uint32_t(id) * kUnitSize; }
 int UnitId(uint32_t unit) { return int((unit - kPool) / kUnitSize); }
@@ -241,6 +291,7 @@ void InitUnit(uint32_t unit, float radius, float maxSpeed, uint32_t pos, uint32_
 uint32_t Insert(float radius, float maxSpeed, uint32_t pos, uint32_t flag, uint32_t userData) {
     Manager& m = g_mgr;
     if (m.count >= int(kMaxUnits)) return 0;
+    ++g_indexVersion;
     if (m.count >= int(kGameMaxUnits) && !m.overLogged) {
         m.overLogged = true;
         RT_LOGF("entities", "more than %u entities with collision (the game's limit); all of them collide\n", kGameMaxUnits);
@@ -253,6 +304,7 @@ uint32_t Insert(float radius, float maxSpeed, uint32_t pos, uint32_t flag, uint3
     const float range = radius + maxSpeed;
     const float z = RF(pos + 8);
     const float zHigh = z + range, zLow = z - range;
+    m.noPlace |= NotANumber(zHigh) || NotANumber(zLow);
 
     if (m.count == 0) {
         m.high[0] = {zHigh, 0, 0};
@@ -305,6 +357,7 @@ uint32_t Insert(float radius, float maxSpeed, uint32_t pos, uint32_t flag, uint3
 void Remove(uint32_t unit) {
     Manager& m = g_mgr;
     if (unit == 0 || (R32(unit + kUFlag) & kFlagActive) == 0) return;
+    ++g_indexVersion;
     const int highIdx = RPoint(unit + kUHigh), lowIdx = RPoint(unit + kULow);
 
     for (int i = highIdx; i < m.count - 1; ++i) {
@@ -335,9 +388,50 @@ void Remove(uint32_t unit) {
     SetCount(m.count - 1);
 }
 
+constexpr int kSortFrom = 2000;  // units
+// A float as a number that compares as it does; both zeros are the same.
+uint32_t InOrder(float value) {
+    const uint32_t bits = std::bit_cast<uint32_t>(value);
+    return bits == 0x80000000u ? bits : bits ^ (uint32_t(int32_t(bits) >> 31) | 0x80000000u);
+}
+
+// What the exchanges of neighbours in Calc come to: both lists in order, equal places as they were, and all that points from one to the
+// other. The first of the low points that belong to a high point or a later one (minLowPoint) is the smallest from there on.
+void SortPoints() {
+    Manager& m = g_mgr;
+    const size_t count = size_t(m.count);
+    static std::vector<uint64_t> order;
+    static std::vector<HighPoint> high;
+    static std::vector<LowPoint> low;
+    static std::vector<int> toHigh, toLow;
+    order.resize(count); toHigh.resize(count); toLow.resize(count);
+    high.assign(m.high.begin(), m.high.begin() + m.count);
+    low.assign(m.low.begin(), m.low.begin() + m.count);
+    for (size_t i = 0; i < count; ++i) order[i] = uint64_t(InOrder(high[i].z)) << 32 | uint32_t(i);
+    std::sort(order.begin(), order.end());
+    for (size_t i = 0; i < count; ++i) m.high[i] = high[uint32_t(order[i])], toHigh[uint32_t(order[i])] = int(i);
+    for (size_t i = 0; i < count; ++i) order[i] = uint64_t(InOrder(low[i].z)) << 32 | uint32_t(i);
+    std::sort(order.begin(), order.end());
+    for (size_t i = 0; i < count; ++i) m.low[i] = low[uint32_t(order[i])], toLow[uint32_t(order[i])] = int(i);
+    for (size_t i = 0; i < count; ++i) {
+        LowPoint& l = m.low[i];
+        l.highPoint = toHigh[size_t(l.highPoint)];
+        WPoint(Unit(l.unitId) + kULow, int(i));
+        WPoint(Unit(l.unitId) + kUHigh, l.highPoint);
+    }
+    int first = m.count;
+    for (size_t i = count; i-- > 0;) {
+        HighPoint& h = m.high[i];
+        h.lowPoint = toLow[size_t(h.lowPoint)];
+        h.minLowPoint = first = std::min(first, h.lowPoint);
+    }
+}
+
 void Calc() {
     Manager& m = g_mgr;
     Clear();
+    ++g_indexVersion;
+    m.noPlace = false;
     int active = 0;
     for (uint32_t id = 0; id < kMaxUnits && m.count > 0; ++id) {
         const uint32_t unit = Unit(int(id));
@@ -355,6 +449,10 @@ void Calc() {
         }
         if (++active >= m.count) break;
     }
+    for (int i = 0; i < m.count; ++i) m.noPlace |= NotANumber(m.high[i].z) || NotANumber(m.low[i].z);
+
+    // With thousands of karts on one course each passes dozens of others in a step.
+    if (m.count >= kSortFrom && !m.noPlace) return SortPoints();
 
     for (int i = 1; i < m.count; ++i) {
         for (int j = i; j >= 1 && m.high[j - 1].z > m.high[j].z; --j) {
@@ -428,30 +526,43 @@ void SearchUnit(uint32_t unit, uint32_t flag) {
         W32(m.guest + kCacheFlag, flag);
     }
 
-    while (highIdx > 0 && m.high[highIdx - 1].z >= lowZ) --highIdx;
-    while (lowIdx < maxIdx && m.low[lowIdx + 1].z <= highZ) ++lowIdx;
+    if (m.noPlace) {
+        while (highIdx > 0 && m.high[highIdx - 1].z >= lowZ) --highIdx;
+        while (lowIdx < maxIdx && m.low[lowIdx + 1].z <= highZ) ++lowIdx;
+    } else {
+        const auto high = m.high.begin();
+        highIdx = int(std::lower_bound(high, high + highIdx, lowZ, [](const HighPoint& p, float z) { return p.z < z; }) - high);
+        const auto low = m.low.begin();
+        lowIdx = int(std::upper_bound(low + lowIdx, low + maxIdx + 1, highZ, [](float z, const LowPoint& p) { return z < p.z; }) - low) - 1;
+    }
     const int minLow = m.high[highIdx].minLowPoint;
-    const uint8_t* const farKarts = FarPairs_Units(uint32_t(UnitId(unit)));  // not looked at from such a kart
-    uint32_t leftOut = 0;
+    // False: enough.
+    const auto look = [&](const LowPoint& l) {
+        if (l.highPoint < highIdx) return true;
+        const uint32_t other = Unit(l.unitId);
+        if (RF(other + kUXMax) < xMin || RF(other + kUXMin) > xMax) return true;
+        const uint32_t oflag = R32(other + kUFlag);
+        if ((oflag & flag) == 0 || (oflag & kFlagIntangible) != 0) return true;
+        const float r = RF(other + kURadius);
+        const uint32_t opos = R32(other + kUPos);
+        const float ox = RF(opos), oz = RF(opos + 8);
+        if (oz + r < zLow || oz - r > zHigh) return true;
+        if (ox + r < xLow || ox - r > xHigh) return true;
+        AddResult(other);
+        return ResultCount() != int(kMaxUnits);
+    };
+    if (const uint8_t* const farKarts = FarPairs_Units(uint32_t(UnitId(unit)))) {  // such karts are not looked at from this one
+        const std::vector<int>& solid = SolidLowPoints(farKarts);
+        size_t at = size_t(std::upper_bound(solid.begin(), solid.end(), lowIdx) - solid.begin());
+        const size_t last = at;
+        while (at > 0 && solid[at - 1] >= minLow && look(m.low[size_t(solid[at - 1])])) --at;
+        FarPairs_LeftOut(uint32_t(std::max(0, lowIdx - minLow + 1 - int(last - at))));
+        return;
+    }
     for (; lowIdx >= minLow; --lowIdx) {
-        const LowPoint& l = m.low[lowIdx];
-        if (l.highPoint >= highIdx && lowIdx != origLow) {
-            if (farKarts && farKarts[l.unitId]) { ++leftOut; continue; }
-            const uint32_t other = Unit(l.unitId);
-            if (RF(other + kUXMax) < xMin || RF(other + kUXMin) > xMax) continue;
-            const uint32_t oflag = R32(other + kUFlag);
-            if ((oflag & flag) == 0 || (oflag & kFlagIntangible) != 0) continue;
-            const float r = RF(other + kURadius);
-            const uint32_t opos = R32(other + kUPos);
-            const float ox = RF(opos), oz = RF(opos + 8);
-            if (oz + r < zLow || oz - r > zHigh) continue;
-            if (ox + r < xLow || ox - r > xHigh) continue;
-            AddResult(other);
-            if (ResultCount() == int(kMaxUnits)) break;
-        }
+        if (lowIdx != origLow && !look(m.low[lowIdx])) break;
         if (lowIdx == 0) break;
     }
-    if (leftOut) FarPairs_LeftOut(leftOut);
 }
 
 void SearchSphere(float radius, uint32_t posAddr, uint32_t flag) {
@@ -484,18 +595,26 @@ void SearchSphere(float radius, uint32_t posAddr, uint32_t flag) {
         i = (i + 1) / 2;
     }
     const int minLow = m.high[highIdx].minLowPoint;
-    for (; lowIdx >= minLow; --lowIdx) {
-        const LowPoint& l = m.low[lowIdx];
-        if (l.highPoint >= highIdx) {
-            const uint32_t unit = Unit(l.unitId);
-            if (RF(unit + kUXMax) < xLow || RF(unit + kUXMin) > xHigh) continue;
-            const uint32_t uflag = R32(unit + kUFlag);
-            if ((uflag & flag) == 0 || (uflag & kFlagIntangible) != 0) continue;
-            AddResult(unit);
-            if (ResultCount() == int(kMaxUnits)) break;
-        }
-        if (lowIdx == 0) break;
+    // False: enough.
+    const auto look = [&](const LowPoint& l) {
+        if (l.highPoint < highIdx) return true;
+        const uint32_t unit = Unit(l.unitId);
+        if (RF(unit + kUXMax) < xLow || RF(unit + kUXMin) > xHigh) return true;
+        const uint32_t uflag = R32(unit + kUFlag);
+        if ((uflag & flag) == 0 || (uflag & kFlagIntangible) != 0) return true;
+        AddResult(unit);
+        return ResultCount() != int(kMaxUnits);
+    };
+    // The computer drivers look for items and course objects round them, each several times a step: past all the karts.
+    // A flag of more than the kinds may still mean a kart, and past the last point lies one that was left there: as the game has it.
+    if ((flag & (0xFFFFFF00u | kIteratorFlags[0])) == 0 && m.count > 64) {
+        const std::vector<int>& others = OtherLowPoints();
+        if (lowIdx == m.count && lowIdx >= minLow && !look(m.low[size_t(lowIdx)])) return;
+        for (size_t at = size_t(std::upper_bound(others.begin(), others.end(), lowIdx) - others.begin()); at > 0 && others[at - 1] >= minLow; --at)
+            if (!look(m.low[size_t(others[at - 1])])) break;
+        return;
     }
+    for (; lowIdx >= minLow && look(m.low[lowIdx]); --lowIdx) {}
 }
 
 } // namespace
@@ -543,7 +662,21 @@ void EntityManager_KartPairs(const std::vector<uint32_t>& units, std::vector<std
         boxes.push_back({RF(unit + kUXMin), RF(unit + kUXMax), l.z, m.high[l.highPoint].z, kart, FarPairs_Units(uint32_t(l.unitId)) != nullptr,
                          kart < 0 && (flag & kIteratorFlags[1]) != 0 ? R32(unit + kUData) : 0});
     }
-    std::sort(boxes.begin(), boxes.end(), [](const Box& a, const Box& b) { return a.x0 < b.x0; });
+    // Both searches below stop looking at a box where it ends, so none may begin nowhere: such a box is everywhere.
+    for (Box& b : boxes) {
+        const auto number = [](float f) { return (std::bit_cast<uint32_t>(f) & 0x7F800000) != 0x7F800000; };  // -ffast-math has no isnan
+        if (!number(b.x0) || !number(b.x1)) b.x0 = -1e30f, b.x1 = 1e30f;
+        if (!number(b.z0) || !number(b.z1)) b.z0 = -1e30f, b.z1 = 1e30f;
+    }
+    // In the order they begin, by a number of 8 bytes each: for 10,000 racers a third of the time of sorting the boxes themselves.
+    static std::vector<uint64_t> order;
+    static std::vector<Box> sorted;
+    order.resize(boxes.size());
+    for (size_t i = 0; i < boxes.size(); ++i) order[i] = uint64_t(InOrder(boxes[i].x0)) << 32 | uint32_t(i);
+    std::sort(order.begin(), order.end());
+    sorted.resize(boxes.size());
+    for (size_t i = 0; i < order.size(); ++i) sorted[i] = boxes[uint32_t(order[i])];
+    boxes.swap(sorted);
     // Boxes that may still overlap the next ones; karts that pass through each other apart, as there can be thousands in one heap.
     static std::vector<uint32_t> open[2];
     open[0].clear();
@@ -639,6 +772,7 @@ extern "C" void EntityManager_GetNext_80785d8c(CpuContext* ctx) {
     if (!Ours(ctx->gpr[3])) { MKW_GUEST_NEXT(80785D8C)(ctx); return; }
     ctx->gpr[3] = GetNext(0);
 }
+MKW_NATIVE_KEEPS_FPRS(EntityManager_GetNext_80785d8c);
 REGISTER_NATIVE_WRAPPER_AS(0x80785D8C, EntityManager_GetNext_80785d8c, "EntityManager_GetNext_80785d8c");
 
 // GetNextObj (items)
@@ -646,6 +780,7 @@ extern "C" void EntityManager_GetNext_80785df4(CpuContext* ctx) {
     if (!Ours(ctx->gpr[3])) { MKW_GUEST_NEXT(80785DF4)(ctx); return; }
     ctx->gpr[3] = GetNext(1);
 }
+MKW_NATIVE_KEEPS_FPRS(EntityManager_GetNext_80785df4);
 REGISTER_NATIVE_WRAPPER_AS(0x80785DF4, EntityManager_GetNext_80785df4, "EntityManager_GetNext_80785df4");
 
 // GetNextObjectCollidable
@@ -713,6 +848,7 @@ extern "C" void EntityManager_PrepareFromEntity_80786774(CpuContext* ctx) {
     SearchUnit(ctx->gpr[4], ctx->gpr[5]);
     ResetIterators();
 }
+MKW_NATIVE_KEEPS_FPRS(EntityManager_PrepareFromEntity_80786774);
 REGISTER_NATIVE_WRAPPER_AS(0x80786774, EntityManager_PrepareFromEntity_80786774, "EntityManager_PrepareFromEntity_80786774");
 
 extern "C" void EntityManager_PrepareFromSphere_80786b14(CpuContext* ctx) {
@@ -720,4 +856,5 @@ extern "C" void EntityManager_PrepareFromSphere_80786b14(CpuContext* ctx) {
     SearchSphere(float(ctx->fpr[1].d), ctx->gpr[4], ctx->gpr[5]);
     ResetIterators();
 }
+MKW_NATIVE_KEEPS_FPRS(EntityManager_PrepareFromSphere_80786b14);
 REGISTER_NATIVE_WRAPPER_AS(0x80786B14, EntityManager_PrepareFromSphere_80786b14, "EntityManager_PrepareFromSphere_80786b14");

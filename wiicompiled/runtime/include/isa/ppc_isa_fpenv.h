@@ -11,7 +11,7 @@
 // register's flush-to-zero bit(s) wherever FPSCR can change (PPC_Mtfs*, fiber context switches,
 // CpuContextScope), making per-op flushes free. Accepted deviations (same trade Dolphin makes):
 // flush-to-zero also flushes double denormals unlike real NI, and a pre-round-flush edge near
-// FLT_MIN rounds via cvtsd2ss (or its AArch64 equivalent) instead.
+// FLT_MIN rounds via cvtsd2ss (or its AArch64 equivalent) instead. AArch64 flushes before it rounds and has no such edge.
 #if defined(__x86_64__) || defined(_M_X64)
 // MXCSR: FTZ (bit 15, flushes arithmetic *output* denormals) and DAZ (bit 6, treats denormal
 // *inputs* as zero) are two separate bits on x86; both are set/cleared together here.

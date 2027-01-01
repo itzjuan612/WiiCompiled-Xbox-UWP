@@ -626,6 +626,12 @@ int CheckForce25Bit()
 
 int CheckNiRecheck()
 {
+    // AArch64 finds a tiny result before it rounds: FLT_MIN is always a true one there (CheckTinyConversion).
+#if defined(__aarch64__) && !__FINITE_MATH_ONLY__
+    constexpr bool minNeedsGeneric = false;
+#else
+    constexpr bool minNeedsGeneric = true;
+#endif
     for (uint32_t sign : {0u, 0x80000000u}) {
         for (uint32_t bits : {0u, 1u, 0x007FFFFFu, 0x00800000u, 0x00800001u,
                               0x7F800000u, 0x7F800001u, 0x7FFFFFFFu}) {
@@ -634,11 +640,37 @@ int CheckNiRecheck()
             if (PpcSingleIsSubnormalInline(sign | bits) != (bits > 0 && bits < 0x00800000u) ||
                 PpcNeedsNiRecheckInline(value) != (bits > 0 && bits <= 0x00800000u) ||
                 PpcSingleResultNeedsGenericInline<false>(value) != nan ||
-                PpcSingleResultNeedsGenericInline<true>(value) != (nan || bits == 0x00800000u))
+                PpcSingleResultNeedsGenericInline<true>(value) != (nan || (minNeedsGeneric && bits == 0x00800000u)))
                 return 1;
         }
     }
     return 0;
+}
+
+// Doubles on both sides of FLT_MIN and of the smallest subnormal: the short conversion against the exact one.
+int CheckTinyConversion()
+{
+    int failures = 0;
+    const auto check = [&](uint64_t bits) {
+        const double value = PpcBitCastToDoubleInline(bits);
+        const uint32_t actual = PpcBitCastToU32Inline(PpcForceSingleValueInline(value));
+        const uint32_t expected = PpcBitCastToU32Inline(PpcForceSingleValueExactInline(value));
+        if (actual != expected && failures++ < 8)
+            std::fprintf(stderr, "tiny conversion %016llx: %08x, not %08x\n", static_cast<unsigned long long>(bits), actual, expected);
+    };
+    uint64_t state = 0x9E3779B97F4A7C15ull;
+    for (uint64_t sign : {0ull, 1ull << 63}) {
+        for (uint64_t exponent = 870; exponent <= 900; ++exponent) {
+            for (uint64_t mantissa : {0ull, 1ull, 0x000FFFFFE0000000ull, 0x000FFFFFEFFFFFFFull, 0x000FFFFFF0000000ull,
+                                      0x000FFFFFF0000001ull, 0x000FFFFFFFFFFFFFull})
+                check(sign | (exponent << 52) | mantissa);
+            for (int i = 0; i < 20000; ++i) {
+                state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+                check(sign | (exponent << 52) | (state >> 12));
+            }
+        }
+    }
+    return failures;
 }
 
 int CheckFrsqrte()
@@ -709,6 +741,7 @@ int main()
         failures += CheckMixedChains(niActive);
         failures += CheckMixedMaddNaNs();
         failures += CheckNiRecheck();
+        failures += CheckTinyConversion();
         failures += CheckShadowStoreBits(niActive);
     }
     MkwRestoreHostMxcsr(savedControl);

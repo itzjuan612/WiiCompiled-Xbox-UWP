@@ -346,8 +346,39 @@ extern "C" void KartGate_ItemHit_807a14d4(CpuContext* ctx) {
 REGISTER_NATIVE_WRAPPER_AS(0x807A14D4, KartGate_ItemHit_807a14d4, "KartGate_ItemHit_807a14d4");
 
 // Item::Manager, from two karts that touched: goes through all thunder clouds for the one to pass on.
+// Nothing happens unless the racer in r4 has a cloud. Who has one is noted as the loop begins, and as one is passed on: only a kart that
+// touches a racer can pass one to them, and of the karts round a racer each waits for the one before it. With 100,000 solid karts each
+// touch waited for all karts before while there was a single cloud in the race: 4 s of a loop's 13 s of work.
+namespace {
+constexpr uint32_t kItemManager = 0x809C3618, kCloudArray = 0x244, kCloudCount = 0x254;  // Item::Manager*: its thunder clouds in use
+std::vector<uint8_t> g_hasCloud;    // by racer; in a parallel loop only
+std::atomic<bool> g_cloudsMoved{false};  // a cloud came in the loop in another way: every touch waits
+}
+void KartGates_NoteClouds(uint32_t karts) {
+    g_hasCloud.assign(karts, 0);
+    g_cloudsMoved = false;
+    const uint32_t manager = Memory::Read32(kItemManager);
+    if (!Memory::IsObjectRam(manager)) return;
+    const uint32_t clouds = Memory::Read32(manager + kCloudArray), count = Memory::Read32(manager + kCloudCount);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t racer = WideBytes::Read(Memory::Read32(Memory::Read32(clouds + 4 * i) + 0x1A0) + 0x18);
+        if (racer < karts) g_hasCloud[racer] = 1; else g_cloudsMoved = true;
+    }
+}
+void KartGates_NewCloud() {  // Item::Manager gives a racer one (item_limits.cpp)
+    if (KartWorkers::CurrentThread() < 0) return;
+    KartWorkers::WaitForEarlier();
+    g_cloudsMoved = true;
+}
 extern "C" void KartGate_PassCloud_8079a578(CpuContext* ctx) {
-    if (Memory::Read32(Memory::Read32(0x809C3618) + 0x254) != 0) KartWorkers::WaitForEarlier();
+    if (KartWorkers::CurrentThread() >= 0) {
+        const uint32_t from = ctx->gpr[4], to = ctx->gpr[5];
+        if (!g_cloudsMoved && from < g_hasCloud.size() && to < g_hasCloud.size()) {
+            if (g_hasCloud[from] == 0) return;
+            g_hasCloud[to] = 1;
+        }
+        if (Memory::Read32(Memory::Read32(kItemManager) + kCloudCount) != 0) KartWorkers::WaitForEarlier();
+    }
     MKW_GUEST_NEXT(8079A578)(ctx);
 }
 REGISTER_NATIVE_WRAPPER_AS(0x8079A578, KartGate_PassCloud_8079a578, "KartGate_PassCloud_8079a578");
@@ -602,6 +633,7 @@ extern "C" void KartGate_ListFloors_8081b7cc(CpuContext* ctx) {
     t_listsFloors = false;
     LeaveFloor();
 }
+MKW_NATIVE_KEEPS_FPRS(KartGate_ListFloors_8081b7cc);
 REGISTER_NATIVE_WRAPPER_AS(0x8081B7CC, KartGate_ListFloors_8081b7cc, "KartGate_ListFloors_8081b7cc");
 
 // From entity_manager.cpp: the running kart has found a floor near it and goes on to it, in a question or in UpdateKCL. Nothing else
@@ -709,4 +741,5 @@ extern "C" void KartGate_Floor_8081c958(CpuContext* ctx) {
     const FloorQuestion question(ctx, true);
     MKW_GUEST_NEXT(8081C958)(ctx);
 }
+MKW_NATIVE_KEEPS_FPRS(KartGate_Floor_8081c958);
 REGISTER_NATIVE_WRAPPER_AS(0x8081C958, KartGate_Floor_8081c958, "KartGate_Floor_8081c958");

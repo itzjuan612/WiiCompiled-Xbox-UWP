@@ -69,10 +69,11 @@ Kind Current() {
     }
     // Settings load (LocalVs::MaxRacers) runs before guest memory is mapped.
     if (!Memory::Contains(kKamekCodeSha1, 20)) return Kind::None;
+    uint32_t any = 0;
+    for (uint32_t i = 0; i < 20; i += 4) any |= Memory::Read32(kKamekCodeSha1 + i);
+    if (any == 0) return Kind::None;  // base game, or not loaded yet: decide later. LocalVs::LargeField asks thousands of times a step
     uint8_t digest[20];
-    bool any = false;
-    for (uint32_t i = 0; i < 20; ++i) any |= (digest[i] = Memory::Read8(kKamekCodeSha1 + i)) != 0;
-    if (!any) return Kind::None;  // base game, or not loaded yet: decide later
+    for (uint32_t i = 0; i < 20; ++i) digest[i] = Memory::Read8(kKamekCodeSha1 + i);
     Kind kind = Kind::Unknown;
     const char* name = nullptr;
     for (const KnownBuild& b : kKnownBuilds) {

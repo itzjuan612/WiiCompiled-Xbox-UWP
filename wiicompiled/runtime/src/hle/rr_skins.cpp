@@ -241,11 +241,14 @@ REGISTER_NATIVE_WRAPPER_AS(0x81832E24, RR_ArchiveModels2_81832e24, "RR_ArchiveMo
 // The kart path builder; r7 is the racer's kartModelsHolders element.
 extern "C" void RR_KartSkinPath_818026fc(CpuContext* ctx) {
     const uint32_t racer = ArchiveRacer(ctx->gpr[7], kArchiveModels);
-    const bool cpu = racer != ArrayOverflow::kNoArray && IsCpu(racer);
-    if (!KnownRrBuild() || racer == ArrayOverflow::kNoArray || (racer < kSkinRows && !cpu)) {
+    // The menus' vehicle files (Scene/Model/Kart/<char>-<n>-allkart.szs) come through here too, and only they use slots 0 to 3 of a menu:
+    // those are the local players' own. Who drives slot 0 to 3 of the last race says nothing about them: after a Grand Prix a computer
+    // racer can stand there, and the menu then put the player's skin on the normal vehicles, lying next to them (issue 72).
+    if (!KnownRrBuild() || racer == ArrayOverflow::kNoArray || racer < kSkinRows) {
         MKW_GUEST_NEXT(818026FC)(ctx);
         return;
     }
+    const bool cpu = IsCpu(racer);
     const uint32_t borrow = kSkinChosen + kSkinBorrowRow * kSkinCharacters;
     uint8_t saved[kSkinCharacters];
     for (uint32_t c = 0; c < kSkinCharacters; ++c) {

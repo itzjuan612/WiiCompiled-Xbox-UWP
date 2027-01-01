@@ -1,5 +1,7 @@
 # Past 255 racers: what 512 and 1000+ would take
 
+> **Old working notes.** The speeds in this file are from early test builds and no longer true. How fast each size runs today: [README](../../README.md#more-than-255-racers).
+
 Research only, 02.12.2026, branch `research-past-255` (worktree `MKW100-1K`, from main `762e2e1`,
 WiiCompiled 0.9.5). Nothing here is on main. The measurements use one diagnostic build (the byte
 tracer below) and the normal main executable.

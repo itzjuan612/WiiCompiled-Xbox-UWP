@@ -1015,6 +1015,13 @@ extern "C" void RrKoModes_RoyalePoweredHit_81809688(CpuContext* ctx) {
 }
 REGISTER_NATIVE_WRAPPER_AS(0x81809688, RrKoModes_RoyalePoweredHit_81809688, "RrKoModes_RoyalePoweredHit_81809688");
 
+bool RrKoModes::KoRace() {
+    using namespace rr_ko_detail;
+    if (!ModBuild::HasKnownRetroRewindCode()) return false;
+    const uint32_t sys = System();
+    return sys != 0 && (Memory::Read32(sys + kSysContext) & (kCtxModeKo | kCtxModeLapKo)) != 0;
+}
+
 // RaceinfoPlayer's constructor (race_laps.cpp): the laps of an offline Lap KO race past 12 racers,
 // N per lap (PlanPerLap), or 0. Retro Rewind's lap count hook (LoadCustomLapCount, at 0x805328D4)
 // has just set them from its own 12-racer plan and stored the KO-per-race setting in the manager.

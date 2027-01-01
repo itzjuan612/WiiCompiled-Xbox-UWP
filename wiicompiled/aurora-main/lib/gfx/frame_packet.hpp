@@ -231,6 +231,14 @@ struct FrameOp {
 
 using RenderPassList = std::deque<RenderPass>;
 
+// Bytes in the frame's mesh staging that go to where a racer mesh stays (see MeshRegion).
+struct MeshCopy {
+  uint32_t buffer = 0; // MeshBuffer
+  uint32_t from = 0;
+  uint32_t to = 0;
+  uint32_t size = 0;
+};
+
 struct FramePacket {
   RenderPassList renderPasses;
   std::deque<TextureCopy> textureCopies;
@@ -247,6 +255,9 @@ struct FramePacket {
   StagingRegion indices{.capacity = IndexBufferSize};
   StagingRegion storage{.capacity = StorageBufferSize};
   uint32_t storageBase = 0;
+  // Racer meshes that are new or changed.
+  StagingRegion meshes{.capacity = SIZE_MAX};
+  std::vector<MeshCopy> meshCopies;
   // Texture uploads are cut from the last buffer.
   std::vector<StagingBuffer> textureStaging;
   size_t textureStagingUsed = 0;

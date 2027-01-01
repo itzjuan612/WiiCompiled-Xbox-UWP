@@ -125,6 +125,21 @@ Not fixed, the same row lookup: the object that `ObjectsMgr::CreateInstance` cre
 reads four byte parameters per arena and player count in its init (0x8087B4D0; tables at +0x394,
 +0x470, +0x54C and +0x628 of the file). Battles of more than 12 players get out-of-row values.
 
+## Battle start places
+
+An arena has six start points for each team, given out in turn. Past 12 racers a point was taken more than once: with 160 there were up to
+14 karts on each, one inside the other. They pushed each other apart during the countdown, by thousands of units, and some over the edge.
+
+Now the first kart of a point keeps it and the others get places of their own near it (`battle_grid.cpp`). The arena's floor is walked
+outwards from all points at once, from place to place with a kart's room between them. A place counts when a kart could drive there from
+the one before and can stand there: floor on all sides, no wall, nothing that boosts it or throws it up. Every racer takes the free place nearest to its
+point, so the teams stay on their sides. In an arena too small for the field the places move closer, to half a kart's room at the least; whoever
+still has none shares one. Up to 12 racers nothing changes. The log says how many places there are and how close (`[battle-grid]`);
+`MKW100_TEST_BATTLE_STACK` starts everybody on the points as before, to compare. Respawns in a battle still use the game's own points.
+
+The place counter of Retro Rewind's battle without teams shows places past 12th too (`LocalVsRank` in `local_vs.cpp`), and past 255 racers the
+ranking no longer cuts places to a byte (`HandlePositionTracking` in `balloon_battle.cpp`).
+
 ## Results
 
 Headless, `build-logs/pr-integration/run-case.ps1` (30 minute timeout for battle: a 255-racer
@@ -185,5 +200,6 @@ Found on the way and not fixed here (none of them comes from this branch):
   survived. CPU-driven finals pass at 40, 128 and 255 racers.
 - Coin runners (`--race-battle=coin`) crashes at load with 13, 24 and 128 racers (12 works), on
   the executable from before this branch as well; with 24 racers in the code of the 0x8087B3DC
-  object (lr 0x8087C488).
+  object (lr 0x8087C488). Since 1.2.1 it always has 12 racers, whatever count is asked for
+  (`LocalVs::kCoinRacers`); the count itself stays for every other mode.
 - The four per-player-count battle parameters (see Battle length).

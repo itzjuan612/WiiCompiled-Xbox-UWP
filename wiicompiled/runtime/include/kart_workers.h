@@ -54,6 +54,8 @@ void RunAlone(uint32_t count, Work work, Around around, void* user, void (*order
 
 // From inside work: returns once every kart below the running one is done. Outside a parallel loop it returns at once.
 void WaitForEarlier(const char* who = __builtin_FUNCTION());  // who: for the statistics
+// From inside work: whether that kart is done, with all it wrote.
+bool IsDone(uint32_t kart);
 // For something karts share whose order does not matter: one kart at a time has it, from TakeTurn until EndTurn. A kart has one at a
 // time: taking another ends the first. Outside a parallel loop both do nothing. A kart that has to WaitForEarlier meanwhile gives it
 // away until then.
@@ -77,6 +79,16 @@ void SetAllowed(bool on);
 // all are done. Only for functions that write nothing but their own object, and read nothing that another object's call writes. False if
 // the karts of this race run on one thread (see KartLoops_MayShare): nothing was called.
 bool ForEachObject(CpuContext* ctx, const uint32_t* objects, uint32_t count, void (*function)(CpuContext*));
+// The same for 0 .. count - 1 and a function of ours, which sets the registers it needs. The context is the thread's own.
+// atOnce: so many in a row go to one thread. What that thread asks memory for early helps only within them: the next ones are another
+// core's.
+bool ForEachIndex(CpuContext* ctx, uint32_t count, void (*function)(CpuContext*, uint32_t index), uint32_t atOnce = 16);
+// Whether loops that mostly wait for memory (the scene's lists, the draw list, the sound sources, the lap update) go to the threads as
+// well, about 17 times a step: only from 900 racers on. Each hand-out waits for all threads it woke, which took 25 to 35 us once they
+// slept. Measured on a Ryzen 7 PRO 6850U, varied racers: no difference at 255 and 512, 1 % fewer steps a second at 640, 4.9 % more at
+// 1,024 and 8.7 % at 2,500. Between 640 and 1,024 it is not measured.
+// Tests: MKW100_TEST_SHARE_WALKS=<racers>, 1 for always. The same results either way.
+bool SharesWalks();
 
 }  // namespace KartWorkers
 

@@ -2,10 +2,12 @@
 // Expansion folder (base_skins.cpp).
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 struct CpuContext;
 
@@ -37,6 +39,27 @@ std::optional<Look> EveryoneLook(uint32_t computerRacer, uint32_t racers, uint32
 bool Everybody();   // --race-skins=cx:all
 bool HasOwnSkin();
 
+// One certain skin for each kind of computer racers (rivals.h): "fk-23" is Funky Kong number 23, as in the folder's file names.
+struct Skin {
+    uint32_t character, number;
+    uint64_t vehicles;      // the ones it is there for: bit 0 to 35
+    uint64_t wrongLight;    // of those, the ones whose simple driver model is another character's: they need the full one
+};
+const std::vector<Skin>& Skins();  // all in the folder, by character and number. Empty without one
+std::string SkinName(uint32_t character, uint32_t number);
+bool ParseSkin(std::string_view text, uint32_t& character, uint32_t& number);  // "fk-23"; "ma" is Mario too, whose files say "mr"
+// What `racers` of a field may drive with that skin. No vehicle: they keep the character's normal look, for the reason in `why`.
+struct Wearable { uint64_t vehicles = 0, full = 0; std::string why; };
+uint32_t FullDriverRoom(uint32_t field);  // how many racers may have the full driver model of a skin
+Wearable WearableOn(uint32_t character, uint32_t number, int vehicle /* -1: any */, uint32_t racers, uint32_t field, uint32_t players, uint32_t& fullRoom);
+// Who wears what in the next race: one for each computer racer from slot `first` on, skin 0 for none. Empty: nobody has a chosen skin.
+struct Worn { uint32_t character, vehicle; uint8_t skin, head /* which of the different skins, from 1 */; bool full; };
+void Wear(std::vector<Worn> racers, uint32_t first);
+bool SkinsChosen();   // this race has kinds with a skin of their own
+bool VoicesOn();      // the custom voices were read when the game started
+// A skin's head as RGBA pixels, for the F10 menu. False: there is no picture.
+bool HeadPixels(uint32_t character, uint32_t number, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba);
+
 // The folder with the custom voices (empty: not in this run), and the custom character a racer is, "fk-23", or empty (cx_voices.cpp).
 std::filesystem::path VoiceFolder();
 std::string VoiceOf(uint32_t racer);
@@ -50,6 +73,7 @@ void OnNewScene();
 // With :all, the racer wears a skin with the light driver model (kart_lod.cpp).
 bool LightDriver(uint32_t racer);
 bool FullDriver(uint32_t racer);  // one whose light driver is faulty in the file
+void OnCreateDriver(uint32_t controller, uint32_t racer);  // DriverController::CreateModelDirectors, before the game's code
 extern uint32_t g_resultRacer;  // whose results row is being filled (netplay.cpp)
 extern uint32_t g_showPicture;  // what MiiGroup::GetMiiTexObj gives while a head is set, 0 otherwise (mii_racers.cpp)
 

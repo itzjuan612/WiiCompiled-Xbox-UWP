@@ -242,6 +242,9 @@ void WaitForEarlier(const char* who) {
     l->seconds += me.wait - before;
 }
 
+// RunAlone (tests) keeps no states: there the caller waits as before.
+bool IsDone(uint32_t kart) { return g_ordered == nullptr && g_state[kart].load(std::memory_order_acquire) == State::Done; }
+
 void Run(const Plan& plan, uint32_t count, Work work, Around around, void* user, bool lastOnCaller) {
     if (count == 0) return;
     const auto from = Clock::now();

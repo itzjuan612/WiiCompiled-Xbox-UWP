@@ -366,11 +366,19 @@ set_source_files_properties(${MKW_PPC_SEMANTIC_RUNTIME_SOURCES} PROPERTIES
     SKIP_PRECOMPILE_HEADERS ON
     COMPILE_OPTIONS "${MKW_TRANSLATED_PPC_FP_OPTIONS}")
 # The start grid of big races has to come out the same to the last bit with every compiler, system and processor: fast-math rounds
-# differently on Windows and Mac, and two of 255 start places that differ by one bit make it another race. The same goes for
+# differently on Windows and Mac, and two of 255 start places that differ by one bit make it another race. The same goes for the
+# start places of big battles (battle_grid.cpp), for start_route.cpp, which chooses the route point a CPU starts towards, and for
 # race_oracle.cpp: its shortcut for the lap progress of big fields has to give what the game's own function gives.
 set_source_files_properties(
     "${CMAKE_CURRENT_LIST_DIR}/src/hle/start_grid.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/hle/battle_grid.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/hle/start_route.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/hle/race_oracle.cpp" PROPERTIES
+    SKIP_UNITY_BUILD_INCLUSION ON
+    SKIP_PRECOMPILE_HEADERS ON
+    COMPILE_OPTIONS "${MKW_TRANSLATED_PPC_FP_OPTIONS}")
+# Works out the game's collision tests again and must round as they do.
+set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/hle/kcl_prisms.cpp" PROPERTIES
     SKIP_UNITY_BUILD_INCLUSION ON
     SKIP_PRECOMPILE_HEADERS ON
     COMPILE_OPTIONS "${MKW_TRANSLATED_PPC_FP_OPTIONS}")

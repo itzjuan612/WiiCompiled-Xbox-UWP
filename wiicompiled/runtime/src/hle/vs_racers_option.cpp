@@ -535,3 +535,37 @@ extern "C" void GpClassSelect_CreateExternalControl_8083f580(CpuContext* ctx) {
     MKW_GUEST_NEXT(8083F580)(ctx);
 }
 REGISTER_NATIVE_WRAPPER_AS(0x8083F580, GpClassSelect_CreateExternalControl_8083f580, "GpClassSelect_CreateExternalControl_8083f580");
+
+// The table of trophies on a licence, on the licence page (0x805EAE94) and in the licence settings (0x805EC4E8), asks the save itself:
+// Star, Special, Leaf and Lightning Cup stay a "?" without their completion bit (14 to 29, one a cup and class), and the trophies won in
+// them are left out; so is the Mirror row. With the unlocks setting these bits are set while the table is filled, so nothing reaches the save.
+struct LicenseTableScope {
+    static constexpr uint32_t kCupWord = 0x8FFC, kCupBits = 0x3FFFC000;
+    uint32_t license = 0, cups = 0, mirror = 0;
+    explicit LicenseTableScope(uint32_t id) {
+        const uint32_t sdm = LocalVs::UnlocksEnabled() && id < 4 ? Memory::Read32(kSaveManager) : 0;
+        if (sdm == 0) return;
+        license = sdm + kLicenseBase + id * kLicenseSize;
+        cups = Memory::Read32(license + kCupWord);
+        mirror = Memory::Read32(license + kMirrorWord);
+        Memory::Write32(license + kCupWord, cups | kCupBits);
+        Memory::Write32(license + kMirrorWord, mirror | kMirrorBit);
+    }
+    ~LicenseTableScope() {
+        if (license == 0) return;
+        Memory::Write32(license + kCupWord, cups);
+        Memory::Write32(license + kMirrorWord, mirror);
+    }
+};
+
+extern "C" void LicenseButton_Fill_805eae94(CpuContext* ctx) {
+    LicenseTableScope unlock(ctx->gpr[5]);
+    MKW_GUEST_NEXT(805EAE94)(ctx);
+}
+REGISTER_NATIVE_WRAPPER_AS(0x805EAE94, LicenseButton_Fill_805eae94, "LicenseButton_Fill_805eae94");
+
+extern "C" void LicenseDisplay_Fill_805ec4e8(CpuContext* ctx) {
+    LicenseTableScope unlock(ctx->gpr[5]);
+    MKW_GUEST_NEXT(805EC4E8)(ctx);
+}
+REGISTER_NATIVE_WRAPPER_AS(0x805EC4E8, LicenseDisplay_Fill_805ec4e8, "LicenseDisplay_Fill_805ec4e8");

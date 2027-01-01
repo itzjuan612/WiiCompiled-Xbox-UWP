@@ -6,6 +6,7 @@
 #   Start-Race.cmd -Racers 255 -GiveMe bulletfirst -FromLap 1    items for you once you come over the line
 #   Start-Race.cmd -Racers 255 -Laps 15 -Chaos "knockout:30"    ten rounds, 30 seconds each
 #   Start-Race.cmd -Racers 1000 -Rivals "500 Bowser on Bowser Bike, 500 Wario on Wario Bike"    who you race against, and how many of each
+#   Start-Race.cmd -Racers 1001 -Rivals "500 fk-23 for red, 500 mr-5 for blue"    skins from your Retro Rewind or Character Expansion folder
 #   Start-Race.cmd -Surprise            another track, character and chaos each time; what else you name stays as named
 #   Start-Race.cmd -Racers 1024 -Chaos "size:300" -Save Giants    keeps that under a name, and Start-Race.cmd -Setup Giants starts it
 #   Start-Race.cmd -List                every track, character, vehicle and chaos option with its name
@@ -16,7 +17,7 @@ param(
     [string]$Track, [string]$Character, [string]$Vehicle,
     [int]$Racers = 0, [int]$Laps = 0, [string]$Start = '',        # Start: a place, 'last' or 'first'
     [ValidateSet('', 'you', 'computer')][string]$Driver = '',
-    [string]$Rivals = '',                                             # varied, standard, or '<how many> <character or any> on <vehicle or any>, ...'; 'together': each kind in one block
+    [string]$Rivals = '',                                             # varied, standard, or '<how many> <character or any> on <vehicle or any>, ...'; 'together': each kind in one block; fk-23 for a character: with that skin
     [string]$GiveMe = '', [int]$FromLap = -1,                         # items for you while you race, from this lap on (0: from the start)
     [string]$ItemOdds = '',                                           # item:times,... e.g. "bullet:3,star:0.5": more or less often from item boxes
     [string]$Chaos = '',                                              # name:number,... (-List shows them)
@@ -116,6 +117,7 @@ function Find-Vehicle([string]$text) {
 }
 # '500 Bowser on Bowser Bike, 500 any on Quacker, together' as a list of kinds (-1: any) and whether each starts in one block.
 # '1000 Mario for red, 1000 any light for green': teams, a colour each (team -1: none).
+# '500 fk-23 for red, 500 ma-5 for blue': a skin, by the character and number in the names of its files (skin 0: the normal look).
 function Read-Rivals([string]$text) {
     $kinds = @(); $together = $false; $teams = $false
     foreach ($one in ($text -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
@@ -129,12 +131,19 @@ function Read-Rivals([string]$text) {
         if ($one -notmatch '^(?:(\d+)\s*%?\s+)?(.+?)(?:\s+(?:on|in)\s+(?:the\s+)?(.+))?$') { throw "Rivals: '$one' is not like '500 Bowser on Wario Bike'." }
         $many = if ($Matches[1]) { [int]$Matches[1] } else { 1 }; $who = $Matches[2]; $what = $Matches[3]
         if ($many -lt 1 -or $many -gt 10240) { throw 'Rivals: 1 to 10240 of each.' }
-        $character = if ($who -match '^(any|anybody|all)$') { -1 } elseif ($who -match '^(?:any |all )?(light|medium|heavy|heavies)(?:weights?| ones?)?$') { -2 - [array]::IndexOf(@('light', 'medium', 'heavy'), ($Matches[1].ToLowerInvariant() -replace "ies$", "y")) } else { try { Find-Entry $characters $who 'character' } catch { if ($who -notmatch 's$') { throw }; Find-Entry $characters $who.TrimEnd('s') 'character' } }
+        $skin = 0
+        $character = if ($who -match '^([a-z]{2,3})-(\d{1,3})s?$') {
+            $code = $Matches[1].ToLowerInvariant(); $skin = [int]$Matches[2]; if ($code -eq 'ma') { $code = 'mr' }  # Mario's files say mr
+            $found = [array]::IndexOf($short, $code)
+            if ($found -lt 0) { throw "Rivals: no character '$code' for the skin '$who'. They are: $($short -join ' ')." }
+            if ($skin -lt 1 -or $skin -gt 100) { throw "Rivals: skins have the numbers 1 to 100, not '$who'." }
+            $found
+        } elseif ($who -match '^(any|anybody|all)$') { -1 } elseif ($who -match '^(?:any |all )?(light|medium|heavy|heavies)(?:weights?| ones?)?$') { -2 - [array]::IndexOf(@('light', 'medium', 'heavy'), ($Matches[1].ToLowerInvariant() -replace "ies$", "y")) } else { try { Find-Entry $characters $who 'character' } catch { if ($who -notmatch 's$') { throw }; Find-Entry $characters $who.TrimEnd('s') 'character' } }
         $vehicle = if (!$what -or $what -match '^(any|anything|all)$') { -1 } else { Find-Vehicle $what }
         if (!$AnyVehicle -and $character -ne -1 -and $vehicle -ge 0 -and $vehicle % 3 -ne (Get-Weight $character)) {
             throw "$(Get-Who $character) is $($classes[(Get-Weight $character)]) and cannot drive the $($vehicleNames[$vehicle]) ($($classes[$vehicle % 3]))."
         }
-        $kinds += [pscustomobject]@{ many = $many; character = $character; vehicle = $vehicle; team = $team }
+        $kinds += [pscustomobject]@{ many = $many; character = $character; vehicle = $vehicle; team = $team; skin = $skin }
     }
     if ($teams) {
         foreach ($k in $kinds) { if ($k.team -lt 0) { $k.team = @(@($teamOrder | Where-Object { @($kinds.team) -notcontains $_ }) + 0)[0] } }
@@ -142,9 +151,56 @@ function Read-Rivals([string]$text) {
     if (!$kinds.Count -or $kinds.Count -gt 12) { throw "Rivals: 'varied', 'standard', or 1 to 12 kinds like '500 Bowser on Bowser Bike, 500 Wario on Wario Bike'." }
     [pscustomobject]@{ kinds = $kinds; together = $together }
 }
+function Get-Skin($kind) { if ($kind.skin) { "$($short[$kind.character])-$($kind.skin)" } }
+# The skins in the player's folder: 'fk-23' -> the vehicles it is there for. Which folder: as the game chooses it (runtime/src/hle/base_skins.cpp).
+function Get-LooksFolder([string]$which) {
+    $name = @{ rr = 'play-rr'; cx = 'play-rr-cx' }[$which]; $key = @{ rr = 'skins_retro_rewind'; cx = 'skins_character_expansion' }[$which]
+    foreach ($file in 'UserData\Config.toml', 'Config.toml') {
+        $path = Join-Path $stage $file
+        if (!(Test-Path $path)) { continue }
+        $line = Select-String -Path $path -Pattern "^\s*$key\s*=\s*[`"'](.+?)[`"']" | Select-Object -First 1
+        if (!$line) { continue }
+        $base = $line.Matches[0].Groups[1].Value -replace '\\\\', '\'
+        if (![IO.Path]::IsPathRooted($base)) { $base = Join-Path (Split-Path -Parent $path) $base }
+        foreach ($in in 'RetroRewind6\Character', 'Character', '') { $at = [IO.Path]::Combine($base, $in); if (Test-Path -LiteralPath $at -PathType Container) { return $at } }  # Join-Path stops at a drive that is not there
+        return
+    }
+    foreach ($folder in @(Get-ChildItem (Split-Path -Parent $stage) -Directory -Filter "$name*" | Where-Object { $_.Name -eq $name -or $_.Name -like "$name-*" } | Sort-Object { $_.Name -ne $name }, Name)) {
+        foreach ($in in 'RetroRewind6\Character', 'Character') { $at = Join-Path $folder.FullName $in; if (Test-Path $at -PathType Container) { return $at } }
+    }
+}
+$vehicleCodes = 0..35 | ForEach-Object { 'sml'[$_ % 3] + ('df', 'a', 'b', 'c', 'd', 'e')[[Math]::Floor($_ % 18 / 3)] + $(if ($_ -lt 18) { '_kart' } else { '_bike' }) }
+$skinLists = @{}
+function Get-Skins {
+    $which = if ($c.looks -eq 'rr') { 'rr' } elseif ($c.looks -ne 'usual' -or (Get-LooksFolder 'cx')) { 'cx' } else { 'rr' }
+    if (!$skinLists.ContainsKey($which)) {
+        $all = @{}; $folder = Get-LooksFolder $which
+        if ($folder) {
+            foreach ($file in [IO.Directory]::GetFiles($folder, '*.szs')) {
+                if ([IO.Path]::GetFileName($file) -notmatch '^([a-z_]+)-([a-z]+-\d+)\.szs$') { continue }
+                $v = [array]::IndexOf($vehicleCodes, $Matches[1]); if ($v -lt 0) { continue }
+                if (!$all.ContainsKey($Matches[2])) { $all[$Matches[2]] = New-Object Collections.Generic.List[int] }
+                $all[$Matches[2]].Add($v)
+            }
+        }
+        $skinLists[$which] = $all
+    }
+    $skinLists[$which]
+}
+# What will not go as wished with the skins of a mix, in sentences. The race starts all the same: those racers have their normal look.
+function Get-SkinTrouble($mix) {
+    $with = @($mix.kinds | Where-Object { $_.skin }); if (!$with.Count) { return }
+    $there = Get-Skins
+    if (!$there.Count) { return 'No Retro Rewind or Character Expansion folder next to the game: the racers with a skin have their normal look.' }
+    foreach ($k in $with) {
+        $name = Get-Skin $k
+        if (!$there.ContainsKey($name)) { "Your folder has no $($name): these racers have their normal look." }
+        elseif ($k.vehicle -ge 0 -and !$there[$name].Contains($k.vehicle)) { "$name is not there for the $($vehicleNames[$k.vehicle]): these racers have their normal look." }
+    }
+}
 function Write-Rivals($mix) {
     $t = @($mix.kinds | ForEach-Object {
-        "$($_.many) $(Get-Who $_.character)$(if ($_.vehicle -ge 0) { " on $($vehicles[$_.vehicle])" })$(if ($_.team -ge 0) { " for $($teamColours[$_.team])" })" })
+        "$($_.many) $(if ($_.skin) { Get-Skin $_ } else { Get-Who $_.character })$(if ($_.vehicle -ge 0) { " on $($vehicles[$_.vehicle])" })$(if ($_.team -ge 0) { " for $($teamColours[$_.team])" })" })
     if ($mix.together) { $t += 'together' }
     $t -join ', '
 }
@@ -153,7 +209,7 @@ function Count-Rivals($mix, [int]$racers) {
     $all = ($mix.kinds | Measure-Object many -Sum).Sum; $left = $racers; $i = 0
     $t = @($mix.kinds | ForEach-Object { $n = [Math]::Floor($_.many * $racers / $all); $left -= $n; [pscustomobject]@{ at = $i++; n = $n; cut = ($_.many * $racers) % $all; kind = $_ } })
     foreach ($k in ($t | Sort-Object @{ Expression = 'cut'; Descending = $true }, at)) { if ($left -gt 0) { $k.n++; $left-- } }
-    ($t | ForEach-Object { "$($_.n) $(if ($_.kind.character -eq -1) { 'of any character' } else { Get-Who $_.kind.character })$(if ($_.kind.vehicle -ge 0) { " on $($vehicleNames[$_.kind.vehicle])" })$(if ($_.kind.team -ge 0) { " ($($teamColours[$_.kind.team]))" })" }) -join ', '
+    ($t | ForEach-Object { "$($_.n) $(if ($_.kind.character -eq -1) { 'of any character' } else { Get-Who $_.kind.character })$(if ($_.kind.skin) { " $(Get-Skin $_.kind)" })$(if ($_.kind.vehicle -ge 0) { " on $($vehicleNames[$_.kind.vehicle])" })$(if ($_.kind.team -ge 0) { " ($($teamColours[$_.kind.team]))" })" }) -join ', '
 }
 
 if ($List) {
@@ -249,7 +305,7 @@ function Get-Options {
     if ($c.driver -eq 'computer') { $o += '--race-cpu' }
     if ($c.rivals -notin 'varied', 'standard') {
         $mix = Read-Rivals $c.rivals; $id = { param($n) if ($n -le -2) { ('light', 'medium', 'heavy')[-2 - $n] } elseif ($n -lt 0) { 'any' } else { "$n" } }
-        $t = @($mix.kinds | ForEach-Object { "$(& $id $_.character):$(& $id $_.vehicle):$($_.many)$(if ($_.team -ge 0) { ":$($_.team + 1)" })" }); if ($mix.together) { $t += 'together' }
+        $t = @($mix.kinds | ForEach-Object { "$(if ($_.skin) { Get-Skin $_ } else { & $id $_.character }):$(& $id $_.vehicle):$($_.many)$(if ($_.team -ge 0) { ":$($_.team + 1)" })" }); if ($mix.together) { $t += 'together' }
         $o += "--race-rivals=$($t -join ',')"
         if (@($mix.kinds.team | Select-Object -Unique).Count -gt 1) {
             if ($c.racers -le 12) { throw 'Teams of your own need more than 12 racers.' }
@@ -312,6 +368,7 @@ function Get-Unknown([string[]]$o) {
     foreach ($one in $o) {
         $name, $value = $one -split '=', 2; $names = @($name)
         if ($name -eq '--chaos') { $names += @($value -split ',' | ForEach-Object { ($_ -split ':')[0] }) }
+        if ($name -eq '--race-rivals' -and $value -match '[a-z]-\d') { $names += "a skin by its files' name" }  # in the game's own list of what goes there
         $names | Where-Object { $text.IndexOf($_, [StringComparison]::Ordinal) -lt 0 }
     }
 }
@@ -323,6 +380,7 @@ function Start-Game {
         if (!$window) { Write-Host $say; exit 1 }
         if ([Windows.Forms.MessageBox]::Show("$say`n`nStart anyway?", 'MKW100', 'YesNo', 'Warning') -ne 'Yes') { return $false }
     }
+    if (!$window -and $c.rivals -notin 'varied', 'standard') { Get-SkinTrouble (Read-Rivals $c.rivals) | ForEach-Object { Write-Host $_ } }
     if ($ShowCommand) { Write-Host "$(Split-Path -Leaf $Game) $($o -join ' ')"; return $true }
     if ((Test-Path (Split-Path -Parent $memory))) { $c | ConvertTo-Json | Set-Content $memory -Encoding utf8 }
     [void](Start-Process $Game -WorkingDirectory $stage -ArgumentList $o)
@@ -425,7 +483,7 @@ function Set-Note {
     $n = [int]$bRacers.Value; $lines = @()
     if ($n -gt 4096) { $lines += 'More than 4096 racers: a race takes hours on most PCs and needs a lot of memory. A recorded video still runs at full speed.' }
     elseif ($n -gt 255) { $lines += 'More than 255 racers: the race runs in slow motion on most PCs. A recorded video still runs at full speed.' }
-    if ($bRivals.SelectedIndex -eq 2 -and $script:mix -and $n -gt 1) { $lines += "Against you: $(Count-Rivals (Read-Rivals $script:mix) ($n - 1))." }
+    if ($bRivals.SelectedIndex -eq 2 -and $script:mix -and $n -gt 1) { $lines += "Against you: $(Count-Rivals (Read-Rivals $script:mix) ($n - 1))."; $c.looks = $looksOf[$bLooks.SelectedIndex][0]; $lines += @(Get-SkinTrouble (Read-Rivals $script:mix)) }
     if ($bChaos['knockout_lap'].Checked -and $n -gt 1) {  # as Knockout::PlanLaps
         $out = [int]$bChaos['knockout_lap_racers'].Value
         if ($out) { $out = [Math]::Max($out, [int][Math]::Ceiling(($n - 1) / 99)); $lines += "Lap KO: $out out after each lap, $([int][Math]::Ceiling(($n - 1) / $out)) laps whatever Laps says." }
@@ -472,25 +530,35 @@ function Show-Choices {
 function Get-Picked($list) { if ($list.SelectedIndex -gt $characters.Count) { $characters.Count - 1 - $list.SelectedIndex } else { $list.SelectedIndex - 1 } }  # -1: any, -2 to -4: any of a weight
 function New-RivalsWindow {
     $w = New-Object Windows.Forms.Form -Property @{ Text = 'The other racers'; ClientSize = '760,392'; FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false; StartPosition = 'CenterParent'; Font = $f.Font }
-    $w.Controls.Add((New-Object Windows.Forms.Label -Property @{ Location = '16,12'; Size = '728,44'; Text = 'How many of each. They fill the whole field: 1 and 1 is half and half. Same colour, same team (more than 12 racers). You are in the team with your character, else in the first.' }))
-    $mix = try { Read-Rivals $script:mix } catch { [pscustomobject]@{ kinds = @([pscustomobject]@{ many = 1; character = 3; vehicle = 23; team = -1 }, [pscustomobject]@{ many = 1; character = 11; vehicle = 26; team = -1 }); together = $false } }
+    $w.Controls.Add((New-Object Windows.Forms.Label -Property @{ Location = '16,6'; Size = '728,50'; Text = 'How many of each. They fill the whole field: 1 and 1 is half and half. Same colour, same team (more than 12 racers). You are in the team with your character, else in the first. The looks are the skins in your Retro Rewind or Character Expansion folder.' }))
+    $mix = try { Read-Rivals $script:mix } catch { [pscustomobject]@{ kinds = @([pscustomobject]@{ many = 1; character = 3; vehicle = 23; team = -1; skin = 0 }, [pscustomobject]@{ many = 1; character = 11; vehicle = 26; team = -1; skin = 0 }); together = $false } }
+    $there = Get-Skins
     $rows = foreach ($i in 0..([Math]::Max(8, $mix.kinds.Count) - 1)) {
-        $y = 60 + 32 * $i; $kind = if ($i -lt $mix.kinds.Count) { $mix.kinds[$i] } else { [pscustomobject]@{ many = 0; character = -1; vehicle = -1; team = -1 } }
+        $y = 60 + 32 * $i; $kind = if ($i -lt $mix.kinds.Count) { $mix.kinds[$i] } else { [pscustomobject]@{ many = 0; character = -1; vehicle = -1; team = -1; skin = 0 } }
         $many = New-Object Windows.Forms.NumericUpDown -Property @{ Minimum = 0; Maximum = 10240; Location = "16,$y"; Width = 80; Value = $kind.many }
         $who = New-List (@('Any character') + $characters + @('Any light one', 'Any medium one', 'Any heavy one')); $who.Location = "106,$y"; $who.Width = 190; $who.SelectedIndex = $(if ($kind.character -le -2) { $characters.Count - 1 - $kind.character } else { $kind.character + 1 })
-        $what = New-List @(); $what.Location = "306,$y"; $what.Width = 318
+        $what = New-List @(); $what.Location = "306,$y"; $what.Width = 226; $what.DropDownWidth = 318
+        $look = New-List @(); $look.Location = "542,$y"; $look.Width = 82; $look.Enabled = $there.Count -gt 0 -or $kind.skin
         $side = New-List (@('No team') + $teamColours); $side.Location = "634,$y"; $side.Width = 110; $side.SelectedIndex = $kind.team + 1
-        $row = [pscustomobject]@{ many = $many; who = $who; what = $what; side = $side; ids = @() }
+        $row = [pscustomobject]@{ many = $many; who = $who; what = $what; side = $side; look = $look; there = $there; ids = @(); busy = $false }
         $fill = {
-            param($r, [int]$pick) $size = Get-Weight (Get-Picked $r.who)
-            $r.ids = @(-1) + @(0..35 | Where-Object { $size -lt 0 -or $_ % 3 -eq $size }); $r.what.Items.Clear()
+            param($r, [int]$pick, [string]$skin) $who = Get-Picked $r.who; $size = Get-Weight $who
+            $names = @(if ($who -ge 0) { $r.there.Keys | Where-Object { $_ -like "$($short[$who])-*" } | Sort-Object { [int]($_ -split '-')[1] } })
+            if ($skin -and $names -notcontains $skin) { $names += $skin }  # one that is not in the folder now stays as it is
+            $r.busy = $true
+            $r.look.Items.Clear(); [void]$r.look.Items.Add('Usual'); foreach ($one in $names) { [void]$r.look.Items.Add($one) }
+            $r.look.SelectedIndex = [Math]::Max($r.look.Items.IndexOf($skin), 0)
+            $drives = @(if ($skin -and $r.there.ContainsKey($skin)) { $r.there[$skin] })  # @(): one vehicle is a list too
+            $r.ids = @(-1) + @(0..35 | Where-Object { ($size -lt 0 -or $_ % 3 -eq $size) -and (!$drives.Count -or $drives -contains $_) }); $r.what.Items.Clear()
             foreach ($id in $r.ids) { [void]$r.what.Items.Add($(if ($id -lt 0) { 'Any vehicle' } else { $vehicleNames[$id] })) }
             $r.what.SelectedIndex = [Math]::Max([array]::IndexOf($r.ids, $pick), 0)
+            $r.busy = $false
         }
-        & $fill $row $kind.vehicle
-        $who.Tag = @{ row = $row; fill = $fill }
-        $who.add_SelectedIndexChanged({ $t = $this.Tag; & $t.fill $t.row $t.row.ids[$t.row.what.SelectedIndex]; if ($t.row.many.Value -eq 0) { $t.row.many.Value = 1 } })
-        $w.Controls.AddRange(@($many, $who, $what, $side)); $row
+        & $fill $row $kind.vehicle "$(Get-Skin $kind)"
+        $who.Tag = $look.Tag = @{ row = $row; fill = $fill }
+        $look.add_SelectedIndexChanged({ $t = $this.Tag; if (!$t.row.busy) { & $t.fill $t.row $t.row.ids[$t.row.what.SelectedIndex] $(if ($this.SelectedIndex -gt 0) { "$($this.SelectedItem)" }) } })
+        $who.add_SelectedIndexChanged({ $t = $this.Tag; & $t.fill $t.row $t.row.ids[$t.row.what.SelectedIndex] ''; if ($t.row.many.Value -eq 0) { $t.row.many.Value = 1 } })
+        $w.Controls.AddRange(@($many, $who, $what, $look, $side)); $row
     }
     $y = 60 + 32 * @($rows).Count + 6
     $block = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Each kind starts together, the first in front'; Location = "16,$y"; Size = '380,28'; Checked = $mix.together }
@@ -500,11 +568,12 @@ function New-RivalsWindow {
     [pscustomobject]@{ form = $w; rows = @($rows); block = $block }
 }
 function Read-RivalsWindow($w) {
-    $kinds = @($w.rows | Where-Object { $_.many.Value -gt 0 } | ForEach-Object { [pscustomobject]@{ many = [int]$_.many.Value; character = Get-Picked $_.who; vehicle = $_.ids[$_.what.SelectedIndex]; team = $_.side.SelectedIndex - 1 } })
+    $kinds = @($w.rows | Where-Object { $_.many.Value -gt 0 } | ForEach-Object { [pscustomobject]@{ many = [int]$_.many.Value; character = Get-Picked $_.who; vehicle = $_.ids[$_.what.SelectedIndex]; team = $_.side.SelectedIndex - 1; skin = $(if ($_.look.SelectedIndex -gt 0) { [int]("$($_.look.SelectedItem)" -split '-')[1] } else { 0 }) } })
     if (@($kinds | Where-Object { $_.team -ge 0 }).Count) { foreach ($k in $kinds) { if ($k.team -lt 0) { $k.team = @(@($teamOrder | Where-Object { @($kinds.team) -notcontains $_ }) + 0)[0] } } }
     if ($kinds.Count) { Write-Rivals ([pscustomobject]@{ kinds = $kinds; together = $w.block.Checked }) }
 }
 function Select-Rivals {
+    $c.looks = $looksOf[$bLooks.SelectedIndex][0]  # the skins of the folder chosen now
     $w = New-RivalsWindow
     if ($w.form.ShowDialog($f) -eq 'OK' -and ($t = Read-RivalsWindow $w)) { $script:mix = $t }
     $w.form.Dispose(); $bRivals.SelectedIndex = if ($script:mix) { 2 } else { 0 }; Set-Note

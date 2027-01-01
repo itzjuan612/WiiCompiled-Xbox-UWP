@@ -15,7 +15,7 @@
 // All of it runs on the thread that draws ImGui, and only while the menu is open.
 namespace SettingsMenu {
 
-enum class Group : int { Race, Racers, Items, Chaos, Screen, Controls, Recording, Online, Count };
+enum class Group : int { Race, Racers, Items, Elimination, Chaos, Screen, Controls, Recording, Online, Count };
 
 enum class Kind {
     Switch,   // 0 or 1
@@ -66,7 +66,8 @@ void Bind(const std::string& key, Value value);
 
 struct Wishes { bool hide = false, quit = false; };
 Wishes Draw(const std::string& version, const std::string& build);
-void Show(Group group, const char* unfold = nullptr);  // the page to open; unfold: the key of a Fold
+inline constexpr const char* kAdvanced = "advanced";
+void Show(Group group, const char* unfold = nullptr);  // the page to open; unfold: the key of a Fold, or kAdvanced for its closed part
 void Hide();                                           // from inside a setting's draw or set: close the menu
 void Leave();                                          // the menu was closed
 bool Back();                                           // Escape: true if the menu has a use for it (a list or field is open, or a search)

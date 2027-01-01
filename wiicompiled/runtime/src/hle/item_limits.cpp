@@ -203,9 +203,9 @@ extern "C" void ItemObjProperties_ComputeCapacities_80790fb8(CpuContext* ctx) {
     gFieldRollState = kFieldRollSeed ^ BootRace::RaceNumberMix();
     if (gFieldRollState == 0) gFieldRollState = 1;  // it would stay 0
     if (kScaleItemLimits && players > kItemStockPlayers) {
-        // Everybody a custom character past 4096 racers: their models need the room (an item takes about 3 KB), and 60% of the items
+        // Everybody a custom character, or kinds with a skin of their own, past 4096 racers: their models need the room (an item takes about 3 KB), and 60% of the items
         // is still far more than are ever out at once. With only one item in the boxes the others get less anyway, below.
-        const uint32_t share = players > 4096 && BaseSkins::Everybody() && Chaos::OnlyItem() < 0 ? 60 : 100;
+        const uint32_t share = players > 4096 && (BaseSkins::Everybody() || BaseSkins::SkinsChosen()) && Chaos::OnlyItem() < 0 ? 60 : 100;
         for (uint32_t i = 0; i < kItemObjKinds; ++i) {
             const uint32_t address = kItemObjProperties + i * kItemObjStride + kItemObjLimit;
             const uint32_t stock = Memory::Read32(address);
@@ -259,6 +259,14 @@ extern "C" void ItemObjProperties_ComputeCapacities_80790fb8(CpuContext* ctx) {
     MKW_GUEST_NEXT(80790FB8)(ctx);
 }
 REGISTER_NATIVE_WRAPPER_AS(0x80790FB8, ItemObjProperties_ComputeCapacities_80790fb8, "ItemObjProperties_ComputeCapacities_80790fb8");
+
+// Item::Manager gives a racer a thunder cloud. The karts' loops keep a note of who has one.
+void KartGates_NewCloud();  // kart_gates.cpp
+extern "C" void ItemLimits_ThunderCloud_8079a298(CpuContext* ctx) {
+    KartGates_NewCloud();
+    MKW_GUEST_NEXT(8079A298)(ctx);
+}
+REGISTER_NATIVE_WRAPPER_AS(0x8079A298, ItemLimits_ThunderCloud_8079a298, "ItemLimits_ThunderCloud_8079a298");
 
 namespace {
 // ItemId (not ItemObjId): 7 blue shell, 8 lightning, 12 blooper, 13 POW.

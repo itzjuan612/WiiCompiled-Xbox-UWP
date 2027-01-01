@@ -18,6 +18,8 @@ param(
     # and stages it into play-rr-if\ instead of play-rr\. Remembered; -NoItemFeverItems turns it off.
     [string]$ItemFeverItems,
     [switch]$NoItemFeverItems,
+    # Asks for the folders -RetroRewind and -ItemFeverItems need (Play-RetroRewindItemFever.cmd does this).
+    [switch]$AskItemFeverItems,
     # Or build MKWii 8P Splitscreen (5-8 local players, with CPUs past 12) and stage it into play-ss8\:
     # the unzipped release (mkwii-8p-splitscreen-1.2.0, holding payload\mkw\Code.pul). Needs python
     # (the build makes the character pages' controls from your disc, scripts/mkw100/ss8_stage_pack.py).
@@ -73,13 +75,35 @@ function Get-RecordedRetroRewind {
 }
 # Accepts the RetroRewind6 folder itself or the folder holding it; returns the RetroRewind6 path.
 function Resolve-RetroRewindPack([string]$Path) {
-    $Path = [IO.Path]::GetFullPath($Path.Trim('"'))
+    $Path = Get-TypedPath $Path
     foreach ($candidate in @($Path, (Join-Path $Path 'RetroRewind6'))) {
         if (Test-Path -LiteralPath (Join-Path $candidate 'Binaries\Code.pul')) { return $candidate }
     }
     throw "Not a Retro Rewind folder (no Binaries\Code.pul): $Path"
 }
+# Asks for a folder until $Resolve accepts it. Enter alone gives nothing.
+function Read-Folder([string]$Question, [scriptblock]$Resolve) {
+    while ($true) {
+        $answer = Read-Host "$Question. Drag it into this window or type its path; Enter alone skips"
+        if (!$answer -or !$answer.Trim().Trim('"')) { return '' }
+        try { return (& $Resolve $answer.Trim()) } catch { Write-Host $_.Exception.Message }
+    }
+}
 
+if ($AskItemFeverItems) {
+    Write-Host ''
+    Write-Host 'Retro Rewind with Item Fever''s items (experimental, offline only).'
+    Write-Host 'You need Retro Rewind 6 and the unzipped Item Fever download. MKW100 contains neither of them.'
+    Write-Host 'This folder then builds that version instead of plain Retro Rewind or another mod. What is installed now stays, but gets no more updates.'
+    $NoRetroRewind = $NoItemFeverItems = $false
+    if (!$RetroRewind -and $saved -and $saved.PSObject.Properties['RetroRewind']) { $RetroRewind = $saved.RetroRewind }
+    if (!$RetroRewind) { $RetroRewind = Get-RecordedRetroRewind }
+    if ($RetroRewind -and $RetroRewind -ne 'auto') {
+        try { $RetroRewind = Resolve-RetroRewindPack $RetroRewind; Write-Host "Retro Rewind: $RetroRewind" } catch { $RetroRewind = '' }
+    }
+    if (!$RetroRewind) { $RetroRewind = Read-Folder 'Your RetroRewind6 folder' { param($p) Resolve-RetroRewindPack $p } }
+    if (!$RetroRewind) { Write-Host 'Nothing was changed.'; return }
+}
 if ($NoRetroRewind) {
     $RetroRewind = ''
 } elseif (!$RetroRewind -and !$ItemFever -and !$SplitScreen8 -and !$GeckoCodes -and $saved -and $saved.PSObject.Properties['RetroRewind'] -and $saved.RetroRewind) {
@@ -94,9 +118,11 @@ if ($NoRetroRewind) {
     }
 }
 # Item Fever: the folder holding ItemFever\ and riivolution\, or ItemFever\ itself; returns ItemFever\.
+# A ZIP is often unpacked into a folder of its own, so one folder further down is looked at too.
 function Resolve-ItemFeverPack([string]$Path) {
-    $Path = [IO.Path]::GetFullPath($Path.Trim('"'))
-    foreach ($candidate in @((Join-Path $Path 'ItemFever'), $Path)) {
+    $Path = Get-TypedPath $Path
+    $below = @(Get-ChildItem -LiteralPath $Path -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'ItemFever' })
+    foreach ($candidate in @((Join-Path $Path 'ItemFever'), $Path) + $below) {
         $xml = Join-Path (Split-Path -Parent $candidate) 'riivolution\ItemFever.xml'
         if ((Test-Path -LiteralPath (Join-Path $candidate 'Binaries\Code.pul')) -and (Test-Path -LiteralPath $xml)) {
             return $candidate
@@ -119,7 +145,7 @@ if ($ItemFever) { $ItemFever = Resolve-ItemFeverPack $ItemFever }
 
 # MKWii 8P Splitscreen: the unzipped release folder (holding payload\mkw\Code.pul), or the folder above it.
 function Resolve-SplitScreen8Release([string]$Path) {
-    $Path = [IO.Path]::GetFullPath($Path.Trim('"'))
+    $Path = Get-TypedPath $Path
     $candidates = @($Path) + @(Get-ChildItem -LiteralPath $Path -Directory -Filter 'mkwii-8p-splitscreen-*' -ErrorAction SilentlyContinue |
         ForEach-Object { $_.FullName })
     foreach ($candidate in $candidates) {
@@ -149,7 +175,7 @@ if ($GeckoCodes -and ($RetroRewind -or $ItemFever -or $SplitScreen8)) {
     throw 'One checkout builds one mod: -GeckoCodes goes with none of -RetroRewind, -ItemFever, -SplitScreen8 (use a second clone, or -NoRetroRewind and the like).'
 }
 if ($GeckoCodes) {
-    $GeckoCodes = [IO.Path]::GetFullPath($GeckoCodes.Trim('"'))
+    $GeckoCodes = Get-TypedPath $GeckoCodes
     if (!(Test-Path -LiteralPath $GeckoCodes)) { throw "No such code list or folder: $GeckoCodes" }
 }
 
@@ -162,10 +188,29 @@ if ($RetroRewind) { $RetroRewind = Resolve-RetroRewindPack $RetroRewind }
 if ($NoItemFeverItems -or !$RetroRewind) {
     if ($ItemFeverItems -and !$RetroRewind) { throw '-ItemFeverItems goes with -RetroRewind (Item Fever''s items join Retro Rewind).' }
     $ItemFeverItems = ''
-} elseif (!$ItemFeverItems -and $saved -and $saved.PSObject.Properties['ItemFeverItems'] -and $saved.ItemFeverItems) {
+} elseif (!$ItemFeverItems -and $saved -and $saved.PSObject.Properties['ItemFeverItems'] -and $saved.ItemFeverItems -and
+    !($AskItemFeverItems -and !(Test-Path -LiteralPath $saved.ItemFeverItems))) {
     $ItemFeverItems = $saved.ItemFeverItems
+} elseif (!$ItemFeverItems -and ($interactive -or $AskItemFeverItems)) {
+    if (!$AskItemFeverItems) {
+        Write-Host 'Item Fever''s items can join Retro Rewind (experimental, offline only). You then get that version instead of plain Retro Rewind.'
+    }
+    $ItemFeverItems = Read-Folder 'Your Item Fever folder (the unzipped download)' { param($p) Resolve-ItemFeverPack $p }
+    if (!$ItemFeverItems -and $AskItemFeverItems) { Write-Host 'Nothing was changed.'; return }
 }
-if ($ItemFeverItems) { $ItemFeverItems = Resolve-ItemFeverPack $ItemFeverItems }
+if ($ItemFeverItems) {
+    $ItemFeverItems = Resolve-ItemFeverPack $ItemFeverItems
+    # Said now, not after the first minutes of the build. Nothing has been saved or built yet.
+    $python = Find-Python
+    if (!$python) { throw "Python is needed for Item Fever's items in Retro Rewind. $PythonHelp" }
+    Invoke-Kept $python @('-I',(Join-Path $Repo 'scripts\mkw100\combine_pul.py'),'--check','--rr',(Join-Path $RetroRewind 'Binaries\Code.pul'),
+        '--if',(Join-Path $ItemFeverItems 'Binaries\Code.pul'),'--plan',(Join-Path $Repo 'projects\mkwii\mkw100\rr-item-fever.txt')) | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        $reason = 'These versions of Retro Rewind and Item Fever cannot be combined.'
+        Save-BuildFailure (Join-Path $Repo 'build-logs') $reason (Get-BuildTitle $Repo 'Retro Rewind and Item Fever''s items')
+        throw $reason
+    }
+}
 
 [pscustomobject]@{ InstallRoot = $InstallRoot; RetroRewind = $RetroRewind; ItemFever = $ItemFever; ItemFeverItems = $ItemFeverItems; SplitScreen8 = $SplitScreen8; GeckoCodes = $GeckoCodes } |
     ConvertTo-Json | Set-Content -LiteralPath $OptionsFile -Encoding UTF8
@@ -177,7 +222,7 @@ if ($ItemFeverItems) { $buildArgs.ItemFeverItems = $ItemFeverItems }
 if ($SplitScreen8) { $buildArgs.SplitScreen8 = $SplitScreen8 }
 if ($GeckoCodes) { $buildArgs.GeckoCodes = $GeckoCodes }
 & (Join-Path $Repo 'Build-MKW100.ps1') @buildArgs
-if ($LASTEXITCODE -ne 0) { throw 'Build failed; see build-logs.' }
+if ($LASTEXITCODE -ne 0) { throw 'Build failed; build_failure.txt in the folder build-logs has the reason. Send it, and build_steps.txt, to whoever helps you.' }
 if ($PreflightOnly) { return }
 
 $native = Join-Path $Repo 'native-build-win'
@@ -315,11 +360,12 @@ if ($RetroRewind -and $ItemFeverItems) {
     $ifRoot = Join-Path $stageRrIf 'ItemFeverItems'
     Install-ModProduct -Name 'Retro Rewind + Item Fever items' -Stage $stageRrIf -Pack $RetroRewind -Players 100 -ExeName 'RetroRewindItemFever.exe' `
         -ConfigKey 'retro_rewind_root' -ExtraPaths "overlay_roots = [`"$(TomlPath $ifRoot)`"]"
-    $python = Get-Command python.exe -ErrorAction SilentlyContinue
-    if (!$python) { throw 'python.exe is needed to stage Item Fever''s files (scripts/mkw100/stage_rr_item_fever.py).' }
-    & $python.Source -I (Join-Path $Repo 'scripts\mkw100\stage_rr_item_fever.py') --stage $stageRrIf `
-        --rr-pack $RetroRewind --if-pack $ItemFeverItems
-    if ($LASTEXITCODE -ne 0) { throw 'Staging Item Fever''s files failed.' }
+    Invoke-Kept $python @('-I',(Join-Path $Repo 'scripts\mkw100\stage_rr_item_fever.py'),'--stage',$stageRrIf,
+        '--rr-pack',$RetroRewind,'--if-pack',$ItemFeverItems) | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        Save-BuildFailure (Join-Path $Repo 'build-logs') 'Staging Item Fever''s files failed.' (Get-BuildTitle $Repo 'Retro Rewind and Item Fever''s items')
+        throw 'Staging Item Fever''s files failed.'
+    }
     $config = Join-Path $stageRrIf 'UserData\Config.toml'
     if (!(Select-String -LiteralPath $config -Pattern '^\s*overlay_roots\s*=' -Quiet)) {
         Write-Warning "$config has no overlay_roots line: add  overlay_roots = [`"$(TomlPath $ifRoot)`"]  under [paths]."

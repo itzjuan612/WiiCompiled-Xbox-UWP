@@ -66,6 +66,7 @@ def main():
     ap.add_argument('--rr-pack', required=True)
     ap.add_argument('--if-pack', required=True)
     a = ap.parse_args()
+    sys.stdout.reconfigure(errors='replace')  # a folder name the console's code page does not have
     root = os.path.join(a.stage, 'ItemFeverItems')
     files = os.path.join(root, 'files')
     os.makedirs(files, exist_ok=True)

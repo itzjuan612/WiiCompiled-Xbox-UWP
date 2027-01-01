@@ -1,0 +1,194 @@
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -993,9 +993,9 @@ bool is_offscreen_cached(uint32_t width, uint32_t height, wgpu::TextureFormat co
+ 
+ } // namespace testing
+ 
+-void increment_merged_draw_count() noexcept {
++void increment_merged_draw_count(uint32_t count) noexcept {
+   if (g_recorder.active()) {
+-    ++g_recorder.mergedDrawCallCount;
++    g_recorder.mergedDrawCallCount += count;
+   }
+ }
+ 
+diff --git a/lib/gfx/recording.hpp b/lib/gfx/recording.hpp
+--- a/lib/gfx/recording.hpp
++++ b/lib/gfx/recording.hpp
+@@ -25,7 +25,7 @@ struct RecordedFrame {
+ void begin_recording(FramePacket& packet, size_t frameSlot);
+ RecordedFrame end_recording();
+ void shutdown_recording();
+-void increment_merged_draw_count() noexcept;
++void increment_merged_draw_count(uint32_t count = 1) noexcept;
+ bool capturing_racer();
+ void racer_config(const gx::PipelineConfig& config);
+ void racer_model(uint32_t action, uint32_t key, const float* view);
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -22,6 +22,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <numeric>
+ #include <span>
+ #include <vector>
+@@ -308,7 +309,7 @@ constexpr size_t FogRangeLutReserve = 16384 * sizeof(f32);
+ 
+ // The staging buffers have a fixed size per frame. A frame that would overflow them skips its remaining
+ // large draws and renders incomplete, instead of aborting the process.
+-bool draw_fits_staging(size_t vertBytes, size_t indexBytes) noexcept {
++bool staging_has_room(size_t vertBytes, size_t indexBytes) noexcept {
+   size_t storageBytes = FogRangeLutReserve;
+   size_t storageAllocations = 1;
+   auto& state = g_gxState;
+@@ -325,7 +326,11 @@ bool draw_fits_staging(size_t vertBytes, size_t indexBytes) noexcept {
+     }
+   }
+   // gfx::finish() appends one more uniform block of zeroes after the frame's last draw.
+-  if (gfx::draw_space_available(vertBytes, indexBytes, storageBytes, storageAllocations, 2 * MaxUniformSize)) {
++  return gfx::draw_space_available(vertBytes, indexBytes, storageBytes, storageAllocations, 2 * MaxUniformSize);
++}
++
++bool draw_fits_staging(size_t vertBytes, size_t indexBytes) noexcept {
++  if (staging_has_room(vertBytes, indexBytes)) {
+     return true;
+   }
+   static u64 sSkippedDraws = 0;
+@@ -776,6 +781,106 @@ static bool has_own_corners(GXVtxFmt fmt) noexcept {
+   return g_gxState.vtxDesc[GX_VA_POS] == GX_DIRECT && position.type == GX_F32 && position.cnt == GX_POS_XYZ;
+ }
+ 
++// The vertices of the primitive `at` bytes ahead, or 0 where a run ends: it has to be whole, made of triangles, in the
++// same vertex format, and fit in the draw behind its `vertices`.
++static u16 next_of_run(const ByteReader& reader, size_t at, GXVtxFmt fmt, u32 vtxSize, u32 vertices,
++                       GXPrimitive& prim) noexcept {
++  constexpr size_t kHead = 3;
++  if (reader.remaining() - at < kHead) {
++    return 0;
++  }
++  const u8* const head = reader.data() + reader.offset() + at;
++  prim = static_cast<GXPrimitive>(head[0] & CP_OPCODE_MASK);
++  switch (head[0] & CP_OPCODE_MASK) {
++  case 0x88: // the hardware alias of the quad opcode
++    prim = GX_QUADS;
++    break;
++  case GX_DRAW_QUADS:
++  case GX_DRAW_TRIANGLES:
++  case GX_DRAW_TRIANGLE_STRIP:
++  case GX_DRAW_TRIANGLE_FAN:
++    break;
++  default:
++    return 0;
++  }
++  const u16 count = read_bits<u16>(head + 1);
++  const bool fits = (head[0] & CP_VAT_MASK) == fmt && usable_vertex_count(prim, count) == count &&
++                    vertices + count <= 0xffff && size_t{count} * vtxSize <= reader.remaining() - at - kHead;
++  return fits ? count : 0;
++}
++
++// mkw100: a mesh is many short strips with no command in between (a kart's shadow has about 70, drawn twice a picture).
++// What has to be looked up before one can join the last draw is the same for all of them, so they join it together; the
++// vertices, the indices and the draw come out as they do one by one. The reader stands at the vertices of the first.
++// False, with nothing done: it is alone, or there is no room for all of them.
++static bool merge_run(DrawData& draw, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, u32 vtxSize,
++                      ByteReader& reader) noexcept {
++  size_t bytes = size_t{vtxCount} * vtxSize;
++  u32 vertices = vtxCount, primitives = 1;
++  GXPrimitive next = GX_TRIANGLES;
++  while (const u16 count = next_of_run(reader, bytes, fmt, vtxSize, draw.vtxCount + vertices, next)) {
++    bytes += 3 + size_t{count} * vtxSize;
++    vertices += count;
++    ++primitives;
++  }
++  if (primitives == 1) {
++    return false;
++  }
++  const bool staticIndices = draw.idxRange.offset >= gfx::IndexBufferSize;
++  const size_t earlier = staticIndices ? draw.idxRange.size : draw.indexCount == 0 ? draw.vtxCount * sizeof(u16) : 0;
++  if (!staging_has_room(size_t{vertices} * vtxSize, size_t{3} * vertices * sizeof(u16) + earlier)) {
++    return false;
++  }
++
++  static ByteBuffer vertexData, indexData;
++  vertexData.clear();
++  indexData.clear();
++  if (staticIndices) {
++    const auto first = (draw.idxRange.offset - gfx::IndexBufferSize) / sizeof(u16);
++    indexData.append(index_patterns().indices.data() + first, draw.idxRange.size);
++    draw.idxRange = {};
++  }
++  const bool hadIndexRange = draw.idxRange.size != 0;
++  const u8* const data = reader.data() + reader.offset();
++  const auto add = [&](GXPrimitive type, u16 count, const u8* from) {
++    vertexData.append(from, size_t{count} * vtxSize);
++    if (draw.indexCount == 0 && type != GX_TRIANGLES) {
++      draw.indexCount = prepare_idx_buffer(indexData, GX_TRIANGLES, 0, static_cast<u16>(draw.vtxCount));
++    }
++    if (draw.indexCount != 0) {
++      draw.indexCount += prepare_idx_buffer(indexData, type, static_cast<u16>(draw.vtxCount), count);
++    }
++    draw.vtxCount += count;
++  };
++  add(prim, vtxCount, data);
++  for (size_t at = size_t{vtxCount} * vtxSize; at < bytes;) {
++    const u16 count = next_of_run(reader, at, fmt, vtxSize, draw.vtxCount, next);
++    add(next, count, data + at + 3);
++    at += 3 + size_t{count} * vtxSize;
++  }
++
++  const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 0);
++  CHECK(draw.vertRange.offset + draw.vertRange.size == vertRange.offset, "Non-consecutive vertex ranges ({} < {})",
++        draw.vertRange.offset + draw.vertRange.size, vertRange.offset);
++  draw.vertRange.size += vertRange.size;
++  if (draw.indexCount != 0) {
++    const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), hadIndexRange ? 0 : 4);
++    if (hadIndexRange) {
++      CHECK(draw.idxRange.offset + draw.idxRange.size == idxRange.offset, "Non-consecutive index ranges ({} < {})",
++            draw.idxRange.offset + draw.idxRange.size, idxRange.offset);
++      draw.idxRange.size += idxRange.size;
++    } else {
++      draw.idxRange = idxRange;
++    }
++  }
++  if (sDrawCache.interpRecorded && frame_interpolation_active()) {
++    extend_interpolation_draw(pn_mtx_usage(vertexData.data(), static_cast<u16>(vertices), vtxSize).mask, vertices);
++  }
++  gfx::detail::increment_merged_draw_count(primitives);
++  reader.skip(bytes);
++  return true;
++}
++
+ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
+   ZoneScoped;
+   u32 vtxSize;
+@@ -816,6 +921,14 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
+   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 &&
+                         u32(lastDraw->vtxCount) + vtxCount <= 0xffff;
++  // MKW100_TEST_PRIMITIVE_RUNS=0 (tests): one by one.
++  static const bool runs = [] {
++    const char* v = std::getenv("MKW100_TEST_PRIMITIVE_RUNS");
++    return v == nullptr || *v != '0';
++  }();
++  if (canMerge && runs && !owned && merge_run(*lastDraw, prim, fmt, vtxCount, vtxSize, reader)) {
++    return;
++  }
+ 
+   const bool staticIndices = canMerge && lastDraw->idxRange.offset >= gfx::IndexBufferSize;
+   size_t indexBytes = 0;
+diff --git a/tests/gx_test_stubs.cpp b/tests/gx_test_stubs.cpp
+--- a/tests/gx_test_stubs.cpp
++++ b/tests/gx_test_stubs.cpp
+@@ -57,7 +57,7 @@ Resources& resources() noexcept {
+   return resources;
+ }
+ 
+-void increment_merged_draw_count() noexcept {}
++void increment_merged_draw_count(uint32_t) noexcept {}
+ } // namespace aurora::gfx::detail
+ 
+ namespace aurora::webgpu {

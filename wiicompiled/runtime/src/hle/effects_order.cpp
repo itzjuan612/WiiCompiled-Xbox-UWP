@@ -184,14 +184,15 @@ extern "C" void EffectsOrder_Update_8067de14(CpuContext* ctx) {
 }
 REGISTER_NATIVE_WRAPPER_AS(0x8067DE14, EffectsOrder_Update_8067de14, "EffectsOrder_Update_8067de14");
 
-bool EffectsOrder_Hidden(uint32_t holder) {
+static bool EffectsOrder_IsHidden(uint32_t holder, bool largeField) {
     static const bool enabled = [] {
         const char* v = std::getenv("MKW100_TEST_FAST_FX");
         return !v || std::atoi(v) != 0;
     }();
     // let the visibility transition retire existing effects before throttling
-    return enabled && LocalVs::LargeField() && Memory::Read8(holder + 7) && Memory::Read8(holder + 8);
+    return enabled && (largeField || LocalVs::LargeField()) && Memory::Read8(holder + 7) && Memory::Read8(holder + 8);
 }
+bool EffectsOrder_Hidden(uint32_t holder) { return EffectsOrder_IsHidden(holder, false); }
 
 static void AdvanceThunderTimers(CpuContext* ctx, uint32_t holder) {
     using namespace MemoryInline;
@@ -230,10 +231,15 @@ static void TraceThunderEffects(uint32_t holder) {
     overdue += flash && !bolt && !cloud;
 }
 
+// Inside Effects::Mgr::Update, which asks for every racer, twice: answered once a step.
+static int g_effectsLargeField = -1;  // -1: outside
+void EffectsOrder_Step(bool begins) { g_effectsLargeField = begins ? LocalVs::LargeField() : -1; }
+
 bool EffectsOrder_Skips(uint32_t holder) {
-    if (LocalVs::SimulationOnlyTick() && LocalVs::LargeField()) return true;
+    if (g_effectsLargeField == 0) return false;
+    if (LocalVs::SimulationOnlyTick() && (g_effectsLargeField == 1 || LocalVs::LargeField())) return true;
     // stagger offscreen emitters and keep their clocks in step with the race
-    return EffectsOrder_Hidden(holder) && (Memory::Read32(holder + 0x130) + (holder >> 3)) % 15 != 0;
+    return EffectsOrder_IsHidden(holder, g_effectsLargeField == 1) && (Memory::Read32(holder + 0x130) + (holder >> 3)) % 15 != 0;
 }
 
 extern "C" void EffectsOrder_PlayerUpdate_80693d84(CpuContext* ctx) {
