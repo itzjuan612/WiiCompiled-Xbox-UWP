@@ -1,9 +1,16 @@
-# WiiCompiled — UWP / Xbox Series port
+# WiiCompiled - UWP / Xbox Series port
 
 A **Universal Windows Platform (UWP)** port of [WiiCompiled](https://github.com/patchzyy/Wiicompiled),
 a native static-recompilation PC port of *Mario Kart Wii*. This fork targets **Xbox Series S|X in
 Developer Mode** (and touches desktop UWP), rendering through Direct3D 12 via
 [aurora](https://github.com/encounter/aurora) + [Dawn](https://dawn.googlesource.com/dawn).
+
+> [!NOTE]
+> **Branch `experiment-mkw100`:** this experimental branch merges [MKW100](https://github.com/vinichenzo279-wq/mkw100)
+> 1.2.0 into the UWP/Xbox port for both WiiCompiled and Retro Rewind. See
+> [MKW100 1.2.0 integration](#mkw100-120-integration) below and the fork notes in
+> [`wiicompiled/README.md`](wiicompiled/README.md#experimental-uwp--xbox-fork-this-branch). The base
+> UWP/Xbox port details in the rest of this document still apply.
 
 > [!IMPORTANT]
 > This repository contains **no Nintendo code, assets, or game data**. You must supply your own
@@ -20,27 +27,71 @@ that makes that runtime build and run as a packaged UWP application on Xbox cons
 several host-side fixes that were required to make the MSVC/UWP target render correctly.
 
 The upstream project, its full feature list, setup instructions, and the canonical build belong to
-the WiiCompiled team — see **[`wiicompiled/README.md`](wiicompiled/README.md)**. Everything here
-builds on that work; this document only covers what the UWP/Xbox port adds or changes.
+the WiiCompiled team - see **[`wiicompiled/README.md`](wiicompiled/README.md)**. The upstream
+[MKW100](https://github.com/vinichenzo279-wq/mkw100) fork adds big-field racing and the F10 race
+toolset; its documentation is also in `wiicompiled/README.md` (with the original WiiCompiled docs in
+`wiicompiled/README-UPSTREAM.md`). Everything here builds on those projects; this document covers
+what the UWP/Xbox port adds or changes and how the experimental MKW100 branch is wired up.
 
 ## Status
 
-- Boots and plays on **Xbox Series S** in Developer Mode at 60fps, running the full game (Grand Prix,
-  time trials, cutscenes) from an external USB drive.
-- Xbox pads and DualSense controllers are both mapped correctly.
-- **Retro Rewind** is supported as a second packaged product, including its **online (Retro-WFC)**
-  play: it boots, applies its Riivolution overlays, and connects to the Retro-WFC server for
-  matchmaking and races.
-- The **desktop UWP** target renders correctly as well.
+- **Base UWP port:** boots and plays on **Xbox Series S** in Developer Mode at 60fps, running the
+  full game (Grand Prix, time trials, cutscenes) from an external USB drive. Xbox pads and DualSense
+  controllers are mapped correctly, and the **desktop UWP** target renders correctly as well.
+- **This experimental branch (`experiment-mkw100`):** MKW100 1.2.0 is merged into both products.
+  `WiiCompiled` and `RetroRewind` (Retro Rewind 6.14.3 with MKW100's pack fixes) both build for UWP
+  and have been smoke-tested as packaged apps on Windows UWP (package `1.0.0.24`). Xbox Series
+  hardware, controller/input, netplay and disk save-state persistence still need on-target testing
+  on this branch.
+- **Retro Rewind:** supported as a second packaged product. The base UWP port could enable online
+  Retro-WFC at translation time; this experimental branch's Retro Rewind build is offline
+  (`--skip-retro-wfc`) and includes MKW100's racer/skin/KO extensions.
+
+## MKW100 1.2.0 integration
+
+This branch (`experiment-mkw100` of [itzjuan612/WiiCompiled-Xbox-UWP](https://github.com/itzjuan612/WiiCompiled-Xbox-UWP))
+ports MKW100's exclusive features onto the UWP fork:
+
+- **Big fields and race tools:** VS races of 1 to 255 racers (experimental up to 10,240 offline),
+  Team VS, battle and Grand Prix past 12 racers, 1-99 laps, 200cc, harder CPUs, multi-core kart
+  updates, the F10 settings menu, save states, Gecko codes, My Stuff, Mii racers, item/team/chaos
+  options, position icons, HUD speedometer and the rest of MKW100 1.2.0.
+- **Retro Rewind:** up to 160 racers, varied CPU skins, Retro Rewind knockout modes past 12 racers
+  and MKW100's Retro Rewind 6.14.3 pack fixes.
+- **Each product is a separate app in one package:** `WiiCompiled.exe` and `RetroRewind.exe` share
+  `AppxManifest.xml` and app data. The package now also ships `rank_icons/rank_glyphs.bin`,
+  `mkw100_assets/MKW100/MKW100Speedo.szs` and the MKW100 pipeline-cache seed.
+- **Source layout:** MKW100 runtime, translator, project site tables, docs, scripts and the five
+  `patches/aurora` changes are merged under `wiicompiled/`; the aurora patches are applied directly
+  to the inline `wiicompiled/aurora-main` tree. Translator outputs were regenerated for this merge
+  (29,067 base functions, 3,732 Retro Rewind functions).
+- **UWP limitations:** MP4 race recording (Media Foundation capture) is desktop-only and unavailable
+  in the UWP build; "Open folder" buttons are no-ops; the debug write-watch/profiler tools are
+  desktop-only; disk save states/`Start-Race` files use a UWP-compatible stdio path in app data and
+  still need Xbox validation. The manifest declares `internetClient`, `internetClientServer` and
+  `privateNetworkClientServer` for the ported netplay code, but netplay is not yet validated on Xbox.
+- **Paths:** packaged builds can only write inside their app data folder. Put `My Stuff`, custom
+  skins, Miis and save-state folders there and point `my_stuff_folder`/`[paths]` at them where needed;
+  the install directory itself is read-only. The runtime `Config.toml` lives under
+  `%LOCALAPPDATA%\Packages\<package family>\AC\WiiCompiled\Config.toml`.
+- **Desktop scripts:** the MKW100 root scripts (`Install-MKW100.ps1`, `Play-*.cmd`, `Start-Race.cmd`,
+  etc.) target unpackaged desktop builds and are not the deployment path for the UWP package.
+
+Full MKW100 docs, changelog and feature notes live in `wiicompiled/README.md`, `wiicompiled/CHANGELOG.md`
+and `wiicompiled/docs/mkw100/`.
 
 ## Retro Rewind
 
 The upstream project builds Retro Rewind as a separate static product (`RetroRewind.exe`) from the
 mod's `Code.pul`. This port does the same and ships both executables in one package:
 
-- `AppxManifest.xml` declares **two applications** — `WiiCompiled.exe` and `RetroRewind.exe` — so
+- `AppxManifest.xml` declares **two applications** - `WiiCompiled.exe` and `RetroRewind.exe` - so
   the base game and the mod are both launchable and share one app data directory (and therefore the
   same save/NAND).
+- In this experimental branch, Retro Rewind is translated offline (`translate-mod ... --skip-retro-wfc`)
+  with MKW100's pack fixes enabled; it runs up to 160 racers. For the base UWP port's online
+  Retro-WFC support, translate-mod still accepts `--retro-wfc-payload <url-or-file>` (see
+  `wiicompiled/scripts/mkw100/build_rr.sh`).
 - Export a Retro Rewind install to the console (e.g. `E:\RetroRewind\RetroRewind6`) and set
   `[paths] retro_rewind_root` plus `overlay_roots` in `Config.toml`:
 
@@ -62,9 +113,10 @@ mod's `Code.pul`. This port does the same and ships both executables in one pack
 > icacls "<pack>\riivolution" /grant *S-1-15-2-1:(OI)(CI)M
 > ```
 
-- Online play is enabled at translation time via the signed Retro-WFC payload; the runtime's
-  `[OSReport] WWFC_NOTICE: Payload version …` line confirms it is active. No host rewriting is done in
-  the socket layer — the payload redirects the Nintendo WFC hostnames itself.
+- Online play in the base UWP port is enabled at translation time via the signed Retro-WFC payload;
+  the runtime's `[OSReport] WWFC_NOTICE: Payload version …` line confirms it is active. No host
+  rewriting is done in the socket layer — the payload redirects the Nintendo WFC hostnames itself.
+  This experimental branch's offline Retro Rewind build does not include that payload.
 
 
 ## Installing on an Xbox (Developer Mode)
@@ -159,6 +211,11 @@ following is a real change in this repo:
   DualSense fell back to the hardcoded Xbox layout. The vendored SDL-uwp fork
   (`Launcher/artifacts/dependencies/SDL-uwp`, not tracked here) detects Sony VID/PID and emits a
   DualSense-correct mapping. The built-in `Config.default.toml` seeding below covers the rest.
+- **Windows 11 GameInput note:** Microsoft GameInput 4.0.306 writes a `HapticFeedback = "DS5"`
+  registry value for the DualSense that makes the inbox `Windows.Gaming.Input` drop the pad before
+  SDL sees it. Update GameInput/Gaming Services, or remove that value from
+  `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\GameInput\Devices\054C0CE600010005` (elevated) as a
+  workaround; the UWP SDL mapping itself is already correct.
 
 ### Configuration seeding
 
@@ -179,6 +236,26 @@ following is a real change in this repo:
 - **RetroRewind gets the C++/CX entry stub.** The CoreWindow entry stub is a per-executable entry
   point, so `RetroRewind` builds it too.
 
+### MKW100 integration on UWP
+
+- **Desktop-only code guarded for AppContainer:** `ShellExecuteW` (open-folder buttons), the
+  Toolhelp32/VEH write-watch debugger, the sampling profiler, and Media Foundation MP4 race capture
+  all use desktop APIs. On UWP these paths are compiled out: open-folder is a no-op and race video
+  recording reports unavailable in F10.
+- **MSVC compatibility shims:** the new MKW100 runtime uses GNU builtins (`__builtin_alloca`,
+  `__builtin_frame_address`, `__builtin_FUNCTION`) and `GCC` atomics, so the UWP stub header provides
+  the builtin shims and `runtime/src/memory.cpp` uses `std::atomic_ref` where available.
+- **UWP save-state disk I/O:** `save_state_disk.cpp` uses stdio/file ACLs inside the AppContainer
+  instead of desktop `CreateFileW`/`MoveFileExW` paths; in-memory F5/F8 save states are unchanged.
+- **Netplay and assets:** new winsock consumers (`netplay.cpp`, `netplay_lobby.cpp`,
+  `netplay_relay.cpp`, `netplay_wfc.cpp`) are excluded from unity builds; the manifest declares
+  `internetClientServer`/`privateNetworkClientServer`; and packaging ships the new `rank_icons/` and
+  `mkw100_assets/` folders plus the updated pipeline-cache seed. Without `mkw100_assets/` the game
+  stops at startup with `ARCInitHandle: bad archive format`.
+- **Aurora patches:** the five `patches/aurora` changes (larger frame buffers, splitscreen ports,
+  max buffer size, race recording capture and racer instances) are applied directly to the inline
+  `wiicompiled/aurora-main`, so the UWP build does not need an external patched aurora checkout.
+
 ## Building
 
 ### The easy way: WiiCompiled-UWP-Installer
@@ -193,6 +270,11 @@ a bare `Code.pul`, or the `Binaries\Code.pul` inside an update `.zip`), translat
 the Retro Rewind shards (reusing the base translation while it still covers the staged `Code.pul`),
 compiles both executables, packs and signs the `.appx`, and deploys it to an Xbox Dev Portal or a PC.
 
+> [!NOTE]
+> WiiCompiled-UWP-Installer was built for the base UWP fork. It does not yet know this
+> experimental branch's MKW100 translator/project inputs, inline aurora patches or new package
+> assets; use the manual build steps below for `experiment-mkw100`.
+
 Grab the self-contained exe from its
 [latest release](https://github.com/itzjuan612/WiiCompiled-UWP-Installer/releases/latest) - no .NET
 install needed on the target machine. You still need Visual Studio 2022 (Desktop C++ workload), a
@@ -202,23 +284,45 @@ version.
 
 ### Manually
 
-The build is driven from `wiicompiled/Launcher`:
+The build is driven from `wiicompiled/Launcher` (the scripts default to a workspace at
+`C:\MKWii\wiicompiled`; if this checkout is elsewhere, pass `-Workspace`, `-Toolchain` and
+`-BuildDir` and seed the cache with matching absolute paths):
 
 ```powershell
-# UWP / Xbox (MSVC): configure once, then build
+cd wiicompiled
+# UWP / Xbox (MSVC): seed the cache on a fresh checkout, configure once, then build
+.\Launcher\seed-cache-uwp-msvc.ps1
 .\Launcher\configure-uwp-msvc.ps1
-.\Launcher\build-uwp-msvc.ps1 -Target WiiCompiled
+.\Launcher\build-uwp-msvc.ps1 -Target mkw_release   # WiiCompiled + RetroRewind
+# or a single product: -Target WiiCompiled / -Target RetroRewind
 ```
 
-The resulting `WiiCompiled.exe` is packaged into a signed `.appx` and deployed to a console in
-Developer Mode (see `wiicompiled/Launcher/HANDOFF-build17.md` for the historical UWP bring-up notes,
-and `wiicompiled/README.md` for the upstream native build).
+The build outputs `WiiCompiled.exe`, `RetroRewind.exe`, the runtime DLLs, the pipeline-cache seed
+and the new `rank_icons/` and `mkw100_assets/` folders. Copy them into
+`wiicompiled/Launcher/uwp-appx/package/` before packing/signing the `.appx` (the package layout
+already carries `AppxManifest.xml`, `Config.default.toml`, `Assets/`, `wii_bootstrap/` and the
+native CRT/DXC DLLs). Deploy the signed `.appx` to a console in Developer Mode (see
+`wiicompiled/Launcher/HANDOFF-build17.md` for the historical UWP bring-up notes, and
+`wiicompiled/README.md` for the merged MKW100 and upstream native build docs).
 
 ### Building Retro Rewind
 
-Before configuring the UWP build, generate the Retro Rewind translation (see
-`wiicompiled/Launcher/LocalBuild.ps1` for the canonical argument list). The rough sequence, run from
-`wiicompiled/` with the translator CLI:
+Build the translator CLI from source first; the MKW100 branch's translator and project inputs
+(`projects/mkwii/mkw100/`) are newer than any prebuilt translator binary:
+
+```powershell
+dotnet build translator\src\Translator.Cli\Translator.Cli.csproj -c Release
+```
+
+Before the base translation, stage Retro Rewind's `Code.pul` at the profile path recorded in
+`projects/mkwii/recomp.yml` so base mod-awareness sees it:
+
+```powershell
+New-Item -ItemType Directory -Force PulsarPacks\completed\RetroRewind\RetroRewind6\Binaries | Out-Null
+Copy-Item "<RetroRewind6>\Binaries\Code.pul" PulsarPacks\completed\RetroRewind\RetroRewind6\Binaries\Code.pul -Force
+```
+
+Then generate the translation; run from `wiicompiled/` with the translator CLI built above:
 
 ```powershell
 # 1. base translation (records mod-patch awareness)
@@ -233,14 +337,16 @@ dotnet ...\Translator.Cli.dll emit-base-manifest --project projects\mkwii\recomp
   --out build\base --functions-dir generated\functions `
   --translation-output-metadata generated\base_translation_output.json --region P
 
-# 3. translate the mod (downloads + validates the signed Retro-WFC payload)
+# 3. translate the mod (offline build for this experimental branch)
 dotnet ...\Translator.Cli.dll translate-mod --project projects\mkwii\recomp.yml --profile retro-rewind `
   --base-manifest build\base\mkwii_base_manifest.json `
   --base-translation-output-metadata generated\base_translation_output.json `
   --code-pul "<RetroRewind6>\Binaries\Code.pul" --mod-root "<RetroRewind6>" `
   --mod-name "Retro Rewind" --region P --out build\mods\retro_rewind_full_cpp `
-  --prefer-cached-inputs --emit-cpp --threads 16 `
-  --retro-wfc-payload http://nas.play.rwfc.net/payload?g=RMCPD00
+  --prefer-cached-inputs --emit-cpp --threads 16 --skip-retro-wfc
+
+# For the base UWP port's online Retro-WFC support, replace --skip-retro-wfc with:
+#   --retro-wfc-payload <url-or-file>
 
 # 4. data init + build shards
 dotnet ...\Translator.Cli.dll generate-data-init --project projects\mkwii\recomp.yml
@@ -251,9 +357,11 @@ dotnet ...\Translator.Cli.dll emit-build-shards --project projects\mkwii\recomp.
   --retro-cpp-dir build\mods\retro_rewind_full_cpp\cpp
 ```
 
-Then configure and build both products:
+Then configure and build both products (on a fresh checkout run
+`Launcher\seed-cache-uwp-msvc.ps1` once first):
 
 ```powershell
+cd wiicompiled
 .\Launcher\configure-uwp-msvc.ps1
 .\Launcher\build-uwp-msvc.ps1 -Target mkw_release
 ```
@@ -267,8 +375,11 @@ Then configure and build both products:
 This port would not exist without the upstream projects it stands on. All of the real work below
 belongs to their authors:
 
-- **[WiiCompiled](https://github.com/patchzyy/Wiicompiled)** — the static-recompilation runtime this
+- **[WiiCompiled](https://github.com/patchzyy/Wiicompiled)** - the static-recompilation runtime this
   port adapts to UWP/Xbox. **GPL-3.0.**
+- **[MKW100](https://github.com/vinichenzo279-wq/mkw100)** by vinichenzo279-wq and contributors - the
+  big-field and racer-count fork merged into this experimental branch, including Pulsar-based
+  speedometer/200cc work and the community contributions credited in `wiicompiled/README.md`. **GPL-3.0.**
 - **[aurora](https://github.com/encounter/aurora)** by encounter — the GameCube/Wii GX rendering and
   windowing layer underneath everything. **MIT.**
 - **[Dawn](https://dawn.googlesource.com/dawn)** — Google's WebGPU implementation, powering the D3D12
