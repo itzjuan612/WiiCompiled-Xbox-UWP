@@ -27,12 +27,13 @@
 
 #if defined(_WIN32)
 #include <winapifamily.h>
-#endif
-
-#if defined(_WIN32) && WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
+#if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
 #include <dwmapi.h>
+#endif
 #endif
 
 namespace aurora::gfx::presentation {
@@ -889,7 +890,7 @@ void wait_until(uint64_t deadlineNanos) noexcept {
     return;
   }
   const auto timerDeadline = deadline - now > SpinWindow ? deadline - SpinWindow : deadline;
-#if defined(_WIN32) && WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+#if defined(_WIN32)
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
@@ -917,7 +918,9 @@ void wait_until(uint64_t deadlineNanos) noexcept {
     std::this_thread::sleep_until(timerDeadline);
   }
   while (PresentClock::now() < deadline) {
-#if defined(_WIN32) && WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+#if defined(_WIN32)
+    // Spin the last fraction of the wait: yielding the thread here lets the scheduler quantum
+    // overshoot the next picture deadline, which reads as a stutter.
     YieldProcessor();
 #else
     std::this_thread::yield();
