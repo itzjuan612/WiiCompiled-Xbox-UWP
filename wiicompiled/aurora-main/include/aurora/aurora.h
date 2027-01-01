@@ -132,9 +132,8 @@ typedef struct {
   // Keeps the window hidden for the whole run without pausing rendering.
   bool startHidden;
 
-  // Threads compiling graphics pipelines at once. Zero selects the platform default: one on
-  // the Xbox driver, which compiles against shared CPU/GPU memory, and the normal worker pool
-  // on anything else.
+  // Threads compiling graphics pipelines at once. Zero selects the platform default: four on
+  // the Xbox driver (memory-gated), and the normal worker pool on anything else.
   uint32_t pipelineCompileWorkers;
 
   // Free-memory floor (MB) below which speculative pipeline prewarm stops. Zero = platform

@@ -14,10 +14,9 @@ vsync = false
 gx_worker = true
 debug_overlay = false
 # Threads compiling graphics pipelines at once. 0 (or leaving this out) uses
-# the driver default: one on Xbox, where the memory shared with the GPU can be
-# exhausted by concurrent compiles (crashing online play with a DXC
-# out-of-memory), and one per available core elsewhere. Set it explicitly to
-# retune; on a PC it is safe to raise, on Xbox only lower-than-1 is meaningful.
+# the driver default: four on Xbox (memory-gated), and one per available core
+# elsewhere. Set it explicitly to retune; on Xbox use 1 if a compile burst runs
+# the console out of memory.
 # pipeline_compile_workers = 0
 # Free memory (MB) the renderer keeps in reserve before background shader
 # precompilation pauses (0 or absent = 900 on Xbox). Lower it so more shaders

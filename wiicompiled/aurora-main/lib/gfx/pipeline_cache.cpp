@@ -111,6 +111,10 @@ static std::atomic<uint32_t> g_inflightCompiles{0};
 
 // Upper bound for an explicit [video] pipeline_compile_workers value.
 constexpr size_t MaxPipelineWorkers = 22;
+// Driver default on Xbox: measured on a retail Series S, four workers drain the boot prewarm in
+// 191 s against 450 s with one. Compiles allocate from memory shared with the GPU, so the gate
+// below reserves a transient allocation for every in-flight worker.
+constexpr size_t kXboxPipelineWorkers = 4;
 // First-use compilation works best as a short parallel burst. Leave two logical processors for the
 // render and game threads, and cap large hosts to limit driver submissions and memory use.
 constexpr size_t ReservedLogicalProcessors = 2;
@@ -1061,6 +1065,24 @@ static bool pipeline_compile_memory_ok() {
   return webgpu::available_physical_memory() >= need;
 }
 
+// Reserves a compile against both the floor for its kind (prewarm or demand) and one transient
+// allocation per in-flight compile. The compare-exchange keeps several workers from all seeing
+// the same free memory and oversubscribing it together.
+static bool try_reserve_pipeline_compile(uint64_t minFreeBytes) noexcept {
+  for (;;) {
+    const uint32_t inflight = g_inflightCompiles.load(std::memory_order_relaxed);
+    const uint64_t headroom = kCompileHeadroomBytes * (static_cast<uint64_t>(inflight) + 1);
+    if (webgpu::available_physical_memory() < std::max(minFreeBytes, headroom)) {
+      return false;
+    }
+    uint32_t expected = inflight;
+    if (g_inflightCompiles.compare_exchange_weak(expected, inflight + 1, std::memory_order_acq_rel,
+                                                 std::memory_order_relaxed)) {
+      return true;
+    }
+  }
+}
+
 static size_t pipeline_worker_count() {
   const size_t logicalProcessors = std::thread::hardware_concurrency();
   if (logicalProcessors == 0) {
@@ -1068,19 +1090,13 @@ static size_t pipeline_worker_count() {
   }
   const size_t availableWorkers =
       logicalProcessors > ReservedLogicalProcessors ? logicalProcessors - ReservedLogicalProcessors : 1;
-  // On Xbox the console shares its memory between the CPU and GPU and every DXC compile is a large
-  // in-process transient; several concurrent compiles can exhaust the heap, which Dawn treats as a
-  // fatal device removal. Xbox is hard-capped at a single worker even if the config asks for more.
-  if (webgpu::is_xbox_d3d12_driver()) {
-    if (g_config.pipelineCompileWorkers > 1) {
-      Log.warn("[video] pipeline_compile_workers={} is unsafe on Xbox (CPU/GPU shared memory); using 1",
-               g_config.pipelineCompileWorkers);
-    }
-    return 1;
+  if (g_config.pipelineCompileWorkers > 0) {
+    return std::clamp<size_t>(g_config.pipelineCompileWorkers, size_t{1}, MaxPipelineWorkers);
   }
-  const size_t requested =
-      g_config.pipelineCompileWorkers > 0 ? g_config.pipelineCompileWorkers : availableWorkers;
-  return std::clamp<size_t>(requested, size_t{1}, MaxPipelineWorkers);
+  if (webgpu::is_xbox_d3d12_driver()) {
+    return std::min(availableWorkers, kXboxPipelineWorkers);
+  }
+  return std::clamp<size_t>(availableWorkers, size_t{1}, MaxPipelineWorkers);
 }
 
 static void pipeline_worker() {
@@ -1121,7 +1137,7 @@ static void pipeline_worker() {
     }
     if (g_hasPipelineThread) {
       const uint64_t minFree = background ? prewarm_min_free_bytes() : kDemandMinFreeBytes;
-      if (minFree > 0 && webgpu::available_physical_memory() < minFree) {
+      if (!try_reserve_pipeline_compile(minFree)) {
         // No headroom for this compile right now: return the request to the front of its queue
         // and back off. Prewarm deferral is the normal steady state on a memory-constrained device;
         // demand deferral only happens near the ceiling and retries automatically.
@@ -1149,7 +1165,9 @@ static void pipeline_worker() {
         continue;
       }
     }
-    g_inflightCompiles.fetch_add(1, std::memory_order_relaxed);
+    if (!g_hasPipelineThread) {
+      g_inflightCompiles.fetch_add(1, std::memory_order_relaxed);
+    }
     // A compile is actually running again (memory recovered after a park, or a demand draw needs
     // its pipeline): clear the parked flag so the overlay reports "compiling", not "deferred".
     g_prewarmParked.store(false, std::memory_order_relaxed);
