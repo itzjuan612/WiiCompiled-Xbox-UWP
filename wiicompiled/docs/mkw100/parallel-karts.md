@@ -2,15 +2,19 @@
 
 The wider plan: `fps-plan.md`.
 
-Offline GP and VS races of more than 12 racers in the base game update their karts on several CPU cores. To turn it off: F10 >
+Offline GP, VS and balloon battle races of more than 12 racers in the base game update their karts on several CPU cores. To turn it off: F10 >
 Race > Advanced > "Use several CPU cores for the karts", or `several_cores = false` under `[local_vs]` in `Config.toml`. It takes effect
 at once. The race should come out the same either way.
 
 It uses half of the threads the PC has, less one, and at most six: 6 on an 8-core CPU, 5 on a 6-core one, 3 on a 4-core one. More than
 four to six gained nothing on the laptop it was measured on.
 
-It stays off online, in team races, in battles, with several people at one PC, and in the packs (Retro Rewind, Item Fever and the others)
+It stays off online, in Team VS, with several people at one PC, and in the packs (Retro Rewind, Item Fever and the others)
 and the Gecko code game. Those run the game's own loop on one core, as before. What limits the frame rate otherwise: `fps-limits.md`.
+
+Balloon battles use these threads too. The balloon manager's methods that change the shared pool (`Grab`, `Release`, `Transfer`) run in
+kart order through `WaitForEarlier`, as does the reset helper at `0x80538E00`; `BalloonMgr_Calc` updates the 5,000 balloon objects on
+the same worker threads. `MKW100_TEST_BALLOON_SERIAL=1` keeps that balloon update on one thread for tests.
 
 ## Why
 
@@ -91,6 +95,7 @@ A race that differs shows only a different checksum, up to 600 frames late. Thes
 | `MKW100_TEST_KART_SWITCH=<n>` | turns the setting on or off every n frames, like clicks on the F10 checkbox |
 | `MKW100_TEST_KART_PHASES=1/2/3` | only driving / only physics / both |
 | `MKW100_TEST_KART_LOOPS=1` | the native loops on one thread (same race) |
+| `MKW100_TEST_BALLOON_SERIAL=1` | balloon battles: keep the balloon object update on one thread |
 
 ## Results
 

@@ -30,12 +30,14 @@
 #include "hle/battle_grid.h"
 #include "hle/extra_boxes.h"
 #include "hle/rank_icons.h"
+#include "kart_workers.h"
 #include "local_vs.h"
 #include "rr_ko_modes.h"
 #include "save_state.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <vector>
 
@@ -297,12 +299,27 @@ extern "C" void BalloonMgr_Update_80869b2c(CpuContext* ctx) {
 }
 REGISTER_NATIVE_WRAPPER_AS(0x80869B2C, BalloonMgr_Update_80869b2c, "BalloonMgr_Update_80869b2c");
 
+void BalloonCalc18(CpuContext* ctx, uint32_t index) {
+    const Balloon& b = g_balloons[index];
+    if (b.obj != 0) VCall(ctx, b.obj, 0x18);
+}
+void BalloonCalc1C(CpuContext* ctx, uint32_t index) {
+    const Balloon& b = g_balloons[index];
+    if (b.obj != 0) VCall(ctx, b.obj, 0x1C);
+}
+
 extern "C" void BalloonMgr_Calc_80869c48(CpuContext* ctx) {
     if (!g_balloonNative) return MKW_GUEST_NEXT(80869C48)(ctx);
     Saved s(ctx);
     const uint32_t mgr = s.r3;
-    for (const Balloon& b : g_balloons) VCall(ctx, b.obj, 0x18);
-    for (const Balloon& b : g_balloons) VCall(ctx, b.obj, 0x1C);
+    const uint32_t count = uint32_t(g_balloons.size());
+    static const bool spread = std::getenv("MKW100_TEST_BALLOON_SERIAL") == nullptr;
+    if (!spread || !KartWorkers::ForEachIndex(ctx, count, BalloonCalc18, 16)) {
+        for (const Balloon& b : g_balloons) if (b.obj != 0) VCall(ctx, b.obj, 0x18);
+    }
+    if (!spread || !KartWorkers::ForEachIndex(ctx, count, BalloonCalc1C, 16)) {
+        for (const Balloon& b : g_balloons) if (b.obj != 0) VCall(ctx, b.obj, 0x1C);
+    }
     for (uint32_t p = 0; p < g_balloonCount; ++p) Memory::Write8(mgr + 0x4EC + p, 0);
     Memory::Write32(mgr + 0x4E4, Memory::Read32(mgr + 0x4E4) + 1);
     s.Done(s.r3);
@@ -311,6 +328,7 @@ REGISTER_NATIVE_WRAPPER_AS(0x80869C48, BalloonMgr_Calc_80869c48, "BalloonMgr_Cal
 
 extern "C" void BalloonMgr_Grab_80869df4(CpuContext* ctx) {
     if (!g_balloonNative) return MKW_GUEST_NEXT(80869DF4)(ctx);
+    KartWorkers::WaitForEarlier();
     Saved s(ctx);
     const uint32_t* g = ctx->gpr;
     Grab(ctx, g[3], g[4], g[5], g[6], g[7], g[8] & 0xFF, g[9]);
@@ -320,6 +338,7 @@ REGISTER_NATIVE_WRAPPER_AS(0x80869DF4, BalloonMgr_Grab_80869df4, "BalloonMgr_Gra
 
 extern "C" void BalloonMgr_Release_80869fd0(CpuContext* ctx) {
     if (!g_balloonNative) return MKW_GUEST_NEXT(80869FD0)(ctx);
+    KartWorkers::WaitForEarlier();
     Saved s(ctx);
     const uint32_t* g = ctx->gpr;
     Release(ctx, g[3], g[4], g[5], g[6], g[7], g[8] & 0xFF, g[9]);
@@ -329,12 +348,21 @@ REGISTER_NATIVE_WRAPPER_AS(0x80869FD0, BalloonMgr_Release_80869fd0, "BalloonMgr_
 
 extern "C" void BalloonMgr_Transfer_8086a0dc(CpuContext* ctx) {
     if (!g_balloonNative) return MKW_GUEST_NEXT(8086A0DC)(ctx);
+    KartWorkers::WaitForEarlier();
     Saved s(ctx);
     const uint32_t* g = ctx->gpr;
     Transfer(ctx, g[3], g[4], g[5], g[6], g[7] & 0xFF, g[8]);
     s.Done(s.r3);
 }
 REGISTER_NATIVE_WRAPPER_AS(0x8086A0DC, BalloonMgr_Transfer_8086a0dc, "BalloonMgr_Transfer_8086a0dc");
+
+// 0x80538E00: called from Kart::Movement::Update for a racer whose balloons are reset (drops what it holds,
+// then grabs three). Its manager calls change the shared pool, so run the whole function in kart order.
+extern "C" void BalloonBattle_ResetBalloons_80538e00(CpuContext* ctx) {
+    KartWorkers::WaitForEarlier();
+    MKW_GUEST_NEXT(80538E00)(ctx);
+}
+REGISTER_NATIVE_WRAPPER_AS(0x80538E00, BalloonBattle_ResetBalloons_80538e00, "BalloonBattle_ResetBalloons_80538e00");
 
 // Battle AI (the object at AI::Manager +0x94): 0x80727F60(this, team-0 count, team-1 count, the
 // player count at AI::Manager +0x14) allocates two 0x1C-byte lists at +0xC0 (team 1)
