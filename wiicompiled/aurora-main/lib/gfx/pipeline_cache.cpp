@@ -111,6 +111,9 @@ static std::atomic<uint32_t> g_inflightCompiles{0};
 
 // Upper bound for an explicit [video] pipeline_compile_workers value.
 constexpr size_t MaxPipelineWorkers = 22;
+// First-use compilation works best as a short parallel burst. Leave two logical processors for the
+// render and game threads, and cap large hosts to limit driver submissions and memory use.
+constexpr size_t ReservedLogicalProcessors = 2;
 
 static sqlite3* g_pipelineCacheDb = nullptr;
 static sqlite3_stmt* g_pipelineCacheLoadStmt = nullptr;
@@ -1059,6 +1062,12 @@ static bool pipeline_compile_memory_ok() {
 }
 
 static size_t pipeline_worker_count() {
+  const size_t logicalProcessors = std::thread::hardware_concurrency();
+  if (logicalProcessors == 0) {
+    return 1;
+  }
+  const size_t availableWorkers =
+      logicalProcessors > ReservedLogicalProcessors ? logicalProcessors - ReservedLogicalProcessors : 1;
   // On Xbox the console shares its memory between the CPU and GPU and every DXC compile is a large
   // in-process transient; several concurrent compiles can exhaust the heap, which Dawn treats as a
   // fatal device removal. Xbox is hard-capped at a single worker even if the config asks for more.
@@ -1069,10 +1078,9 @@ static size_t pipeline_worker_count() {
     }
     return 1;
   }
-  if (g_config.pipelineCompileWorkers > 0) {
-    return std::clamp<size_t>(g_config.pipelineCompileWorkers, size_t{1}, MaxPipelineWorkers);
-  }
-  return std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
+  const size_t requested =
+      g_config.pipelineCompileWorkers > 0 ? g_config.pipelineCompileWorkers : availableWorkers;
+  return std::clamp<size_t>(requested, size_t{1}, MaxPipelineWorkers);
 }
 
 static void pipeline_worker() {
