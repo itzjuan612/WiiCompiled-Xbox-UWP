@@ -84,14 +84,29 @@ static int check(int ret) {
   return ret;
 }
 
+static bool cache_table_compatible() {
+  bool hasKey = false;
+  bool hasValue = false;
+  bool hasSize = false;
+  bool hasCompressed = false;
+  const auto ret = sqlite::exec(db, "PRAGMA table_info(cache);", [&](int, char** argv, char**) {
+    if (argv[1] == nullptr) {
+      return;
+    }
+    if (std::strcmp(argv[1], "key") == 0) {
+      hasKey = true;
+    } else if (std::strcmp(argv[1], "value") == 0) {
+      hasValue = true;
+    } else if (std::strcmp(argv[1], "size") == 0) {
+      hasSize = true;
+    } else if (std::strcmp(argv[1], "compressed") == 0) {
+      hasCompressed = true;
+    }
+  });
+  return ret == SQLITE_OK && hasKey && hasValue && hasSize && hasCompressed;
+}
+
 static int ensure_schema_up_to_date() {
-  sqlite::Transaction tx(db, Log, true);
-
-  if (!tx) {
-    Log.error("Failed to open schema check transaction", sqlite3_errmsg(db));
-    return sqlite3_errcode(db);
-  }
-
   auto ret = sqlite::exec(db, "CREATE TABLE IF NOT EXISTS aurora_schema(value INTEGER);");
 
   if (ret != SQLITE_OK) {
@@ -112,9 +127,28 @@ static int ensure_schema_up_to_date() {
     return SQLITE_OK;
   }
 
-  cmd = fmt::format(
-      R"(DROP TABLE IF EXISTS cache;
-CREATE TABLE cache (
+  // The WinRT VFS fails DROP TABLE inside a transaction. Existing compatible cache tables
+  // (including the pre-sync fork's schema 4 with last_used) keep their blobs; only an
+  // incompatible table is dropped, in autocommit mode.
+  const bool compatible = cache_table_compatible();
+  if (!compatible) {
+    ret = sqlite::exec(db, "DROP TABLE IF EXISTS cache;");
+    if (ret != SQLITE_OK) {
+      Log.error("Failed to drop incompatible cache table: {}", sqlite3_errmsg(db));
+      return ret;
+    }
+  }
+
+  sqlite::Transaction tx(db, Log, true);
+  if (!tx) {
+    Log.error("Failed to open schema check transaction", sqlite3_errmsg(db));
+    return sqlite3_errcode(db);
+  }
+
+  cmd = compatible
+            ? fmt::format("DELETE FROM aurora_schema; INSERT INTO aurora_schema VALUES ({});", CACHE_SCHEMA)
+            : fmt::format(
+                  R"(CREATE TABLE cache (
   key BLOB PRIMARY KEY NOT NULL,
   value BLOB NOT NULL,
   size INTEGER NOT NULL,
@@ -122,7 +156,7 @@ CREATE TABLE cache (
 );
 DELETE FROM aurora_schema;
 INSERT INTO aurora_schema VALUES ({});)",
-      CACHE_SCHEMA);
+                  CACHE_SCHEMA);
   ret = sqlite::exec(db, cmd.c_str());
 
   if (ret != SQLITE_OK) {
