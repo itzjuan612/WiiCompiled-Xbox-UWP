@@ -40,7 +40,7 @@ what the UWP/Xbox port adds or changes and how the experimental MKW100 branch is
   controllers are mapped correctly, and the **desktop UWP** target renders correctly as well.
 - **This experimental branch (`experiment-mkw100`):** MKW100 1.2.1 is merged into both products.
   `WiiCompiled` and `RetroRewind` (Retro Rewind 6.14.3 with MKW100's pack fixes) both build for UWP
-  and have been smoke-tested as packaged apps on Windows UWP (package `1.0.0.28`; package `1.0.0.29` adds offline balloon battle multithreading and is built for the next install). Xbox Series
+  and have been smoke-tested as packaged apps on Windows UWP (package `1.0.0.28`; package `1.0.0.30` includes offline balloon battle multithreading with a safe balloon update and is built and installed for testing). Xbox Series
   hardware, controller/input, netplay and disk save-state persistence still need on-target testing
   on this branch.
 - **Retro Rewind:** supported as a second packaged product. The base UWP port could enable online
@@ -54,7 +54,7 @@ ports MKW100's exclusive features onto the UWP fork:
 
 - **Big fields and race tools:** VS races of 1 to 255 racers (experimental up to 10,240 offline),
   Team VS, battle and Grand Prix past 12 racers, 1-99 laps, 200cc, harder CPUs, multi-core kart
-  updates (now also in offline balloon battles, with balloon updates threaded), the F10 settings menu, save states, Gecko codes, My Stuff, Mii racers, item/team/chaos
+  updates (now also in offline balloon battles), the F10 settings menu, save states, Gecko codes, My Stuff, Mii racers, item/team/chaos
   options, position icons, HUD speedometer and the rest of MKW100 1.2.1.
 - **Retro Rewind:** up to 160 racers, varied CPU skins, Retro Rewind knockout modes past 12 racers
   and MKW100's Retro Rewind 6.14.3 pack fixes.

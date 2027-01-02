@@ -37,7 +37,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <initializer_list>
 #include <vector>
 
@@ -235,6 +234,20 @@ struct Saved {
     uint32_t r3;
 };
 
+// The karts of a balloon battle share one pool. The operations below change that pool (and the
+// balloon objects' event lists) from inside the parallel kart loops. A turn keeps one kart in them
+// at a time, without waiting for every lower-numbered kart as WaitForEarlier does.
+KartWorkers::Turn g_balloonTurn;
+thread_local int t_balloonTurnDepth = 0;
+struct BalloonTurn {
+    BalloonTurn() {
+        if (KartWorkers::CurrentThread() >= 0 && t_balloonTurnDepth++ == 0) KartWorkers::TakeTurn(g_balloonTurn);
+    }
+    ~BalloonTurn() {
+        if (KartWorkers::CurrentThread() >= 0 && --t_balloonTurnDepth == 0) KartWorkers::EndTurn();
+    }
+};
+
 } // namespace
 
 // 0x808697BC: creates the manager in balloon battles. More than 12 players: a larger object, the
@@ -299,27 +312,13 @@ extern "C" void BalloonMgr_Update_80869b2c(CpuContext* ctx) {
 }
 REGISTER_NATIVE_WRAPPER_AS(0x80869B2C, BalloonMgr_Update_80869b2c, "BalloonMgr_Update_80869b2c");
 
-void BalloonCalc18(CpuContext* ctx, uint32_t index) {
-    const Balloon& b = g_balloons[index];
-    if (b.obj != 0) VCall(ctx, b.obj, 0x18);
-}
-void BalloonCalc1C(CpuContext* ctx, uint32_t index) {
-    const Balloon& b = g_balloons[index];
-    if (b.obj != 0) VCall(ctx, b.obj, 0x1C);
-}
-
 extern "C" void BalloonMgr_Calc_80869c48(CpuContext* ctx) {
     if (!g_balloonNative) return MKW_GUEST_NEXT(80869C48)(ctx);
     Saved s(ctx);
     const uint32_t mgr = s.r3;
-    const uint32_t count = uint32_t(g_balloons.size());
-    static const bool spread = std::getenv("MKW100_TEST_BALLOON_SERIAL") == nullptr;
-    if (!spread || !KartWorkers::ForEachIndex(ctx, count, BalloonCalc18, 16)) {
-        for (const Balloon& b : g_balloons) if (b.obj != 0) VCall(ctx, b.obj, 0x18);
-    }
-    if (!spread || !KartWorkers::ForEachIndex(ctx, count, BalloonCalc1C, 16)) {
-        for (const Balloon& b : g_balloons) if (b.obj != 0) VCall(ctx, b.obj, 0x1C);
-    }
+    // The balloon objects update shared audio, effects and scene state, so one thread only.
+    for (const Balloon& b : g_balloons) if (b.obj != 0) VCall(ctx, b.obj, 0x18);
+    for (const Balloon& b : g_balloons) if (b.obj != 0) VCall(ctx, b.obj, 0x1C);
     for (uint32_t p = 0; p < g_balloonCount; ++p) Memory::Write8(mgr + 0x4EC + p, 0);
     Memory::Write32(mgr + 0x4E4, Memory::Read32(mgr + 0x4E4) + 1);
     s.Done(s.r3);
@@ -328,7 +327,7 @@ REGISTER_NATIVE_WRAPPER_AS(0x80869C48, BalloonMgr_Calc_80869c48, "BalloonMgr_Cal
 
 extern "C" void BalloonMgr_Grab_80869df4(CpuContext* ctx) {
     if (!g_balloonNative) return MKW_GUEST_NEXT(80869DF4)(ctx);
-    KartWorkers::WaitForEarlier();
+    BalloonTurn turn;
     Saved s(ctx);
     const uint32_t* g = ctx->gpr;
     Grab(ctx, g[3], g[4], g[5], g[6], g[7], g[8] & 0xFF, g[9]);
@@ -338,7 +337,7 @@ REGISTER_NATIVE_WRAPPER_AS(0x80869DF4, BalloonMgr_Grab_80869df4, "BalloonMgr_Gra
 
 extern "C" void BalloonMgr_Release_80869fd0(CpuContext* ctx) {
     if (!g_balloonNative) return MKW_GUEST_NEXT(80869FD0)(ctx);
-    KartWorkers::WaitForEarlier();
+    BalloonTurn turn;
     Saved s(ctx);
     const uint32_t* g = ctx->gpr;
     Release(ctx, g[3], g[4], g[5], g[6], g[7], g[8] & 0xFF, g[9]);
@@ -348,7 +347,7 @@ REGISTER_NATIVE_WRAPPER_AS(0x80869FD0, BalloonMgr_Release_80869fd0, "BalloonMgr_
 
 extern "C" void BalloonMgr_Transfer_8086a0dc(CpuContext* ctx) {
     if (!g_balloonNative) return MKW_GUEST_NEXT(8086A0DC)(ctx);
-    KartWorkers::WaitForEarlier();
+    BalloonTurn turn;
     Saved s(ctx);
     const uint32_t* g = ctx->gpr;
     Transfer(ctx, g[3], g[4], g[5], g[6], g[7] & 0xFF, g[8]);
@@ -357,9 +356,9 @@ extern "C" void BalloonMgr_Transfer_8086a0dc(CpuContext* ctx) {
 REGISTER_NATIVE_WRAPPER_AS(0x8086A0DC, BalloonMgr_Transfer_8086a0dc, "BalloonMgr_Transfer_8086a0dc");
 
 // 0x80538E00: called from Kart::Movement::Update for a racer whose balloons are reset (drops what it holds,
-// then grabs three). Its manager calls change the shared pool, so run the whole function in kart order.
+// then grabs three). Its manager calls change the shared pool, so keep the whole reset to one kart at a time.
 extern "C" void BalloonBattle_ResetBalloons_80538e00(CpuContext* ctx) {
-    KartWorkers::WaitForEarlier();
+    BalloonTurn turn;
     MKW_GUEST_NEXT(80538E00)(ctx);
 }
 REGISTER_NATIVE_WRAPPER_AS(0x80538E00, BalloonBattle_ResetBalloons_80538e00, "BalloonBattle_ResetBalloons_80538e00");

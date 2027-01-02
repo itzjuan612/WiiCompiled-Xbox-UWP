@@ -12,9 +12,7 @@ four to six gained nothing on the laptop it was measured on.
 It stays off online, in Team VS, with several people at one PC, and in the packs (Retro Rewind, Item Fever and the others)
 and the Gecko code game. Those run the game's own loop on one core, as before. What limits the frame rate otherwise: `fps-limits.md`.
 
-Balloon battles use these threads too. The balloon manager's methods that change the shared pool (`Grab`, `Release`, `Transfer`) run in
-kart order through `WaitForEarlier`, as does the reset helper at `0x80538E00`; `BalloonMgr_Calc` updates the 5,000 balloon objects on
-the same worker threads. `MKW100_TEST_BALLOON_SERIAL=1` keeps that balloon update on one thread for tests.
+Balloon battles use these threads too. The balloon manager's methods that change the shared pool (`Grab`, `Release`, `Transfer`) and the reset helper at `0x80538E00` take one turn (`KartWorkers::TakeTurn`), so one kart is in them at a time without waiting for every lower-numbered kart. `BalloonMgr_Calc` updates the 5,000 balloon objects on the game thread: their calc calls shared audio, effects and scene code that is not safe on several threads.
 
 ## Why
 
@@ -95,7 +93,6 @@ A race that differs shows only a different checksum, up to 600 frames late. Thes
 | `MKW100_TEST_KART_SWITCH=<n>` | turns the setting on or off every n frames, like clicks on the F10 checkbox |
 | `MKW100_TEST_KART_PHASES=1/2/3` | only driving / only physics / both |
 | `MKW100_TEST_KART_LOOPS=1` | the native loops on one thread (same race) |
-| `MKW100_TEST_BALLOON_SERIAL=1` | balloon battles: keep the balloon object update on one thread |
 
 ## Results
 
